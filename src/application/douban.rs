@@ -1,4 +1,8 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use hmac::{Hmac, Mac};
 use reqwest::{Client, StatusCode, Url};
@@ -18,6 +22,13 @@ const MAX_ID_LENGTH: usize = 32;
 const MAX_RESULTS: usize = 20;
 const DEFAULT_REQUEST_INTERVAL: Duration = Duration::from_millis(1_500);
 const MAX_CONCURRENT_REQUESTS: usize = 4;
+const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+const FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(120);
+const CAPTCHA_COOLDOWN: Duration = Duration::from_secs(180);
+const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(600);
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const WECHAT_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.45(0x18002d2c) NetType/WIFI Language/zh_CN";
+const FRODO_USER_AGENT: &str = "api-client/1 com.douban.frodo/7.22.0.beta9(231) Android/23 product/Mate 40 vendor/HUAWEI model/NOH-AN00 rom/android network/wifi platform/AndroidPad";
 type HmacSha1 = Hmac<sha1::Sha1>;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -49,6 +60,8 @@ pub struct DoubanSearchTarget {
     pub year: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, alias = "sub_title", alias = "original_title")]
+    pub original_title: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -96,11 +109,21 @@ pub struct DoubanSubject {
     #[serde(default)]
     pub trailer: Option<DoubanTrailer>,
     #[serde(default)]
+    pub trailers: Vec<DoubanTrailer>,
+    #[serde(default)]
     pub directors: Vec<DoubanCredit>,
+    #[serde(default)]
+    pub writers: Vec<DoubanCredit>,
     #[serde(default)]
     pub actors: Vec<DoubanCredit>,
     #[serde(default)]
     pub genres: Vec<String>,
+    #[serde(default)]
+    pub durations: Vec<String>,
+    #[serde(default)]
+    pub aka: Vec<String>,
+    #[serde(default, alias = "imdb_id")]
+    pub imdb: Option<String>,
     #[serde(default)]
     pub subtype: Option<String>,
     #[serde(rename = "is_tv", default)]
@@ -165,8 +188,8 @@ impl Default for DoubanClientConfig {
             api_key: None,
             api_secret: None,
             request_interval: DEFAULT_REQUEST_INTERVAL,
-            timeout: Duration::from_secs(10),
-            max_retries: 3,
+            timeout: Duration::from_secs(8),
+            max_retries: 2,
             proxy_url: None,
         }
     }
@@ -181,6 +204,7 @@ pub struct DoubanClient {
     api_secret: Option<String>,
     request_interval: Duration,
     next_request: Arc<Mutex<tokio::time::Instant>>,
+    rate_limited_until: Arc<Mutex<Option<tokio::time::Instant>>>,
     request_concurrency: Arc<Semaphore>,
     max_retries: u32,
 }
@@ -204,8 +228,9 @@ impl DoubanClient {
         }
         let http = apply_proxy(
             Client::builder()
+                .connect_timeout(Duration::from_secs(5))
                 .timeout(config.timeout)
-                .user_agent("Lux-Douban/1.0"),
+                .user_agent(BROWSER_USER_AGENT),
             config.proxy_url.as_deref(),
         )
         .map_err(|error| DoubanError::InvalidConfig(error.to_string()))?
@@ -219,6 +244,7 @@ impl DoubanClient {
             api_secret,
             request_interval: config.request_interval,
             next_request: Arc::new(Mutex::new(tokio::time::Instant::now())),
+            rate_limited_until: Arc::new(Mutex::new(None)),
             request_concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             max_retries: config.max_retries.min(5),
         })
@@ -226,6 +252,14 @@ impl DoubanClient {
 
     pub fn has_api_credentials(&self) -> bool {
         self.api_key.is_some()
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        self.rate_limited_until
+            .try_lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_some_and(|until| until > tokio::time::Instant::now())
     }
 
     pub async fn suggest_search(&self, query: &str) -> Result<Vec<DoubanSuggestItem>, DoubanError> {
@@ -265,9 +299,9 @@ impl DoubanClient {
 
     pub async fn subject(&self, item_type: &str, id: &str) -> Result<DoubanSubject, DoubanError> {
         let id = validate_id(id)?;
-        let path_type = match item_type {
-            "Movie" => "movie",
-            "Series" | "Season" => "tv",
+        let (primary_path_type, fallback_path_type) = match item_type {
+            "Movie" => ("movie", "tv"),
+            "Series" | "Season" => ("tv", "movie"),
             _ => {
                 return Err(DoubanError::UnsupportedItemType(item_type.to_owned()));
             }
@@ -282,13 +316,19 @@ impl DoubanClient {
         } else {
             RequestKind::Wechat
         };
-        let path = if request_kind == RequestKind::Legacy {
-            format!("{path_type}/{id}")
-        } else {
-            format!("api/v2/{path_type}/{id}")
-        };
-        self.get_json(&self.api_base_url, &path, &[], request_kind)
+        let path = subject_path(request_kind, primary_path_type, id);
+        match self
+            .get_json(&self.api_base_url, &path, &[], request_kind)
             .await
+        {
+            Ok(subject) => Ok(subject),
+            Err(DoubanError::Upstream { status: 404 }) => {
+                let fallback = subject_path(request_kind, fallback_path_type, id);
+                self.get_json(&self.api_base_url, &fallback, &[], request_kind)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn uses_legacy_v2_api(&self) -> bool {
@@ -333,50 +373,87 @@ impl DoubanClient {
                     &sign_path(path, timestamp, self.api_secret.as_deref())?,
                 );
             }
-            if let Some(api_key) = self.api_key.as_deref() {
-                query.append_pair("apikey", api_key);
+            if kind != RequestKind::Suggest {
+                if let Some(api_key) = self.api_key.as_deref() {
+                    query.append_pair("apikey", api_key);
+                }
             }
         }
 
         let mut retries = 0;
         loop {
-            let _permit = self
+            self.check_cooldown().await?;
+            let permit = self
                 .request_concurrency
                 .acquire()
                 .await
                 .map_err(|_| DoubanError::Transport("request limiter closed".to_owned()))?;
             self.wait_for_rate_limit().await;
             let mut request = self.http.get(url.clone());
-            if kind == RequestKind::Wechat {
-                request = request.header("User-Agent", "MicroMessenger/").header(
+            request = match kind {
+                RequestKind::Wechat => request.header("User-Agent", WECHAT_USER_AGENT).header(
                     "Referer",
                     "https://servicewechat.com/wx2f9b06c1de1ccfca/91/page-frame.html",
-                );
-            }
+                ),
+                RequestKind::Frodo => request.header("User-Agent", FRODO_USER_AGENT),
+                RequestKind::Suggest => request
+                    .header("User-Agent", BROWSER_USER_AGENT)
+                    .header("Referer", "https://movie.douban.com/"),
+                RequestKind::Legacy => request.header("User-Agent", BROWSER_USER_AGENT),
+            };
             let response = match request.send().await {
                 Ok(response) => response,
-                Err(error) if error.is_timeout() && retries < self.max_retries => {
+                Err(error)
+                    if (error.is_timeout() || error.is_connect()) && retries < self.max_retries =>
+                {
+                    drop(permit);
                     retries += 1;
                     sleep(backoff(retries)).await;
                     continue;
                 }
                 Err(error) if error.is_timeout() => return Err(DoubanError::Timeout),
-                Err(_) => return Err(DoubanError::Transport("request failed".to_owned())),
+                Err(error) => {
+                    return Err(DoubanError::Transport(error.without_url().to_string()));
+                }
             };
             let status = response.status();
-            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            let final_host = response.url().host_str().map(str::to_owned);
+            let retry_after = parse_retry_after(response.headers());
+            if final_host
+                .as_deref()
+                .is_some_and(|host| host.eq_ignore_ascii_case("sec.douban.com"))
+            {
+                self.record_cooldown(CAPTCHA_COOLDOWN).await;
+                return Err(DoubanError::RateLimited);
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let cooldown = retry_after.unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN);
+                self.record_cooldown(cooldown).await;
+                return Err(DoubanError::RateLimited);
+            }
+            if status == StatusCode::FORBIDDEN {
+                self.record_cooldown(FORBIDDEN_COOLDOWN).await;
+                return Err(DoubanError::RateLimited);
+            }
+            if status.is_server_error() {
                 if retries < self.max_retries {
+                    drop(permit);
                     retries += 1;
                     sleep(backoff(retries)).await;
                     continue;
                 }
-                return Err(if status == StatusCode::TOO_MANY_REQUESTS {
-                    DoubanError::RateLimited
-                } else {
-                    DoubanError::Upstream {
-                        status: status.as_u16(),
-                    }
+                return Err(DoubanError::Upstream {
+                    status: status.as_u16(),
                 });
+            }
+            if status == StatusCode::BAD_REQUEST {
+                if let Ok(bytes) = read_limited_body(response).await {
+                    if is_douban_rate_limit_payload(&bytes) {
+                        self.record_cooldown(DEFAULT_RATE_LIMIT_COOLDOWN).await;
+                        return Err(DoubanError::RateLimited);
+                    }
+                }
+                return Err(DoubanError::Upstream { status: 400 });
             }
             if !status.is_success() {
                 return Err(DoubanError::Upstream {
@@ -391,20 +468,124 @@ impl DoubanClient {
                     "response is too large".to_owned(),
                 ));
             }
-            let bytes = read_limited_body(response).await?;
+            let bytes = match read_limited_body(response).await {
+                Ok(bytes) => bytes,
+                Err(DoubanError::Transport(_)) if retries < self.max_retries => {
+                    drop(permit);
+                    retries += 1;
+                    sleep(backoff(retries)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if is_html_captcha_page(&bytes) {
+                self.record_cooldown(CAPTCHA_COOLDOWN).await;
+                return Err(DoubanError::RateLimited);
+            }
             return serde_json::from_slice(&bytes)
                 .map_err(|error| DoubanError::InvalidResponse(error.to_string()));
         }
     }
 
-    async fn wait_for_rate_limit(&self) {
-        let mut next_request = self.next_request.lock().await;
-        let now = tokio::time::Instant::now();
-        if *next_request > now {
-            sleep(*next_request - now).await;
+    async fn check_cooldown(&self) -> Result<(), DoubanError> {
+        let mut guard = self.rate_limited_until.lock().await;
+        if let Some(until) = *guard {
+            if until > tokio::time::Instant::now() {
+                return Err(DoubanError::RateLimited);
+            }
+            *guard = None;
         }
-        *next_request = tokio::time::Instant::now() + self.request_interval;
+        Ok(())
     }
+
+    async fn record_cooldown(&self, duration: Duration) {
+        let clamped = duration.clamp(Duration::from_secs(5), MAX_RATE_LIMIT_COOLDOWN);
+        let until = tokio::time::Instant::now() + clamped;
+        let mut guard = self.rate_limited_until.lock().await;
+        *guard = Some(match *guard {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+    }
+
+    async fn wait_for_rate_limit(&self) {
+        if self.request_interval.is_zero() {
+            return;
+        }
+        let jitter_ms = jitter_millis(self.request_interval);
+        let step = self.request_interval + Duration::from_millis(jitter_ms);
+        let scheduled = {
+            let mut next_request = self.next_request.lock().await;
+            let now = tokio::time::Instant::now();
+            let slot = if *next_request > now {
+                *next_request
+            } else {
+                now
+            };
+            *next_request = slot + step;
+            slot
+        };
+        let now = tokio::time::Instant::now();
+        if scheduled > now {
+            sleep(scheduled - now).await;
+        }
+    }
+}
+
+fn subject_path(kind: RequestKind, path_type: &str, id: &str) -> String {
+    if kind == RequestKind::Legacy {
+        format!("{path_type}/{id}")
+    } else {
+        format!("api/v2/{path_type}/{id}")
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(|seconds| Duration::from_secs(seconds.clamp(5, MAX_RATE_LIMIT_COOLDOWN.as_secs())))
+}
+
+fn is_douban_rate_limit_payload(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .is_some_and(|value| {
+            value.get("code").and_then(serde_json::Value::as_i64) == Some(112)
+                || value
+                    .get("msg")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|msg| msg.to_ascii_lowercase().contains("rate_limit"))
+        })
+}
+
+fn is_html_captcha_page(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .skip_while(|byte| byte.is_ascii_whitespace())
+        .take(512)
+        .copied()
+        .collect::<Vec<_>>();
+    if !trimmed.starts_with(b"<") {
+        return false;
+    }
+    let lowered = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+    lowered.contains("sec.douban.com")
+        || lowered.contains("<html")
+        || lowered.contains("<!doctype html")
+}
+
+fn jitter_millis(interval: Duration) -> u64 {
+    let max_jitter = (interval.as_millis() as u64 / 6).min(300);
+    if max_jitter == 0 {
+        return 0;
+    }
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64)
+        .unwrap_or(0);
+    seed % (max_jitter + 1)
 }
 
 async fn read_limited_body(mut response: reqwest::Response) -> Result<Vec<u8>, DoubanError> {
@@ -524,7 +705,12 @@ fn validate_id(id: &str) -> Result<&str, DoubanError> {
 
 fn sign_path(path: &str, timestamp: &str, secret: Option<&str>) -> Result<String, DoubanError> {
     let secret = secret.ok_or(DoubanError::MissingCredentials)?;
-    let message = format!("GET&{}&{timestamp}", path.replace('/', "%2F"));
+    let canonical = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let message = format!("GET&{}&{timestamp}", canonical.replace('/', "%2F"));
     let mut mac = HmacSha1::new_from_slice(secret.as_bytes())
         .map_err(|_| DoubanError::InvalidConfig("API secret is invalid".to_owned()))?;
     mac.update(message.as_bytes());
@@ -548,7 +734,13 @@ pub fn parse_year(value: Option<&str>) -> Option<i32> {
 pub fn first_release_date(pubdates: &[String]) -> Option<String> {
     pubdates.iter().find_map(|value| {
         let date = value.split('(').next()?.trim();
-        (date.len() >= 4 && date.chars().next()?.is_ascii_digit()).then(|| date.to_owned())
+        parse_year(Some(date))?;
+        let valid_shape = date.len() == 4
+            || (date.len() == 7 && date.as_bytes().get(4) == Some(&b'-'))
+            || (date.len() == 10
+                && date.as_bytes().get(4) == Some(&b'-')
+                && date.as_bytes().get(7) == Some(&b'-'));
+        valid_shape.then(|| date.to_owned())
     })
 }
 
@@ -596,7 +788,23 @@ mod tests {
             sign_path("/api/v2/search/movie", "123", Some("key")).unwrap_or_default(),
             "a0mjUma4dfkmqt9PL2Z6o8Wo+us="
         );
+        assert_eq!(
+            sign_path("api/v2/search/movie", "123", Some("key")).unwrap_or_default(),
+            "a0mjUma4dfkmqt9PL2Z6o8Wo+us="
+        );
         assert!(sign_path("/api/v2/search/movie", "123", None).is_err());
+    }
+
+    #[test]
+    fn detects_douban_rate_limit_json_and_html_captcha_pages() {
+        assert!(is_douban_rate_limit_payload(
+            br#"{"code":112,"msg":"rate_limit_exceeded2"}"#
+        ));
+        assert!(!is_douban_rate_limit_payload(br#"{"code":100,"msg":"ok"}"#));
+        assert!(is_html_captcha_page(
+            b"<html><head><title>sec.douban.com</title></head></html>"
+        ));
+        assert!(!is_html_captcha_page(br#"{"id":"1291561"}"#));
     }
 
     #[test]

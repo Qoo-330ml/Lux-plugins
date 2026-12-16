@@ -232,11 +232,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     stdin_closed = true;
                     continue;
                 };
+                let parsed = serde_json::from_str::<PluginRequest>(&line);
+                if let Ok(ref request) = parsed {
+                    if request.method == "plugin.shutdown" {
+                        let response = PluginResponse {
+                            id: request.id.clone(),
+                            result: Some(json!({"accepted": true})),
+                            error: None,
+                        };
+                        let mut serialized = serde_json::to_vec(&response)?;
+                        serialized.push(b'\n');
+                        let mut out = output.lock().await;
+                        out.write_all(&serialized).await?;
+                        out.flush().await?;
+                        break;
+                    }
+                    if matches!(request.method.as_str(), "plugin.hello" | "plugin.health") {
+                        let response = handle_request(request.clone()).await;
+                        let mut serialized = serde_json::to_vec(&response)?;
+                        serialized.push(b'\n');
+                        let mut out = output.lock().await;
+                        out.write_all(&serialized).await?;
+                        out.flush().await?;
+                        continue;
+                    }
+                }
                 let permit = permits.clone().acquire_owned().await?;
                 let output = output.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let response = match serde_json::from_str::<PluginRequest>(&line) {
+                    let response = match parsed {
                         Ok(request) => handle_request(request).await,
                         Err(error) => PluginResponse {
                             id: "invalid-request".to_owned(),
@@ -281,6 +306,7 @@ async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcEr
         "plugin.hello" => Ok(json!({
             "id": "org.lux.tmdb",
             "name": "TMDb 元数据插件",
+            "version": env!("CARGO_PKG_VERSION"),
             "apiVersion": 1,
             "capabilities": [
                 "metadata.search",
@@ -293,10 +319,14 @@ async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcEr
             ],
             "supportedItemTypes": ["Movie", "Series", "Season", "Episode", "Person", "BoxSet"]
         })),
-        "plugin.health" => {
-            let _ = client().await?;
-            Ok(json!({"available": true, "configured": true}))
-        }
+        "plugin.health" => match client().await {
+            Ok(_) => Ok(json!({"available": true, "configured": true})),
+            Err(error) => Ok(json!({
+                "available": false,
+                "configured": false,
+                "message": error.message
+            })),
+        },
         "metadata.search"
         | "metadata.get"
         | "metadata.bundle"
@@ -307,7 +337,7 @@ async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcEr
         "tmdb.request" => raw_tmdb_request(params).await,
         "plugin.shutdown" => Ok(json!({"accepted": true})),
         _ => Err(PluginRpcError {
-            code: "PLUGIN_INVALID_REQUEST".to_owned(),
+            code: "PLUGIN_UNSUPPORTED_METHOD".to_owned(),
             message: format!("unsupported plugin method: {method}"),
         }),
     }
@@ -396,7 +426,7 @@ async fn cached_metadata_call(method: &str, params: Value) -> Result<Value, Plug
             message: format!("unsupported metadata method: {method}"),
         }),
     };
-    {
+    if result.is_ok() || is_not_found_error(result.as_ref().err()) {
         let mut entries = cache.lock().await;
         if entries.len() >= CACHE_CAPACITY {
             if let Some(oldest_key) = entries
@@ -412,12 +442,9 @@ async fn cached_metadata_call(method: &str, params: Value) -> Result<Value, Plug
             CachedResponse {
                 created_at: Instant::now(),
                 value: result.clone().unwrap_or(Value::Null),
-                negative: result.is_err() && is_not_found_error(result.as_ref().err()),
+                negative: result.is_err(),
             },
         );
-    }
-    if result.is_err() && !is_not_found_error(result.as_ref().err()) {
-        cache.lock().await.remove(&key);
     }
     owner.finish();
     result
@@ -567,12 +594,28 @@ async fn apply_movie_title_aliases(
     if !title_alias_replacement_enabled(language).await {
         return response;
     }
-    for result in &mut response.results {
+    let semaphore = Arc::new(Semaphore::new(6));
+    let mut fetches = JoinSet::new();
+    for (idx, result) in response.results.iter().enumerate() {
         if result.title.as_deref().is_some_and(contains_chinese) {
             continue;
         }
-        if let Ok(aliases) = client.movie_alternative_titles(result.id).await {
-            replace_title_with_chinese_alias(&mut result.title, &aliases);
+        let permit = Arc::clone(&semaphore);
+        let client = client.clone();
+        let movie_id = result.id;
+        fetches.spawn(async move {
+            let _guard = permit.acquire_owned().await.ok()?;
+            let aliases = client.movie_alternative_titles(movie_id).await.ok()?;
+            Some((idx, aliases))
+        });
+    }
+    while let Some(joined) = fetches.join_next().await {
+        if let Ok(Some((idx, aliases))) = joined {
+            replace_title_with_chinese_alias_for_language(
+                &mut response.results[idx].title,
+                &aliases,
+                language,
+            );
         }
     }
     response
@@ -586,12 +629,28 @@ async fn apply_series_title_aliases(
     if !title_alias_replacement_enabled(language).await {
         return response;
     }
-    for result in &mut response.results {
+    let semaphore = Arc::new(Semaphore::new(6));
+    let mut fetches = JoinSet::new();
+    for (idx, result) in response.results.iter().enumerate() {
         if result.name.as_deref().is_some_and(contains_chinese) {
             continue;
         }
-        if let Ok(aliases) = client.tv_alternative_titles(result.id).await {
-            replace_title_with_chinese_alias(&mut result.name, &aliases);
+        let permit = Arc::clone(&semaphore);
+        let client = client.clone();
+        let tv_id = result.id;
+        fetches.spawn(async move {
+            let _guard = permit.acquire_owned().await.ok()?;
+            let aliases = client.tv_alternative_titles(tv_id).await.ok()?;
+            Some((idx, aliases))
+        });
+    }
+    while let Some(joined) = fetches.join_next().await {
+        if let Ok(Some((idx, aliases))) = joined {
+            replace_title_with_chinese_alias_for_language(
+                &mut response.results[idx].name,
+                &aliases,
+                language,
+            );
         }
     }
     response
@@ -615,7 +674,7 @@ fn locale_parts(locale: &str) -> Option<(&str, &str)> {
 }
 
 fn chinese_script_group(region: &str) -> Option<bool> {
-    match region {
+    match region.trim().to_ascii_uppercase().as_str() {
         "CN" | "SG" => Some(true),
         "HK" | "TW" => Some(false),
         _ => None,
@@ -648,7 +707,7 @@ fn translation_data_for(
     response: Option<&TmdbTranslationsResponse>,
     languages: &[String],
 ) -> Vec<TmdbTranslationData> {
-    if languages.len() <= 1 {
+    if languages.is_empty() {
         return Vec::new();
     }
     let Some(response) = response else {
@@ -719,6 +778,14 @@ fn fill_episode_translation_fields(details: &mut TmdbEpisodeDetails, languages: 
     }
 }
 
+fn preferred_certification_region(language: &str) -> &'static str {
+    if language.starts_with("zh") {
+        "CN"
+    } else {
+        "US"
+    }
+}
+
 async fn localized_movie_details(
     movie_id: i64,
     languages: &[String],
@@ -726,23 +793,34 @@ async fn localized_movie_details(
     let client = client()
         .await
         .map_err(|error| luxd::application::tmdb::TmdbError::Transport(error.message))?;
+    let alias_enabled = title_alias_replacement_enabled(&languages[0]).await;
     let mut details = client
-        .movie_details_with_append(movie_id, &languages[0])
+        .movie_details_for_metadata(movie_id, &languages[0], alias_enabled)
         .await?;
     fill_movie_translation_fields(&mut details, languages);
-    let preferred_region = if languages[0].starts_with("zh") {
-        "CN"
-    } else {
-        "US"
-    };
-    if let Ok(release_dates) = client.movie_release_dates(movie_id).await {
+    let preferred_region = preferred_certification_region(&languages[0]);
+    if let Some(release_dates) = details.release_dates.as_ref() {
+        details.certification = release_dates
+            .certification(preferred_region)
+            .map(str::to_owned);
+    } else if let Ok(release_dates) = client.movie_release_dates(movie_id).await {
         details.certification = release_dates
             .certification(preferred_region)
             .map(str::to_owned);
     }
-    if title_alias_replacement_enabled(&languages[0]).await {
-        if let Ok(aliases) = client.movie_alternative_titles(movie_id).await {
-            replace_title_with_chinese_alias(&mut details.title, &aliases);
+    if alias_enabled && !details.title.as_deref().is_some_and(contains_chinese) {
+        if let Some(aliases) = details.alternative_titles.as_ref() {
+            replace_title_with_chinese_alias_for_language(
+                &mut details.title,
+                aliases,
+                &languages[0],
+            );
+        } else if let Ok(aliases) = client.movie_alternative_titles(movie_id).await {
+            replace_title_with_chinese_alias_for_language(
+                &mut details.title,
+                &aliases,
+                &languages[0],
+            );
         }
     }
     Ok(details)
@@ -755,13 +833,30 @@ async fn localized_series_details(
     let client = client()
         .await
         .map_err(|error| luxd::application::tmdb::TmdbError::Transport(error.message))?;
+    let alias_enabled = title_alias_replacement_enabled(&languages[0]).await;
     let mut details = client
-        .series_details_with_append(series_id, &languages[0])
+        .series_details_for_metadata(series_id, &languages[0], alias_enabled)
         .await?;
     fill_series_translation_fields(&mut details, languages);
-    if title_alias_replacement_enabled(&languages[0]).await {
-        if let Ok(aliases) = client.tv_alternative_titles(series_id).await {
-            replace_title_with_chinese_alias(&mut details.name, &aliases);
+    let preferred_region = preferred_certification_region(&languages[0]);
+    if let Some(content_ratings) = details.content_ratings.as_ref() {
+        details.certification = content_ratings
+            .certification(preferred_region)
+            .map(str::to_owned);
+    }
+    if alias_enabled && !details.name.as_deref().is_some_and(contains_chinese) {
+        if let Some(aliases) = details.alternative_titles.as_ref() {
+            replace_title_with_chinese_alias_for_language(
+                &mut details.name,
+                aliases,
+                &languages[0],
+            );
+        } else if let Ok(aliases) = client.tv_alternative_titles(series_id).await {
+            replace_title_with_chinese_alias_for_language(
+                &mut details.name,
+                &aliases,
+                &languages[0],
+            );
         }
     }
     Ok(details)
@@ -934,19 +1029,35 @@ async fn localized_movie_details_with_append(
     let client = client()
         .await
         .map_err(|error| luxd::application::tmdb::TmdbError::Transport(error.message))?;
+    let alias_enabled = title_alias_replacement_enabled(&languages[0]).await;
     let mut details = client
-        .movie_details_with_append(movie_id, &languages[0])
+        .movie_details_with_append_for_languages(movie_id, languages, alias_enabled)
         .await?;
     fill_movie_translation_fields(&mut details, languages);
-    let preferred_region = if languages[0].starts_with("zh") {
-        "CN"
-    } else {
-        "US"
-    };
-    if let Ok(release_dates) = client.movie_release_dates(movie_id).await {
+    let preferred_region = preferred_certification_region(&languages[0]);
+    if let Some(release_dates) = details.release_dates.as_ref() {
         details.certification = release_dates
             .certification(preferred_region)
             .map(str::to_owned);
+    } else if let Ok(release_dates) = client.movie_release_dates(movie_id).await {
+        details.certification = release_dates
+            .certification(preferred_region)
+            .map(str::to_owned);
+    }
+    if alias_enabled && !details.title.as_deref().is_some_and(contains_chinese) {
+        if let Some(aliases) = details.alternative_titles.as_ref() {
+            replace_title_with_chinese_alias_for_language(
+                &mut details.title,
+                aliases,
+                &languages[0],
+            );
+        } else if let Ok(aliases) = client.movie_alternative_titles(movie_id).await {
+            replace_title_with_chinese_alias_for_language(
+                &mut details.title,
+                &aliases,
+                &languages[0],
+            );
+        }
     }
     Ok(details)
 }
@@ -958,10 +1069,32 @@ async fn localized_series_details_with_append(
     let client = client()
         .await
         .map_err(|error| luxd::application::tmdb::TmdbError::Transport(error.message))?;
+    let alias_enabled = title_alias_replacement_enabled(&languages[0]).await;
     let mut details = client
-        .series_details_with_append(series_id, &languages[0])
+        .series_details_with_append_for_languages(series_id, languages, alias_enabled)
         .await?;
     fill_series_translation_fields(&mut details, languages);
+    let preferred_region = preferred_certification_region(&languages[0]);
+    if let Some(content_ratings) = details.content_ratings.as_ref() {
+        details.certification = content_ratings
+            .certification(preferred_region)
+            .map(str::to_owned);
+    }
+    if alias_enabled && !details.name.as_deref().is_some_and(contains_chinese) {
+        if let Some(aliases) = details.alternative_titles.as_ref() {
+            replace_title_with_chinese_alias_for_language(
+                &mut details.name,
+                aliases,
+                &languages[0],
+            );
+        } else if let Ok(aliases) = client.tv_alternative_titles(series_id).await {
+            replace_title_with_chinese_alias_for_language(
+                &mut details.name,
+                &aliases,
+                &languages[0],
+            );
+        }
+    }
     Ok(details)
 }
 
@@ -1156,31 +1289,46 @@ async fn plugin_config() -> &'static TmdbPluginConfig {
 
 fn settings_from_plugin_config(config: TmdbPluginConfig) -> TmdbSettings {
     let defaults = TmdbSettings::default();
+    let preferred_language = config
+        .preferred_language
+        .unwrap_or_else(|| defaults.preferred_language.clone());
+    let language_fallback_enabled = config
+        .language_fallback_enabled
+        .unwrap_or(defaults.language_fallback_enabled);
+    let title_alias_replacement_enabled = config
+        .title_alias_replacement_enabled
+        .unwrap_or(defaults.title_alias_replacement_enabled);
+    let fallback_languages = config
+        .fallback_languages
+        .unwrap_or_else(|| defaults.fallback_languages.clone());
+    let alternate_api_enabled = config
+        .alternate_api_enabled
+        .unwrap_or(defaults.alternate_api_enabled);
     let api_base_url = resolve_api_base_url(
         config.api_base_url_preset.as_deref(),
         config.api_base_url.as_deref(),
         &defaults.api_base_url,
     )
     .unwrap_or_else(|_| defaults.api_base_url.clone());
-    let settings = TmdbSettings::new_with_api_and_title_alias_config(
-        config
-            .preferred_language
-            .unwrap_or(defaults.preferred_language),
-        config
-            .language_fallback_enabled
-            .unwrap_or(defaults.language_fallback_enabled),
-        config
-            .title_alias_replacement_enabled
-            .unwrap_or(defaults.title_alias_replacement_enabled),
-        config
-            .fallback_languages
-            .unwrap_or(defaults.fallback_languages),
-        config
-            .alternate_api_enabled
-            .unwrap_or(defaults.alternate_api_enabled),
+    TmdbSettings::new_with_api_and_title_alias_config(
+        preferred_language.clone(),
+        language_fallback_enabled,
+        title_alias_replacement_enabled,
+        fallback_languages.clone(),
+        alternate_api_enabled,
         api_base_url,
-    );
-    settings.unwrap_or_default()
+    )
+    .or_else(|_| {
+        TmdbSettings::new_with_api_and_title_alias_config(
+            preferred_language,
+            language_fallback_enabled,
+            title_alias_replacement_enabled,
+            fallback_languages,
+            false,
+            defaults.api_base_url.clone(),
+        )
+    })
+    .unwrap_or(defaults)
 }
 
 fn resolve_api_base_url(
@@ -1222,25 +1370,59 @@ fn plugin_config_path(explicit_path: Option<PathBuf>) -> Option<PathBuf> {
     explicit_path.filter(|path| !path.as_os_str().is_empty())
 }
 
+#[cfg(test)]
 fn first_chinese_alias(response: &TmdbAlternativeTitlesResponse) -> Option<String> {
-    response
-        .results
-        .iter()
-        .filter(|alias| alias.iso_3166_1.as_deref() == Some("CN"))
-        .filter_map(|alias| alias.title.as_deref())
-        .map(str::trim)
-        .find(|title| !title.is_empty() && contains_chinese(title))
-        .map(str::to_owned)
+    first_chinese_alias_for_language(response, "zh-CN")
 }
 
+fn first_chinese_alias_for_language(
+    response: &TmdbAlternativeTitlesResponse,
+    language: &str,
+) -> Option<String> {
+    let regions: &[&str] =
+        match locale_parts(language).map(|(_, region)| region.to_ascii_uppercase()) {
+            Some(region) if region == "TW" => &["TW", "HK", "CN"],
+            Some(region) if region == "HK" => &["HK", "TW", "CN"],
+            Some(region) if region == "SG" => &["SG", "CN"],
+            _ => &["CN", "SG"],
+        };
+    for wanted_region in regions {
+        if let Some(title) = response
+            .results
+            .iter()
+            .filter(|alias| {
+                alias
+                    .iso_3166_1
+                    .as_deref()
+                    .is_some_and(|region| region.eq_ignore_ascii_case(wanted_region))
+            })
+            .filter_map(|alias| alias.title.as_deref())
+            .map(str::trim)
+            .find(|title| !title.is_empty() && contains_chinese(title))
+        {
+            return Some(title.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn replace_title_with_chinese_alias(
     title: &mut Option<String>,
     response: &TmdbAlternativeTitlesResponse,
 ) {
+    replace_title_with_chinese_alias_for_language(title, response, "zh-CN");
+}
+
+fn replace_title_with_chinese_alias_for_language(
+    title: &mut Option<String>,
+    response: &TmdbAlternativeTitlesResponse,
+    language: &str,
+) {
     if title.as_deref().is_some_and(contains_chinese) {
         return;
     }
-    if let Some(alias) = first_chinese_alias(response) {
+    if let Some(alias) = first_chinese_alias_for_language(response, language) {
         *title = Some(alias);
     }
 }
@@ -1263,8 +1445,12 @@ fn movie_search_results(response: TmdbMovieSearchResponse) -> Vec<Value> {
                 "Name": result.title,
                 "OriginalTitle": result.original_title,
                 "Overview": result.overview,
+                "PremiereDate": result.release_date,
                 "ProductionYear": result.release_date.as_deref().and_then(parse_year),
+                "OriginalLanguage": result.original_language,
                 "Rating": result.vote_average,
+                "ImageUrl": result.poster_path.as_deref().map(image_url),
+                "BackdropImageUrl": result.backdrop_path.as_deref().map(image_url),
                 "ProviderIds": {"Tmdb": result.id.to_string()},
                 "SearchProviderName": "Tmdb"
             })
@@ -1280,6 +1466,7 @@ fn movie_details(details: TmdbMovieDetails) -> Value {
         "Overview": details.overview,
         "Tagline": details.tagline,
         "Website": details.homepage,
+        "PremiereDate": details.release_date,
         "ProductionYear": details.release_date.as_deref().and_then(parse_year),
         "Status": details.status,
         "Rating": details.vote_average,
@@ -1355,13 +1542,45 @@ fn collection_search_results(response: TmdbCollectionSearchResponse) -> Vec<Valu
 }
 
 fn series_details(details: TmdbSeriesDetails) -> Value {
+    let countries = if !details.production_countries.is_empty() {
+        details
+            .production_countries
+            .into_iter()
+            .filter_map(|country| country.name)
+            .collect::<Vec<_>>()
+    } else {
+        details.origin_country
+    };
+    let mut studios = details
+        .networks
+        .into_iter()
+        .filter_map(|network| network.name)
+        .collect::<Vec<_>>();
+    for company in details
+        .production_companies
+        .into_iter()
+        .filter_map(|company| company.name)
+    {
+        if !studios.iter().any(|existing| existing == &company) {
+            studios.push(company);
+        }
+    }
     json!({
         "Type": "Series",
         "Name": details.name,
         "OriginalTitle": details.original_name,
         "Overview": details.overview,
+        "Tagline": details.tagline,
+        "Website": details.homepage,
         "ProductionYear": details.first_air_date.as_deref().and_then(parse_year),
         "Rating": details.vote_average,
+        "Votes": details.vote_count,
+        "OfficialRating": details.certification,
+        "Genres": details.genres.into_iter().filter_map(|genre| genre.name).collect::<Vec<_>>(),
+        "Countries": countries,
+        "Studios": studios,
+        "PosterUrl": details.poster_path.as_deref().map(image_url),
+        "BackdropUrl": details.backdrop_path.as_deref().map(image_url),
         "PremiereDate": details.first_air_date,
         "EndDate": details.last_air_date,
         "Status": details.status,
@@ -1378,6 +1597,7 @@ fn season_details(details: TmdbSeasonDetails) -> Value {
         "Overview": details.overview,
         "PremiereDate": details.air_date,
         "IndexNumber": details.season_number,
+        "PosterUrl": details.poster_path.as_deref().map(image_url),
         "ProviderIds": {"Tmdb": details.id.to_string()}
     })
 }
@@ -1390,7 +1610,9 @@ fn episode_details(details: TmdbEpisodeDetails) -> Value {
         "PremiereDate": details.air_date,
         "ParentIndexNumber": details.season_number,
         "IndexNumber": details.episode_number,
+        "Runtime": details.runtime,
         "RunTimeTicks": details.runtime.map(runtime_ticks),
+        "BackdropUrl": details.still_path.as_deref().map(image_url),
         "ProviderIds": {"Tmdb": details.id.to_string()}
     })
 }
@@ -1400,9 +1622,11 @@ fn person_details(details: TmdbPersonDetails) -> Value {
         "Type": "Person",
         "Name": details.name,
         "Overview": details.biography,
-        "BirthDate": details.birthday,
-        "DeathDate": details.deathday,
-        "BirthLocation": details.place_of_birth,
+        "Birthday": details.birthday,
+        "Deathday": details.deathday,
+        "PlaceOfBirth": details.place_of_birth,
+        "KnownForDepartment": details.known_for_department,
+        "PosterUrl": details.profile_path.as_deref().map(image_url),
         "ProviderIds": {"Tmdb": details.id.to_string()}
     })
 }
@@ -1428,7 +1652,7 @@ fn collection_details(details: TmdbCollectionDetails) -> Value {
 async fn credits(params: Value) -> Result<Value, PluginRpcError> {
     let request = parse_request(params)?;
     let item_type = request.item_type.as_deref().unwrap_or("Movie");
-    if !matches!(item_type, "Movie" | "Series") {
+    if !matches!(item_type, "Movie" | "Series" | "TvSeries") {
         return Err(PluginRpcError {
             code: "PLUGIN_PROVIDER_NOT_FOUND".to_owned(),
             message: "credits are only available for movies and series".to_owned(),
@@ -1441,7 +1665,7 @@ async fn credits(params: Value) -> Result<Value, PluginRpcError> {
     let client = client().await?;
     let response = match item_type {
         "Movie" => client.movie_credits(id, &language).await,
-        "Series" => client.tv_credits(id, &language).await,
+        "Series" | "TvSeries" => client.tv_credits(id, &language).await,
         _ => {
             return Err(PluginRpcError {
                 code: "PLUGIN_PROVIDER_NOT_FOUND".to_owned(),
@@ -1725,10 +1949,19 @@ fn invalid(message: &str) -> PluginRpcError {
 }
 
 fn tmdb_error(error: luxd::application::tmdb::TmdbError) -> PluginRpcError {
-    let code = if matches!(error, luxd::application::tmdb::TmdbError::NotFound) {
-        "PLUGIN_PROVIDER_NOT_FOUND"
-    } else {
-        "PLUGIN_PROVIDER_ERROR"
+    use luxd::application::tmdb::TmdbError;
+    let code = match &error {
+        TmdbError::NotFound => "PLUGIN_PROVIDER_NOT_FOUND",
+        TmdbError::Timeout => "PLUGIN_TIMEOUT",
+        TmdbError::RateLimited => "PLUGIN_RATE_LIMITED",
+        TmdbError::MissingToken | TmdbError::Upstream { status: 401 | 403 } => "PLUGIN_AUTH_FAILED",
+        TmdbError::InvalidRequest(_) => "PLUGIN_INVALID_REQUEST",
+        TmdbError::InvalidResponse(_) => "PLUGIN_INVALID_RESPONSE",
+        TmdbError::Transport(_)
+        | TmdbError::ClientBuild(_)
+        | TmdbError::Upstream { status: 500..=599 } => "PLUGIN_UNAVAILABLE",
+        TmdbError::InvalidBaseUrl(_) | TmdbError::InvalidProxyUrl(_) => "PLUGIN_INVALID_CONFIG",
+        TmdbError::Upstream { .. } => "PLUGIN_PROVIDER_ERROR",
     };
     PluginRpcError {
         code: code.to_owned(),
@@ -2449,5 +2682,135 @@ mod tests {
             default_for("profileMinWidth"),
             Some(DEFAULT_PROFILE_MIN_WIDTH)
         );
+    }
+
+    #[test]
+    fn movie_person_episode_and_series_details_match_host_schema() {
+        let movie = movie_details(TmdbMovieDetails {
+            id: 438631,
+            title: Some("沙丘".to_owned()),
+            original_title: Some("Dune".to_owned()),
+            overview: Some("简介".to_owned()),
+            tagline: None,
+            homepage: None,
+            release_date: Some("2021-10-22".to_owned()),
+            status: Some("Released".to_owned()),
+            original_language: Some("en".to_owned()),
+            vote_average: Some(7.8),
+            vote_count: Some(10000),
+            popularity: None,
+            adult: None,
+            budget: None,
+            revenue: None,
+            runtime: Some(155),
+            poster_path: Some("/poster.jpg".to_owned()),
+            backdrop_path: Some("/backdrop.jpg".to_owned()),
+            genres: Vec::new(),
+            production_countries: Vec::new(),
+            production_companies: Vec::new(),
+            certification: Some("PG-13".to_owned()),
+            belongs_to_collection: None,
+            images: None,
+            credits: None,
+            external_ids: None,
+            videos: None,
+            translations: None,
+            release_dates: None,
+            alternative_titles: None,
+        });
+        assert_eq!(movie["PremiereDate"], json!("2021-10-22"));
+        assert_eq!(movie["ProductionYear"], json!(2021));
+
+        let person = person_details(TmdbPersonDetails {
+            id: 1,
+            name: Some("Denis Villeneuve".to_owned()),
+            biography: Some("Director".to_owned()),
+            birthday: Some("1967-10-03".to_owned()),
+            deathday: None,
+            known_for_department: Some("Directing".to_owned()),
+            place_of_birth: Some("Quebec, Canada".to_owned()),
+            profile_path: Some("/p.jpg".to_owned()),
+        });
+        assert_eq!(person["Birthday"], json!("1967-10-03"));
+        assert_eq!(person["PlaceOfBirth"], json!("Quebec, Canada"));
+        assert_eq!(person["KnownForDepartment"], json!("Directing"));
+
+        let episode = episode_details(TmdbEpisodeDetails {
+            id: 99,
+            name: Some("Pilot".to_owned()),
+            runtime: Some(58),
+            still_path: Some("/still.jpg".to_owned()),
+            ..TmdbEpisodeDetails::default()
+        });
+        assert_eq!(episode["Runtime"], json!(58));
+        assert_eq!(
+            episode["BackdropUrl"],
+            json!("https://image.tmdb.org/t/p/original/still.jpg")
+        );
+
+        let series = series_details(TmdbSeriesDetails {
+            id: 1396,
+            name: Some("绝命毒师".to_owned()),
+            poster_path: Some("/s.jpg".to_owned()),
+            backdrop_path: Some("/b.jpg".to_owned()),
+            certification: Some("TV-MA".to_owned()),
+            ..TmdbSeriesDetails::default()
+        });
+        assert_eq!(
+            series["PosterUrl"],
+            json!("https://image.tmdb.org/t/p/original/s.jpg")
+        );
+        assert_eq!(series["OfficialRating"], json!("TV-MA"));
+    }
+
+    #[test]
+    fn tmdb_errors_map_to_canonical_plugin_error_codes() {
+        use luxd::application::tmdb::TmdbError;
+        assert_eq!(
+            tmdb_error(TmdbError::NotFound).code,
+            "PLUGIN_PROVIDER_NOT_FOUND"
+        );
+        assert_eq!(tmdb_error(TmdbError::Timeout).code, "PLUGIN_TIMEOUT");
+        assert_eq!(
+            tmdb_error(TmdbError::RateLimited).code,
+            "PLUGIN_RATE_LIMITED"
+        );
+        assert_eq!(
+            tmdb_error(TmdbError::Upstream { status: 401 }).code,
+            "PLUGIN_AUTH_FAILED"
+        );
+        assert_eq!(
+            tmdb_error(TmdbError::Upstream { status: 503 }).code,
+            "PLUGIN_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn include_image_language_param_expands_base_languages_and_null() {
+        assert_eq!(
+            luxd::application::tmdb::include_image_language_param(&[
+                "zh-CN".to_owned(),
+                "ja-JP".to_owned()
+            ]),
+            "zh-CN,zh,ja-JP,ja,en,null"
+        );
+    }
+
+    #[test]
+    fn single_language_translation_still_fills_same_script_region_variant() {
+        let translations = TmdbTranslationsResponse {
+            id: 42,
+            translations: vec![TmdbTranslation {
+                iso_639_1: "zh".to_owned(),
+                iso_3166_1: "SG".to_owned(),
+                data: TmdbTranslationData {
+                    title: Some("新加坡译名".to_owned()),
+                    ..TmdbTranslationData::default()
+                },
+            }],
+        };
+        let selected = translation_data_for(Some(&translations), &["zh-CN".to_owned()]);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].title.as_deref(), Some("新加坡译名"));
     }
 }

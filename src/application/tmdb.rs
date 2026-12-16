@@ -43,10 +43,10 @@ impl Default for TmdbClientConfig {
             follow_redirects: true,
             api_key: None,
             read_access_token: None,
-            timeout: Duration::from_secs(10),
-            max_retries: 3,
+            timeout: Duration::from_secs(8),
+            max_retries: 2,
             initial_backoff: Duration::from_millis(250),
-            max_backoff: Duration::from_secs(4),
+            max_backoff: Duration::from_secs(3),
             retry_jitter: Duration::from_millis(100),
             requests_per_second: TMDB_REQUESTS_PER_SECOND,
         }
@@ -118,7 +118,9 @@ impl TmdbClient {
             let nanos = (1_000_000_000_u64 / u64::from(requests_per_second)).max(1);
             Duration::from_nanos(nanos)
         });
-        let http = Client::builder().timeout(config.timeout);
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(config.timeout);
         let http = if config.follow_redirects {
             http
         } else {
@@ -195,6 +197,12 @@ impl TmdbClient {
                     .map(TmdbCredential::ReadAccessToken)
             })
             .unwrap_or_else(|| TmdbCredential::ApiKey(EMBEDDED_TMDB_API_KEY.to_owned()));
+        let configured_api_key = configured_api_key
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let configured_token = configured_token
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         let config = TmdbClientConfig {
             base_url: configured_base_url
                 .filter(|value| !value.trim().is_empty())
@@ -203,7 +211,7 @@ impl TmdbClient {
             proxy_url: proxy_url_from_env()
                 .map_err(|error| TmdbError::InvalidProxyUrl(error.to_string()))?,
             api_key: configured_api_key.or(environment_api_key),
-            read_access_token: environment_token.or(configured_token),
+            read_access_token: configured_token.or(environment_token),
             ..TmdbClientConfig::default()
         };
         Self::new_with_fallback(config, Some(fallback_credential))
@@ -310,10 +318,11 @@ impl TmdbClient {
         self.alternative_titles("movie", movie_id).await
     }
 
-    pub async fn movie_details_with_append(
+    pub async fn movie_details_for_metadata(
         &self,
         movie_id: i64,
         language: &str,
+        include_alternative_titles: bool,
     ) -> Result<TmdbMovieDetails, TmdbError> {
         if movie_id <= 0 || language.trim().is_empty() {
             return Err(TmdbError::InvalidRequest(
@@ -321,12 +330,58 @@ impl TmdbClient {
             ));
         }
         let endpoint = format!("3/movie/{movie_id}");
+        let append = if include_alternative_titles {
+            "translations,release_dates,alternative_titles"
+        } else {
+            "translations,release_dates"
+        };
         let params = [
             ("language", language.trim().to_owned()),
-            (
-                "append_to_response",
-                "images,credits,external_ids,videos,translations".to_owned(),
-            ),
+            ("append_to_response", append.to_owned()),
+        ];
+        let details: TmdbMovieDetails = self.request_json(&endpoint, &params).await?;
+        if details.id <= 0 {
+            return Err(TmdbError::InvalidResponse(
+                "movie details ID is invalid".to_owned(),
+            ));
+        }
+        Ok(details)
+    }
+
+    pub async fn movie_details_with_append(
+        &self,
+        movie_id: i64,
+        language: &str,
+    ) -> Result<TmdbMovieDetails, TmdbError> {
+        self.movie_details_with_append_for_languages(movie_id, &[language.trim().to_owned()], false)
+            .await
+    }
+
+    pub async fn movie_details_with_append_for_languages(
+        &self,
+        movie_id: i64,
+        languages: &[String],
+        include_alternative_titles: bool,
+    ) -> Result<TmdbMovieDetails, TmdbError> {
+        let language = languages.first().map(String::as_str).unwrap_or("").trim();
+        if movie_id <= 0 || language.is_empty() {
+            return Err(TmdbError::InvalidRequest(
+                "movie ID and language are required".to_owned(),
+            ));
+        }
+        let endpoint = format!("3/movie/{movie_id}");
+        let append = if include_alternative_titles {
+            "images,credits,external_ids,videos,translations,release_dates,alternative_titles"
+        } else {
+            "images,credits,external_ids,videos,translations,release_dates"
+        };
+        let image_languages = include_image_language_param(languages);
+        let video_languages = include_video_language_param(languages);
+        let params = [
+            ("language", language.to_owned()),
+            ("append_to_response", append.to_owned()),
+            ("include_image_language", image_languages),
+            ("include_video_language", video_languages),
         ];
         let details: TmdbMovieDetails = self.request_json(&endpoint, &params).await?;
         if details.id <= 0 {
@@ -466,19 +521,62 @@ impl TmdbClient {
         self.alternative_titles("tv", series_id).await
     }
 
+    pub async fn series_details_for_metadata(
+        &self,
+        series_id: i64,
+        language: &str,
+        include_alternative_titles: bool,
+    ) -> Result<TmdbSeriesDetails, TmdbError> {
+        validate_id_language(series_id, language, "series")?;
+        let endpoint = format!("3/tv/{series_id}");
+        let append = if include_alternative_titles {
+            "translations,content_ratings,alternative_titles"
+        } else {
+            "translations,content_ratings"
+        };
+        let params = [
+            ("language", language.trim().to_owned()),
+            ("append_to_response", append.to_owned()),
+        ];
+        let details: TmdbSeriesDetails = self.request_json(&endpoint, &params).await?;
+        validate_id(details.id, "series details")?;
+        Ok(details)
+    }
+
     pub async fn series_details_with_append(
         &self,
         series_id: i64,
         language: &str,
     ) -> Result<TmdbSeriesDetails, TmdbError> {
+        self.series_details_with_append_for_languages(
+            series_id,
+            &[language.trim().to_owned()],
+            false,
+        )
+        .await
+    }
+
+    pub async fn series_details_with_append_for_languages(
+        &self,
+        series_id: i64,
+        languages: &[String],
+        include_alternative_titles: bool,
+    ) -> Result<TmdbSeriesDetails, TmdbError> {
+        let language = languages.first().map(String::as_str).unwrap_or("").trim();
         validate_id_language(series_id, language, "series")?;
         let endpoint = format!("3/tv/{series_id}");
+        let append = if include_alternative_titles {
+            "images,credits,external_ids,videos,translations,content_ratings,alternative_titles"
+        } else {
+            "images,credits,external_ids,videos,translations,content_ratings"
+        };
+        let image_languages = include_image_language_param(languages);
+        let video_languages = include_video_language_param(languages);
         let params = [
-            ("language", language.trim().to_owned()),
-            (
-                "append_to_response",
-                "images,credits,external_ids,videos,translations".to_owned(),
-            ),
+            ("language", language.to_owned()),
+            ("append_to_response", append.to_owned()),
+            ("include_image_language", image_languages),
+            ("include_video_language", video_languages),
         ];
         let details: TmdbSeriesDetails = self.request_json(&endpoint, &params).await?;
         validate_id(details.id, "series details")?;
@@ -730,7 +828,7 @@ impl TmdbClient {
             ("language", language.trim().to_owned()),
             (
                 "include_image_language",
-                format!("{},en,null", language.trim()),
+                include_image_language_param(&[language.trim().to_owned()]),
             ),
         ];
         self.request_json(&endpoint, &params).await
@@ -770,7 +868,7 @@ impl TmdbClient {
             ("language", language.trim().to_owned()),
             (
                 "include_image_language",
-                format!("{},en,null", language.trim()),
+                include_image_language_param(&[language.trim().to_owned()]),
             ),
         ];
         self.request_json(&endpoint, &params).await
@@ -813,7 +911,7 @@ impl TmdbClient {
             ("language", language.trim().to_owned()),
             (
                 "include_image_language",
-                format!("{},en,null", language.trim()),
+                include_image_language_param(&[language.trim().to_owned()]),
             ),
         ];
         self.request_json(&endpoint, &params).await
@@ -925,8 +1023,9 @@ impl TmdbClient {
             .iter()
             .map(|(key, value)| (key.as_ref().to_owned(), value.clone()))
             .collect::<Vec<_>>();
-        let value = self.request_value(endpoint, &params).await?;
-        serde_json::from_value(value).map_err(|error| TmdbError::InvalidResponse(error.to_string()))
+        let bytes = self.request_bytes(endpoint, &params).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| TmdbError::InvalidResponse(error.to_string()))
     }
 
     pub async fn request_value(
@@ -934,6 +1033,16 @@ impl TmdbClient {
         endpoint: &str,
         params: &[(String, String)],
     ) -> Result<serde_json::Value, TmdbError> {
+        let bytes = self.request_bytes(endpoint, params).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| TmdbError::InvalidResponse(error.to_string()))
+    }
+
+    async fn request_bytes(
+        &self,
+        endpoint: &str,
+        params: &[(String, String)],
+    ) -> Result<Vec<u8>, TmdbError> {
         let mut url = self
             .base_url
             .join(endpoint)
@@ -972,24 +1081,50 @@ impl TmdbClient {
                     }
                     return Err(TmdbError::Timeout);
                 }
-                Err(_) => return Err(TmdbError::Transport("request failed".to_owned())),
+                Err(error) if error.is_connect() => {
+                    if retry_count < self.max_retries {
+                        drop(request_permit);
+                        self.wait_before_retry(retry_count, None).await;
+                        retry_count += 1;
+                        continue;
+                    }
+                    return Err(TmdbError::Transport(error.without_url().to_string()));
+                }
+                Err(error) => {
+                    return Err(TmdbError::Transport(error.without_url().to_string()));
+                }
             };
             let status = response.status();
             let retry_after = retry_after(&response);
             if status.is_success() {
-                let bytes = response.bytes().await.map_err(classify_transport_error)?;
-                if bytes.len() > MAX_RESPONSE_BYTES {
-                    return Err(TmdbError::InvalidResponse(
-                        "TMDb response is too large".to_owned(),
-                    ));
+                match response.bytes().await {
+                    Ok(bytes) => {
+                        if bytes.len() > MAX_RESPONSE_BYTES {
+                            return Err(TmdbError::InvalidResponse(
+                                "TMDb response is too large".to_owned(),
+                            ));
+                        }
+                        return Ok(bytes.to_vec());
+                    }
+                    Err(error) => {
+                        if retry_count < self.max_retries {
+                            drop(request_permit);
+                            self.wait_before_retry(retry_count, None).await;
+                            retry_count += 1;
+                            continue;
+                        }
+                        return Err(classify_transport_error(error));
+                    }
                 }
-                return serde_json::from_slice(&bytes)
-                    .map_err(|error| TmdbError::InvalidResponse(error.to_string()));
             }
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(TmdbError::NotFound);
             }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let shared_cooldown = retry_after
+                    .unwrap_or(Duration::from_secs(1))
+                    .min(Duration::from_secs(5));
+                self.push_rate_limit_cooldown(shared_cooldown).await;
                 if retry_count < self.max_retries {
                     drop(request_permit);
                     self.wait_before_retry(retry_count, retry_after).await;
@@ -1007,6 +1142,14 @@ impl TmdbClient {
             return Err(TmdbError::Upstream {
                 status: status.as_u16(),
             });
+        }
+    }
+
+    async fn push_rate_limit_cooldown(&self, cooldown: Duration) {
+        let mut next_request = self.next_request.lock().await;
+        let target = Instant::now() + cooldown;
+        if target > *next_request {
+            *next_request = target;
         }
     }
 
@@ -1080,8 +1223,46 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|seconds| Duration::from_secs(seconds.min(8)))
+}
+
+pub fn include_image_language_param(languages: &[String]) -> String {
+    let mut parts = Vec::new();
+    for language in languages {
+        let trimmed = language.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !parts
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            parts.push(trimmed.to_owned());
+        }
+        if let Some((base, _)) = trimmed.split_once('-') {
+            if !base.is_empty()
+                && !parts
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(base))
+            {
+                parts.push(base.to_owned());
+            }
+        }
+    }
+    for default in ["en", "null"] {
+        if !parts
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(default))
+        {
+            parts.push(default.to_owned());
+        }
+    }
+    parts.join(",")
+}
+
+pub fn include_video_language_param(languages: &[String]) -> String {
+    include_image_language_param(languages)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1092,7 +1273,7 @@ pub struct TmdbMovieSearchResponse {
     pub results: Vec<TmdbMovieSummary>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct TmdbMovieSummary {
     pub id: i64,
     pub title: Option<String>,
@@ -1101,6 +1282,10 @@ pub struct TmdbMovieSummary {
     pub release_date: Option<String>,
     pub original_language: Option<String>,
     pub vote_average: Option<f64>,
+    #[serde(default)]
+    pub poster_path: Option<String>,
+    #[serde(default)]
+    pub backdrop_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -1167,6 +1352,10 @@ pub struct TmdbMovieDetails {
     pub videos: Option<TmdbVideosResponse>,
     #[serde(default)]
     pub translations: Option<TmdbTranslationsResponse>,
+    #[serde(default)]
+    pub release_dates: Option<TmdbReleaseDatesResponse>,
+    #[serde(default)]
+    pub alternative_titles: Option<TmdbAlternativeTitlesResponse>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -1200,6 +1389,7 @@ pub struct TmdbTranslationData {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 pub struct TmdbAlternativeTitlesResponse {
+    #[serde(default)]
     pub id: i64,
     #[serde(default, alias = "titles")]
     pub results: Vec<TmdbAlternativeTitle>,
@@ -1311,15 +1501,30 @@ pub struct TmdbSeriesDetails {
     pub name: Option<String>,
     pub original_name: Option<String>,
     pub overview: Option<String>,
+    pub tagline: Option<String>,
+    pub homepage: Option<String>,
     pub first_air_date: Option<String>,
     pub last_air_date: Option<String>,
     pub status: Option<String>,
     pub original_language: Option<String>,
     pub vote_average: Option<f64>,
+    pub vote_count: Option<i64>,
     pub number_of_seasons: Option<i32>,
     pub number_of_episodes: Option<i32>,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<TmdbNamedValue>,
+    #[serde(default)]
+    pub production_countries: Vec<TmdbProductionCountry>,
+    #[serde(default)]
+    pub origin_country: Vec<String>,
+    #[serde(default)]
+    pub production_companies: Vec<TmdbNamedValue>,
+    #[serde(default)]
+    pub networks: Vec<TmdbNamedValue>,
+    #[serde(skip)]
+    pub certification: Option<String>,
     #[serde(default)]
     pub seasons: Vec<TmdbSeasonSummary>,
     #[serde(default)]
@@ -1332,6 +1537,43 @@ pub struct TmdbSeriesDetails {
     pub videos: Option<TmdbVideosResponse>,
     #[serde(default)]
     pub translations: Option<TmdbTranslationsResponse>,
+    #[serde(default)]
+    pub content_ratings: Option<TmdbContentRatingsResponse>,
+    #[serde(default)]
+    pub alternative_titles: Option<TmdbAlternativeTitlesResponse>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+pub struct TmdbContentRatingsResponse {
+    #[serde(default)]
+    pub results: Vec<TmdbContentRatingEntry>,
+}
+
+impl TmdbContentRatingsResponse {
+    pub fn certification(&self, preferred_region: &str) -> Option<&str> {
+        let preferred_region = preferred_region.trim();
+        let preferred = self
+            .results
+            .iter()
+            .find(|entry| {
+                entry
+                    .iso_3166_1
+                    .as_deref()
+                    .is_some_and(|region| region.eq_ignore_ascii_case(preferred_region))
+            })
+            .and_then(|entry| non_empty(entry.rating.as_deref()));
+        preferred.or_else(|| {
+            self.results
+                .iter()
+                .find_map(|entry| non_empty(entry.rating.as_deref()))
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+pub struct TmdbContentRatingEntry {
+    pub iso_3166_1: Option<String>,
+    pub rating: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]

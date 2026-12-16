@@ -18,7 +18,6 @@
   "supportedItemTypes": [
     "Movie",
     "Series",
-    "Season",
     "Episode"
   ],
   "capabilities": [
@@ -83,9 +82,13 @@
         {
           "value": "letterboxd",
           "label": "Letterboxd"
+        },
+        {
+          "value": "mal",
+          "label": "MyAnimeList"
         }
       ],
-      "description": "仅影响返回结果里的 primary 字段，不会改变各源原始值。"
+      "description": "设置返回结果的 primary 主评分源；选为 Trakt / IMDb / TMDb 时也会优先作为 writeback 主评分来源。"
     },
     {
       "key": "schedule",
