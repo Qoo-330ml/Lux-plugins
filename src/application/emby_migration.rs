@@ -6,11 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
+use reqwest::{Client, StatusCode, Url, header::RETRY_AFTER, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::net::lookup_host;
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{net::lookup_host, sync::Mutex, task::JoinSet, time::sleep};
 
 use crate::{
     application::plugin_protocol::PluginRpcError,
@@ -18,7 +17,9 @@ use crate::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RPC_RESPONSE_BYTES: usize = 3_800_000;
 const MAX_PAGE_SIZE: u32 = 500;
 const MAX_USER_COUNT: usize = 10_000;
 const MAX_USER_READ_CONCURRENCY: usize = 8;
@@ -27,6 +28,10 @@ const MAX_ITEM_COUNT: usize = 100_000;
 const MAX_ID_LENGTH: usize = 256;
 const MAX_TEXT_LENGTH: usize = 1024;
 const EMBY_CLIENT_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_CACHED_CLIENTS: usize = 8;
+const MAX_GET_RETRIES: usize = 2;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
+const EMBY_AUTHORIZATION_HEADER: &str = "MediaBrowser Client=\"Lux\", Device=\"Lux Server\", DeviceId=\"lux-emby-migration\", Version=\"0.1.6\"";
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum MigrationInputError {
@@ -299,24 +304,32 @@ struct CachedEmbyClient {
 }
 
 // The plugin process handles many migration pages over one long-lived RPC
-// session. Reuse the validated HTTP client for the current source so every
-// page does not repeat DNS resolution, socket address validation, and
-// reqwest client construction. The key includes all source security inputs,
-// so changing the endpoint, token, or private-network approval invalidates it.
-static EMBY_CLIENT_CACHE: OnceLock<Mutex<Option<CachedEmbyClient>>> = OnceLock::new();
+// session. Reuse validated HTTP clients in a small LRU cache so concurrent
+// sources do not thrash DNS resolution or client construction, and never hold
+// the cache mutex while performing network DNS lookups.
+static EMBY_CLIENT_CACHE: OnceLock<Mutex<Vec<CachedEmbyClient>>> = OnceLock::new();
 
 async fn cached_emby_client(source: EmbySource) -> Result<EmbyClient, MigrationError> {
     let key = EmbyClientCacheKey::from(&source);
-    let cache = EMBY_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
-    let mut cached = cache.lock().await;
-    if let Some(entry) = cached.as_ref()
-        && entry.key == key
-        && entry.created_at.elapsed() < EMBY_CLIENT_CACHE_TTL
+    let cache = EMBY_CLIENT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     {
-        return Ok(entry.client.clone());
+        let mut entries = cache.lock().await;
+        entries.retain(|entry| entry.created_at.elapsed() < EMBY_CLIENT_CACHE_TTL);
+        if let Some(position) = entries.iter().position(|entry| entry.key == key) {
+            let entry = entries.remove(position);
+            let client = entry.client.clone();
+            entries.push(entry);
+            return Ok(client);
+        }
     }
+
     let client = EmbyClient::new(source).await?;
-    *cached = Some(CachedEmbyClient {
+    let mut entries = cache.lock().await;
+    entries.retain(|entry| entry.created_at.elapsed() < EMBY_CLIENT_CACHE_TTL && entry.key != key);
+    if entries.len() >= MAX_CACHED_CLIENTS {
+        entries.remove(0);
+    }
+    entries.push(CachedEmbyClient {
         key,
         client: client.clone(),
         created_at: Instant::now(),
@@ -330,12 +343,21 @@ impl EmbyClient {
             return Err(MigrationError::Input(MigrationInputError::InvalidBaseUrl));
         }
         let base_url = validate_emby_base_url(&source.base_url, source.allow_private_network)?;
-        let (host, address) = resolve_emby_address(&base_url, source.allow_private_network).await?;
-        let builder = client_builder_from_env()
-            .map_err(|_| MigrationError::Internal)?
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(Policy::none())
-            .resolve(&host, address);
+        let resolved = resolve_emby_addresses(&base_url, source.allow_private_network).await?;
+        let target_is_private = resolved
+            .addresses
+            .iter()
+            .all(|address| is_private_or_reserved(address.ip()));
+        let mut builder = if target_is_private {
+            Client::builder()
+        } else {
+            client_builder_from_env().map_err(|_| MigrationError::Internal)?
+        }
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(Policy::none());
+        if let Some(domain) = resolved.domain.as_deref() {
+            builder = builder.resolve_to_addrs(domain, &resolved.addresses);
+        }
         let client = builder.build().map_err(|_| MigrationError::Internal)?;
         Ok(Self {
             client,
@@ -353,16 +375,43 @@ impl EmbyClient {
             .base_url
             .join(path)
             .map_err(|_| MigrationError::Input(MigrationInputError::InvalidBaseUrl))?;
-        let response = self
-            .client
-            .get(url)
-            .header("X-Emby-Token", &self.api_key)
-            .header("Accept", "application/json")
-            .query(query)
-            .send()
-            .await
-            .map_err(|_| MigrationError::Upstream)?;
-        decode_json_response(response).await
+        let mut attempt = 0_usize;
+        loop {
+            let response = self
+                .client
+                .get(url.clone())
+                .header("X-Emby-Token", &self.api_key)
+                .header("X-Emby-Authorization", EMBY_AUTHORIZATION_HEADER)
+                .header("Accept", "application/json")
+                .query(query)
+                .send()
+                .await;
+            match response {
+                Ok(response) => {
+                    let status = response.status();
+                    if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                        && attempt < MAX_GET_RETRIES
+                    {
+                        let delay = retry_delay_from_response(&response, attempt);
+                        attempt += 1;
+                        sleep(delay).await;
+                        continue;
+                    }
+                    return decode_json_response(response).await;
+                }
+                Err(error) => {
+                    if attempt < MAX_GET_RETRIES
+                        && (error.is_timeout() || error.is_connect() || error.is_request())
+                    {
+                        let delay = retry_backoff(attempt);
+                        attempt += 1;
+                        sleep(delay).await;
+                        continue;
+                    }
+                    return Err(MigrationError::Upstream);
+                }
+            }
+        }
     }
 
     async fn post_json<T: for<'de> Deserialize<'de>>(
@@ -378,6 +427,7 @@ impl EmbyClient {
             .client
             .post(url)
             .header("X-Emby-Token", &self.api_key)
+            .header("X-Emby-Authorization", EMBY_AUTHORIZATION_HEADER)
             .header("Accept", "application/json")
             .json(&body)
             .send()
@@ -385,6 +435,24 @@ impl EmbyClient {
             .map_err(|_| MigrationError::Upstream)?;
         decode_json_response(response).await
     }
+}
+
+fn retry_backoff(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(250),
+        1 => Duration::from_millis(750),
+        _ => Duration::from_millis(1500),
+    }
+}
+
+fn retry_delay_from_response(response: &reqwest::Response, attempt: usize) -> Duration {
+    response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|seconds| Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+        .unwrap_or_else(|| retry_backoff(attempt))
 }
 
 #[derive(Debug, Deserialize)]
@@ -427,6 +495,16 @@ struct RawUserPolicy {
     enable_remote_access: bool,
     #[serde(rename = "EnableContentDownloading", default)]
     enable_content_downloading: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUserQueryPage {
+    #[serde(rename = "Items", default)]
+    items: Vec<RawUser>,
+    #[serde(rename = "TotalRecordCount")]
+    total_record_count: Option<u32>,
+    #[serde(rename = "StartIndex")]
+    start_index: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -642,8 +720,19 @@ fn project_item_user_data(item: &mut MigratableItem, fields: Option<&[UserStateF
     }
 }
 
+fn serialize_bounded_rpc_value<T: Serialize>(value: T) -> Result<Value, PluginRpcError> {
+    let serialized = serde_json::to_vec(&value).map_err(|_| invalid_response())?;
+    if serialized.len() > MAX_RPC_RESPONSE_BYTES {
+        return Err(PluginRpcError {
+            code: "PLUGIN_INVALID_RESPONSE".to_owned(),
+            message: "Emby migration page response exceeds host frame size limit".to_owned(),
+        });
+    }
+    serde_json::from_slice(&serialized).map_err(|_| invalid_response())
+}
+
 fn serialize_user_page(page: UserPage) -> Result<Value, PluginRpcError> {
-    serde_json::to_value(page).map_err(|_| invalid_response())
+    serialize_bounded_rpc_value(page)
 }
 
 async fn fetch_selected_users(
@@ -666,11 +755,15 @@ async fn fetch_selected_users(
                     .filter(|fields| !fields.is_empty())
                     .map(|fields| vec![("Fields", fields.to_owned())])
                     .unwrap_or_default();
-                let user = client
+                match client
                     .get_json::<RawUser>(&format!("Users/{user_id}"), &query)
                     .await
-                    .map_err(to_rpc_error)?;
-                Ok::<_, PluginRpcError>((index, user))
+                {
+                    Ok(user) => Ok::<_, PluginRpcError>((index, Some(user))),
+                    // Skip individually deleted/missing users instead of aborting the whole batch.
+                    Err(MigrationError::Unsupported) => Ok((index, None)),
+                    Err(error) => Err(to_rpc_error(error)),
+                }
             });
             next_index += 1;
         }
@@ -679,7 +772,7 @@ async fn fetch_selected_users(
             break;
         };
         match result {
-            Ok(Ok((index, user))) => users[index] = Some(user),
+            Ok(Ok((index, user))) => users[index] = user,
             Ok(Err(error)) => {
                 pending.abort_all();
                 return Err(error);
@@ -750,52 +843,104 @@ pub async fn list_users(params: Value) -> Result<Value, PluginRpcError> {
     } = request;
     let client = cached_emby_client(source).await.map_err(to_rpc_error)?;
     let fields_query = user_fields.as_deref().map(emby_user_fields_query);
-    let mut users = if let Some(user_ids) = user_ids {
-        fetch_selected_users(&client, user_ids, fields_query.clone()).await?
-    } else {
-        let mut query = Vec::new();
-        if let Some(start_index) = start_index {
-            query.push(("StartIndex", start_index.to_string()));
+    let search_trimmed = search
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let PaginatedRawUsers {
+        users,
+        start_index: page_start_index,
+        total_record_count: page_total_record_count,
+        next_start_index: page_next_start_index,
+    } = if let Some(user_ids) = user_ids {
+        let mut users = fetch_selected_users(&client, user_ids, fields_query.clone()).await?;
+        if let Some(search) = search_trimmed.map(str::to_lowercase) {
+            users.retain(|user| user.name.to_lowercase().contains(&search));
         }
-        if let Some(limit) = limit {
-            query.push(("Limit", limit.clamp(1, MAX_PAGE_SIZE).to_string()));
-        }
-        if let Some(search) = search.as_deref().filter(|value| !value.trim().is_empty()) {
-            query.push(("SearchTerm", search.trim().to_owned()));
+        paginate_users_locally(users, start_index, limit)?
+    } else if start_index.is_some() || limit.is_some() {
+        let effective_start = start_index.unwrap_or(0);
+        let effective_limit = limit
+            .unwrap_or_else(default_page_size)
+            .clamp(1, MAX_PAGE_SIZE);
+        let mut query = vec![
+            ("StartIndex", effective_start.to_string()),
+            ("Limit", effective_limit.to_string()),
+        ];
+        if let Some(search) = search_trimmed {
+            query.push(("SearchTerm", search.to_owned()));
         }
         if let Some(fields) = fields_query.as_deref().filter(|fields| !fields.is_empty()) {
             query.push(("Fields", fields.to_owned()));
         }
-        client
+        match client
+            .get_json::<RawUserQueryPage>("Users/Query", &query)
+            .await
+        {
+            Ok(page) => {
+                if page.items.len() > MAX_USER_COUNT {
+                    return Err(invalid_response());
+                }
+                let raw_count = u32::try_from(page.items.len()).map_err(|_| invalid_response())?;
+                let resolved_start = page.start_index.unwrap_or(effective_start);
+                let next_start = resolved_start.saturating_add(raw_count);
+                let has_more = match page.total_record_count {
+                    Some(total) => raw_count > 0 && next_start < total,
+                    None => raw_count >= effective_limit,
+                };
+                let next_start_index = has_more
+                    .then_some(next_start)
+                    .filter(|next| *next > resolved_start);
+                PaginatedRawUsers {
+                    users: page.items,
+                    start_index: Some(resolved_start),
+                    total_record_count: page.total_record_count,
+                    next_start_index,
+                }
+            }
+            Err(MigrationError::Unsupported) => {
+                // Older Emby servers without /Users/Query: request /Users WITHOUT StartIndex/Limit
+                // so compliant proxies cannot double-paginate before local slicing.
+                let mut fallback_query = Vec::new();
+                if let Some(fields) = fields_query.as_deref().filter(|fields| !fields.is_empty()) {
+                    fallback_query.push(("Fields", fields.to_owned()));
+                }
+                let mut users = client
+                    .get_json::<Vec<RawUser>>("Users", &fallback_query)
+                    .await
+                    .map_err(to_rpc_error)?;
+                if users.len() > MAX_USER_COUNT {
+                    return Err(invalid_response());
+                }
+                if let Some(search) = search_trimmed.map(str::to_lowercase) {
+                    users.retain(|user| user.name.to_lowercase().contains(&search));
+                }
+                paginate_users_locally(users, Some(effective_start), Some(effective_limit))?
+            }
+            Err(error) => return Err(to_rpc_error(error)),
+        }
+    } else {
+        let mut query = Vec::new();
+        if let Some(fields) = fields_query.as_deref().filter(|fields| !fields.is_empty()) {
+            query.push(("Fields", fields.to_owned()));
+        }
+        let mut users = client
             .get_json::<Vec<RawUser>>("Users", &query)
             .await
-            .map_err(to_rpc_error)?
-    };
-    if users.len() > MAX_USER_COUNT {
-        return Err(invalid_response());
-    }
-    let search = search
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_lowercase);
-    if let Some(search) = search.as_deref() {
-        users.retain(|user| user.name.to_lowercase().contains(search));
-    }
-    let total_record_count = u32::try_from(users.len()).map_err(|_| invalid_response())?;
-    let (start_index, next_start_index) = if let Some(start_index) = start_index {
-        let limit = limit
-            .unwrap_or_else(default_page_size)
-            .clamp(1, MAX_PAGE_SIZE);
-        let start = usize::try_from(start_index).map_err(|_| invalid_request())?;
-        let end = start.saturating_add(limit as usize).min(users.len());
-        let next = (end < users.len())
-            .then(|| u32::try_from(end).ok())
-            .flatten();
-        users = users.get(start..end).unwrap_or_default().to_vec();
-        (Some(start_index), next)
-    } else {
-        (None, None)
+            .map_err(to_rpc_error)?;
+        if users.len() > MAX_USER_COUNT {
+            return Err(invalid_response());
+        }
+        if let Some(search) = search_trimmed.map(str::to_lowercase) {
+            users.retain(|user| user.name.to_lowercase().contains(&search));
+        }
+        PaginatedRawUsers {
+            users,
+            start_index: None,
+            total_record_count: None,
+            next_start_index: None,
+        }
     };
     let library_folders = if should_read_library_folders {
         match client
@@ -834,8 +979,46 @@ pub async fn list_users(params: Value) -> Result<Value, PluginRpcError> {
         items,
         history_capability: HistoryCapability::ItemState,
         library_folders,
-        start_index,
-        total_record_count: (start_index.is_some()).then_some(total_record_count),
+        start_index: page_start_index,
+        total_record_count: page_total_record_count,
+        next_start_index: page_next_start_index,
+    })
+}
+
+struct PaginatedRawUsers {
+    users: Vec<RawUser>,
+    start_index: Option<u32>,
+    total_record_count: Option<u32>,
+    next_start_index: Option<u32>,
+}
+
+fn paginate_users_locally(
+    mut users: Vec<RawUser>,
+    start_index: Option<u32>,
+    limit: Option<u32>,
+) -> Result<PaginatedRawUsers, PluginRpcError> {
+    if users.len() > MAX_USER_COUNT {
+        return Err(invalid_response());
+    }
+    let total_record_count = u32::try_from(users.len()).map_err(|_| invalid_response())?;
+    let (resolved_start, next_start_index) = if let Some(start_index) = start_index {
+        let limit = limit
+            .unwrap_or_else(default_page_size)
+            .clamp(1, MAX_PAGE_SIZE);
+        let start = usize::try_from(start_index).map_err(|_| invalid_request())?;
+        let end = start.saturating_add(limit as usize).min(users.len());
+        let next = (end < users.len())
+            .then(|| u32::try_from(end).ok())
+            .flatten();
+        users = users.get(start..end).unwrap_or_default().to_vec();
+        (Some(start_index), next)
+    } else {
+        (None, None)
+    };
+    Ok(PaginatedRawUsers {
+        users,
+        start_index: resolved_start,
+        total_record_count: resolved_start.is_some().then_some(total_record_count),
         next_start_index,
     })
 }
@@ -980,19 +1163,20 @@ async fn list_items_internal(
     // retained after projection. A filtered-out or malformed record must not
     // make a later page disappear from the migration.
     let next_start = start_index.saturating_add(raw_item_count);
-    let has_more =
-        raw_total_record_count.is_some_and(|total| next_start < total) || raw_item_count >= limit;
+    let has_more = match raw_total_record_count {
+        Some(total) => raw_item_count > 0 && next_start < total,
+        None => raw_item_count >= limit,
+    };
     let next_start_index = has_more
         .then_some(next_start)
         .filter(|next| *next > start_index);
-    serde_json::to_value(ItemPage {
+    serialize_bounded_rpc_value(ItemPage {
         items,
         start_index,
         total_record_count: raw_total_record_count,
         next_start_index,
         history_capability: HistoryCapability::ItemState,
     })
-    .map_err(|_| invalid_response())
 }
 
 pub async fn authenticate_user(params: Value) -> Result<Value, PluginRpcError> {
@@ -1096,11 +1280,9 @@ fn map_item(item: RawItem) -> Result<MigratableItem, PluginRpcError> {
         .provider_ids
         .into_iter()
         .filter_map(|(key, value)| {
-            if valid_text(&key).is_ok() && valid_text(&value).is_ok() {
-                Some((key, value))
-            } else {
-                None
-            }
+            let key = sanitize_text(&key).ok()?;
+            let value = sanitize_text(&value).ok()?;
+            Some((key, value))
         })
         .collect();
     let user_data = item.user_data.map(map_user_data).transpose()?;
@@ -1108,19 +1290,17 @@ fn map_item(item: RawItem) -> Result<MigratableItem, PluginRpcError> {
         id: valid_text(&item.id)
             .map_err(|_| invalid_response())?
             .to_owned(),
-        name: valid_text(&item.name)
-            .map_err(|_| invalid_response())?
-            .to_owned(),
+        name: sanitize_text(&item.name).map_err(|_| invalid_response())?,
         item_type: valid_text(&item.item_type)
             .map_err(|_| invalid_response())?
             .to_owned(),
-        production_year: valid_nonnegative(item.production_year)?,
+        production_year: nonnegative_or_none(item.production_year),
         provider_ids,
         parent_id: optional_identifier(item.parent_id)?,
         series_id: optional_identifier(item.series_id)?,
         season_id: optional_identifier(item.season_id)?,
-        index_number: valid_nonnegative(item.index_number)?,
-        parent_index_number: valid_nonnegative(item.parent_index_number)?,
+        index_number: nonnegative_or_none(item.index_number),
+        parent_index_number: nonnegative_or_none(item.parent_index_number),
         user_data,
     })
 }
@@ -1177,6 +1357,21 @@ fn valid_text(value: &str) -> Result<&str, ()> {
     }
 }
 
+fn sanitize_text(value: &str) -> Result<String, ()> {
+    let cleaned = value
+        .chars()
+        .map(|character| {
+            if matches!(character, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    valid_text(trimmed).map(str::to_owned)
+}
+
 fn validate_identifier(value: &str) -> Result<&str, ()> {
     if value.is_empty()
         || value.len() > MAX_ID_LENGTH
@@ -1200,16 +1395,8 @@ fn optional_identifier(value: Option<String>) -> Result<Option<String>, PluginRp
         .transpose()
 }
 
-fn valid_nonnegative(value: Option<i64>) -> Result<Option<i64>, PluginRpcError> {
-    value
-        .map(|value| {
-            if value >= 0 {
-                Ok(value)
-            } else {
-                Err(invalid_response())
-            }
-        })
-        .transpose()
+fn nonnegative_or_none(value: Option<i64>) -> Option<i64> {
+    value.filter(|value| *value >= 0)
 }
 
 async fn decode_json_response<T: for<'de> Deserialize<'de>>(
@@ -1249,21 +1436,48 @@ async fn decode_json_response<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(&bytes).map_err(|_| MigrationError::InvalidResponse)
 }
 
-async fn resolve_emby_address(
+struct ResolvedEmbyTarget {
+    domain: Option<String>,
+    addresses: Vec<SocketAddr>,
+}
+
+fn parse_host_ip(host_str: &str) -> Option<IpAddr> {
+    let bare = host_str
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host_str);
+    bare.parse::<IpAddr>().ok()
+}
+
+async fn resolve_emby_addresses(
     url: &Url,
     allow_private_network: bool,
-) -> Result<(String, SocketAddr), MigrationError> {
-    let host = url
+) -> Result<ResolvedEmbyTarget, MigrationError> {
+    let host_str = url
         .host_str()
         .ok_or(MigrationError::Input(MigrationInputError::InvalidBaseUrl))?;
     let port = url
         .port_or_known_default()
         .ok_or(MigrationError::Input(MigrationInputError::InvalidBaseUrl))?;
-    let addresses = lookup_host((host, port))
+    if let Some(ip) = parse_host_ip(host_str) {
+        if is_private_or_reserved(ip) && !allow_private_network {
+            return Err(MigrationError::Input(
+                MigrationInputError::PrivateNetworkNotAllowed,
+            ));
+        }
+        return Ok(ResolvedEmbyTarget {
+            domain: None,
+            addresses: vec![SocketAddr::new(ip, port)],
+        });
+    }
+    let addresses = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup_host((host_str, port)))
         .await
         .map_err(|_| MigrationError::Upstream)?
+        .map_err(|_| MigrationError::Upstream)?
         .collect::<Vec<_>>();
-    let first = addresses.first().copied().ok_or(MigrationError::Upstream)?;
+    if addresses.is_empty() {
+        return Err(MigrationError::Upstream);
+    }
     for address in &addresses {
         if is_private_or_reserved(address.ip()) && !allow_private_network {
             return Err(MigrationError::Input(
@@ -1271,7 +1485,10 @@ async fn resolve_emby_address(
             ));
         }
     }
-    Ok((host.to_owned(), first))
+    Ok(ResolvedEmbyTarget {
+        domain: Some(host_str.to_owned()),
+        addresses,
+    })
 }
 
 fn default_page_size() -> u32 {
@@ -1824,7 +2041,7 @@ pub fn validate_emby_base_url(
     }
     let mut url = Url::parse(value).map_err(|_| MigrationInputError::InvalidBaseUrl)?;
     if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
+        || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -1832,23 +2049,24 @@ pub fn validate_emby_base_url(
     {
         return Err(MigrationInputError::InvalidBaseUrl);
     }
-    let host = url
-        .host_str()
-        .ok_or(MigrationInputError::InvalidBaseUrl)?
-        .to_ascii_lowercase();
-    let host_is_private_name = host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host.ends_with(".home.arpa");
-    if host_is_private_name && !allow_private_network {
-        return Err(MigrationInputError::PrivateNetworkNotAllowed);
-    }
-    if let Some(address) = host.parse::<IpAddr>().ok()
-        && is_private_or_reserved(address)
-        && !allow_private_network
-    {
-        return Err(MigrationInputError::PrivateNetworkNotAllowed);
+    let host_str = url.host_str().ok_or(MigrationInputError::InvalidBaseUrl)?;
+    if let Some(ip) = parse_host_ip(host_str) {
+        if is_private_or_reserved(ip) && !allow_private_network {
+            return Err(MigrationInputError::PrivateNetworkNotAllowed);
+        }
+    } else {
+        let normalized = host_str.trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(MigrationInputError::InvalidBaseUrl);
+        }
+        let host_is_private_name = normalized == "localhost"
+            || normalized.ends_with(".localhost")
+            || normalized.ends_with(".local")
+            || normalized.ends_with(".internal")
+            || normalized.ends_with(".home.arpa");
+        if host_is_private_name && !allow_private_network {
+            return Err(MigrationInputError::PrivateNetworkNotAllowed);
+        }
     }
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
@@ -1858,23 +2076,7 @@ pub fn validate_emby_base_url(
 }
 
 fn is_private_or_reserved(address: IpAddr) -> bool {
-    if !is_public_address(address) {
-        return true;
-    }
-    match address {
-        IpAddr::V4(value) => {
-            let octets = value.octets();
-            matches!(
-                (octets[0], octets[1], octets[2]),
-                (192, 0, _) | (198, 18, _) | (198, 19, _) | (198, 51, 100) | (203, 0, 113)
-            ) || octets[0] >= 240
-        }
-        IpAddr::V6(value) => {
-            let octets = value.octets();
-            (octets[0] & 0xfe) == 0xfc
-                || (octets[0] == 0x20 && octets[1] == 0x01 && octets[2] == 0x0d)
-        }
-    }
+    !is_public_address(address)
 }
 
 #[cfg(test)]
@@ -1913,11 +2115,210 @@ mod tests {
 
     #[test]
     fn rejects_shared_and_reserved_address_ranges_without_approval() {
-        for host in ["100.64.0.1", "198.18.0.1", "0.0.0.0"] {
+        for host in [
+            "100.64.0.1",
+            "198.18.0.1",
+            "0.0.0.0",
+            "[::1]",
+            "[fe80::1]",
+            "[::ffff:127.0.0.1]",
+            "localhost.",
+            "router.local.",
+        ] {
             assert_eq!(
                 validate_emby_base_url(&format!("http://{host}:8096"), false),
-                Err(MigrationInputError::PrivateNetworkNotAllowed)
+                Err(MigrationInputError::PrivateNetworkNotAllowed),
+                "{host} must be rejected without private network approval"
             );
         }
+        assert!(validate_emby_base_url("http://[::1]:8096", true).is_ok());
+        assert!(validate_emby_base_url("https://192.0.1.5:8920", false).is_ok());
+    }
+
+    #[test]
+    fn sanitizes_whitespace_controls_and_negative_optional_numbers_in_items() {
+        let item: super::RawItem = serde_json::from_value(serde_json::json!({
+            "Id": "movie-1",
+            "Name": "Title\tWith\nNewline",
+            "Type": "Movie",
+            "ProductionYear": -1,
+            "IndexNumber": -2,
+            "ParentIndexNumber": -3,
+            "ProviderIds": {" Tmdb ": " 42 "}
+        }))
+        .expect("fixture should parse");
+        let mapped = super::map_item(item).expect("sanitized item should map");
+        assert_eq!(mapped.name, "Title With Newline");
+        assert_eq!(mapped.production_year, None);
+        assert_eq!(mapped.index_number, None);
+        assert_eq!(mapped.parent_index_number, None);
+        assert_eq!(
+            mapped.provider_ids.get("Tmdb").map(String::as_str),
+            Some("42")
+        );
+    }
+
+    #[tokio::test]
+    async fn user_state_stops_at_exact_multiple_of_limit_without_extra_empty_page() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("request");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).await.expect("request bytes");
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8(request).expect("HTTP request");
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("x-emby-authorization:")
+            );
+            let body = r#"{"Items":[{"Id":"m1","Name":"A","Type":"Movie"},{"Id":"m2","Name":"B","Type":"Movie"}],"TotalRecordCount":2,"StartIndex":0}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("response");
+        });
+
+        let result = super::user_state(serde_json::json!({
+            "source": {
+                "baseUrl": format!("http://{address}"),
+                "apiKey": "test-key",
+                "allowPrivateNetwork": true,
+            },
+            "userId": "user-1",
+            "startIndex": 0,
+            "limit": 2,
+            "stateFilter": "PLAYED",
+        }))
+        .await
+        .expect("exact multiple page should succeed");
+
+        assert!(result["nextStartIndex"].is_null());
+        server.await.expect("server should finish");
+    }
+
+    #[tokio::test]
+    async fn list_users_prefers_users_query_and_avoids_double_pagination() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("request");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).await.expect("request bytes");
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8(request).expect("HTTP request");
+            assert!(request.starts_with("GET /Users/Query?"));
+            assert!(request.contains("StartIndex=2"));
+            assert!(request.contains("Limit=2"));
+            let body =
+                r#"{"Items":[{"Id":"u3","Name":"Charlie"}],"TotalRecordCount":3,"StartIndex":2}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("response");
+        });
+
+        let result = super::list_users(serde_json::json!({
+            "source": {
+                "baseUrl": format!("http://{address}"),
+                "apiKey": "test-key",
+                "allowPrivateNetwork": true,
+            },
+            "startIndex": 2,
+            "limit": 2,
+            "userFields": ["id", "name"],
+        }))
+        .await
+        .expect("paged user query should succeed");
+
+        assert_eq!(result["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(result["items"][0]["id"], "u3");
+        assert_eq!(result["totalRecordCount"], 3);
+        assert!(result["nextStartIndex"].is_null());
+        server.await.expect("server should finish");
+    }
+
+    #[tokio::test]
+    async fn selected_users_skips_missing_404_user_without_aborting_batch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("request");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    let read = stream.read(&mut buffer).await.expect("request bytes");
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).expect("HTTP request");
+                let response = if request.contains("/Users/missing") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    let body = r#"{"Id":"alive","Name":"Alive"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("response");
+            }
+        });
+
+        let result = super::list_users(serde_json::json!({
+            "source": {
+                "baseUrl": format!("http://{address}"),
+                "apiKey": "test-key",
+                "allowPrivateNetwork": true,
+            },
+            "userIds": ["missing", "alive"],
+            "userFields": ["id", "name"],
+        }))
+        .await
+        .expect("missing user should be skipped");
+
+        assert_eq!(result["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(result["items"][0]["id"], "alive");
+        server.await.expect("server should finish");
     }
 }
