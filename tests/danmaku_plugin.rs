@@ -555,3 +555,105 @@ async fn unknown_methods_are_still_unsupported() -> Result<(), Box<dyn std::erro
     assert_eq!(error_code(&response), Some("PLUGIN_UNSUPPORTED_METHOD"));
     plugin.finish().await
 }
+
+#[tokio::test]
+async fn match_retries_transient_503_and_converts_json_comments_to_xml()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let match_attempts = Arc::new(AtomicUsize::new(0));
+    let match_attempts_for_route = Arc::clone(&match_attempts);
+    let app = Router::new()
+        .route(
+            "/api/v2/match",
+            post(move || {
+                let attempts = Arc::clone(&match_attempts_for_route);
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({"matches": [{"animeId": 77, "episodeId": 88}]})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v2/comment/88",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    json!({
+                        "count": 1,
+                        "comments": [
+                            {"p": "3.5,1,16777215,999", "m": "json danmaku & <ok>"}
+                        ]
+                    })
+                    .to_string(),
+                )
+            }),
+        );
+    let mut plugin = PluginHarness::start(app).await?;
+    let response = plugin
+        .call("danmaku.match", json!({"fileName": "Demo.S01E01.mkv"}))
+        .await?;
+    let result: DanmakuMatchRpcResult =
+        serde_json::from_value(response.result.ok_or("missing result")?)?;
+    assert_eq!(match_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(result.status, DanmakuMatchStatus::Matched);
+    assert_eq!(result.episode_id.as_deref(), Some("88"));
+    let xml = String::from_utf8(BASE64.decode(result.xml_base64.ok_or("missing xml")?)?)?;
+    assert!(xml.contains("json danmaku &amp; &lt;ok&gt;"));
+    plugin.finish().await
+}
+
+#[tokio::test]
+async fn match_falls_back_to_movie_search_when_match_returns_empty()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = Router::new()
+        .route(
+            "/api/v2/match",
+            post(|| async { (StatusCode::OK, Json(json!({"matches": []}))) }),
+        )
+        .route(
+            "/api/v2/search/episodes",
+            get(|| async {
+                Json(json!({
+                    "animes": [
+                        {
+                            "animeId": 50,
+                            "animeTitle": "Spirited Away",
+                            "episodes": [{"episodeId": 501, "episodeTitle": "剧场版"}]
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/v2/comment/501",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/xml")],
+                    XML_HELLO,
+                )
+            }),
+        );
+    let mut plugin = PluginHarness::start(app).await?;
+    let response = plugin
+        .call(
+            "danmaku.match",
+            json!({"fileName": "Spirited.Away.2001.mkv"}),
+        )
+        .await?;
+    let result: DanmakuMatchRpcResult =
+        serde_json::from_value(response.result.ok_or("missing result")?)?;
+    assert_eq!(result.status, DanmakuMatchStatus::Matched);
+    assert_eq!(result.episode_id.as_deref(), Some("501"));
+    plugin.finish().await
+}
