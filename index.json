@@ -37,7 +37,7 @@
       "name": "豆瓣元数据插件",
       "description": "从豆瓣提供电影、剧集、图片、人物和预告片元数据。公开搜索无需配置；详情接口可配置豆瓣客户端凭据。",
       "category": "SCRAPER",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "runtime": "process",
       "providerKey": "douban",
       "aliases": [
@@ -56,14 +56,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.4-linux-aarch64.zip",
-          "sha256": "645ef486a8640e3e43a5104cac64f85cad2c13cccc7d83ae6dcfb75f6a9bd0d3"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.5-linux-aarch64.zip",
+          "sha256": "14733e9030c571c438cc43c726b4172114f558f3e5a505cae9bf493dbf80409d"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.4-linux-x86_64.zip",
-          "sha256": "fe108372a41e72cc621cb74512ed5c11a224f23b89fb3cfeb358a9fd755a0598"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.5-linux-x86_64.zip",
+          "sha256": "d888a864cef1b1a031f6e7c61db584eadf6523033f8f3e614b183920a0a46adb"
         }
       ]
     },
@@ -371,7 +371,7 @@
       "name": "TMDb 元数据插件",
       "description": "从 TMDb 提供 Emby 风格电影、剧集和图片元数据。",
       "category": "SCRAPER",
-      "version": "0.1.13",
+      "version": "0.1.14",
       "runtime": "process",
       "providerKey": "tmdb",
       "aliases": [
@@ -390,14 +390,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.13-linux-aarch64.zip",
-          "sha256": "09eabe9efb7004ff696379e68c178c14122e955e4e45ef340efee8ce17178539"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.14-linux-aarch64.zip",
+          "sha256": "7a73456f22c5a586c3735138390a7dc962c30c1b72f9b04210afac79c72c732e"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.13-linux-x86_64.zip",
-          "sha256": "a55a3dbba071494fd9f9e25c483674d8107de5738fad0b9a057f9a06bee3213b"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.14-linux-x86_64.zip",
+          "sha256": "549363f591cf4618a9b79a3c9d3e4a3c31ae9abfe3a83b462fc50df424458443"
         }
       ]
     },
@@ -406,7 +406,7 @@
       "name": "Trakt 多源评分",
       "description": "通过 Trakt 的 extended=all 聚合评分端点，一次性取得 Trakt / TMDb / IMDb / Metascore / 烂番茄 / Letterboxd / MyAnimeList 的评分与 10 档分布派生指标，并给出宿主可直接落盘的 writeback 建议（含 Kodi <ratings> 片段）。插件只查询并给出 Kodi 格式的写回内容；遍历媒体库、写 NFO、触发刷新由宿主的 RATINGS_SYNC 任务完成。",
       "category": "SCRAPER",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtime": "process",
       "providerKey": "trakt",
       "aliases": [
@@ -421,14 +421,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.trakt-ratings/org.lux.trakt-ratings-0.1.1-linux-aarch64.zip",
-          "sha256": "ae35a44735b7e94e4b180bf42d7f218cd12e877b16cfdcbdc01f5c19a714f391"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.trakt-ratings/org.lux.trakt-ratings-0.1.2-linux-aarch64.zip",
+          "sha256": "233c43e7716c277f9c04e33076f4e7e7b038ab5c1f17ee77a7c9a6f2004bbb1b"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.trakt-ratings/org.lux.trakt-ratings-0.1.1-linux-x86_64.zip",
-          "sha256": "f09ab02a31b294032674d547db9364e889dd7adaf1fd408d23bb72cf70693ac4"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.trakt-ratings/org.lux.trakt-ratings-0.1.2-linux-x86_64.zip",
+          "sha256": "71dddffe439bb0e54e484c078a2da7884bdb0c4a22756eb67ba04b3622090da7"
         }
       ]
     },
