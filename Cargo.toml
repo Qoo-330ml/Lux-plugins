@@ -7,9 +7,9 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 hmac = "0.12"
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+lux-plugin-protocol = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "51efd2957cd8639b242f08bf17479e92befe748a" }
 md-5 = "0.11"
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "stream", "system-proxy"] }

@@ -5,7 +5,7 @@ pub mod ip_policy;
 pub mod media_matching;
 pub mod notification_template;
 pub mod notifier_plugin_sdk;
-pub mod plugin_protocol;
+pub use lux_plugin_protocol as plugin_protocol;
 pub mod probe;
 pub mod remote_url_policy;
 pub mod settings;
