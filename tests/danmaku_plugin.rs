@@ -227,15 +227,17 @@ impl PluginHarness {
         let directory = tempfile::tempdir()?;
         let config_dir = directory.path().join("config");
         tokio::fs::create_dir_all(config_dir.join("plugin-config")).await?;
+        let config_path = config_dir.join("plugin-config/org.lux.danmaku.json");
         tokio::fs::write(
-            config_dir.join("plugin-config/org.lux.danmaku.json"),
+            &config_path,
             serde_json::to_vec(&json!({
                 "providerBaseUrl": format!("http://127.0.0.1:{}", address.port())
             }))?,
         )
         .await?;
         let mut child = Command::new(env!("CARGO_BIN_EXE_lux-plugin-danmaku"))
-            .env("LUX_CONFIG_DIR", &config_dir)
+            .env_remove("LUX_CONFIG_DIR")
+            .env("LUX_PLUGIN_CONFIG_PATH", &config_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

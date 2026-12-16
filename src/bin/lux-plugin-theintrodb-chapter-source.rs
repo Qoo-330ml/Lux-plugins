@@ -588,12 +588,21 @@ fn validate_request(request: &ChapterLookupRpcRequest) -> Result<(), PluginRpcEr
 }
 
 async fn read_config() -> io::Result<PluginConfig> {
-    let Some(config_dir) = env::var_os("LUX_CONFIG_DIR") else {
+    let Some(path) = env::var_os("LUX_PLUGIN_CONFIG_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("LUX_CONFIG_DIR")
+                .filter(|value| !value.is_empty())
+                .map(|dir| {
+                    PathBuf::from(dir)
+                        .join("plugin-config")
+                        .join(format!("{PLUGIN_ID}.json"))
+                })
+        })
+    else {
         return Ok(PluginConfig::default());
     };
-    let path = PathBuf::from(config_dir)
-        .join("plugin-config")
-        .join(format!("{PLUGIN_ID}.json"));
     let bytes = match fs::read(path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

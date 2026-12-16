@@ -931,10 +931,18 @@ async fn fetch_danmaku(
 }
 
 async fn provider_url() -> Option<String> {
-    let config_dir = std::env::var_os("LUX_CONFIG_DIR").map(PathBuf::from)?;
-    let path = config_dir
-        .join("plugin-config")
-        .join(format!("{PLUGIN_ID}.json"));
+    let path = std::env::var_os("LUX_PLUGIN_CONFIG_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LUX_CONFIG_DIR")
+                .filter(|value| !value.is_empty())
+                .map(|dir| {
+                    PathBuf::from(dir)
+                        .join("plugin-config")
+                        .join(format!("{PLUGIN_ID}.json"))
+                })
+        })?;
     let contents = tokio::fs::read_to_string(path).await.ok()?;
     let value: Value = serde_json::from_str(&contents).ok()?;
     value
