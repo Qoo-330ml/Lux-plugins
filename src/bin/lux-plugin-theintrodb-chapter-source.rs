@@ -28,6 +28,10 @@ const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(350);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RETRIES: usize = 3;
 const MAX_CONSECUTIVE_UPSTREAM_FAILURES: usize = 3;
+const LONG_RATE_LIMIT_THRESHOLD_SECS: u64 = 30;
+const MIN_RATE_LIMIT_COOLDOWN_SECS: u64 = 60;
+const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 60 * 60;
+const MAX_RATE_LIMIT_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
 const TICKS_PER_MILLISECOND: i64 = 10_000;
 
 struct RuntimeState {
@@ -35,6 +39,7 @@ struct RuntimeState {
     rate_limiter: RequestRateLimiter,
     api_base: String,
     base_retry_delay: Duration,
+    rate_limited_until: Option<tokio::time::Instant>,
 }
 
 impl Default for RuntimeState {
@@ -44,11 +49,30 @@ impl Default for RuntimeState {
             rate_limiter: RequestRateLimiter::new(MIN_REQUEST_INTERVAL),
             api_base: API_BASE.to_owned(),
             base_retry_delay: Duration::from_secs(1),
+            rate_limited_until: None,
         }
     }
 }
 
 impl RuntimeState {
+    fn remaining_rate_limit_secs(&mut self) -> Option<u64> {
+        let until = self.rate_limited_until?;
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            self.rate_limited_until = None;
+            return None;
+        }
+        Some(until.saturating_duration_since(now).as_secs().max(1))
+    }
+
+    fn mark_rate_limited(&mut self, retry_after_secs: Option<u64>) -> u64 {
+        let cooldown = retry_after_secs
+            .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN_SECS)
+            .clamp(MIN_RATE_LIMIT_COOLDOWN_SECS, MAX_RATE_LIMIT_COOLDOWN_SECS);
+        self.rate_limited_until = Some(tokio::time::Instant::now() + Duration::from_secs(cooldown));
+        cooldown
+    }
+
     fn client(&mut self) -> Result<Client, PluginRpcError> {
         if let Some(client) = self.client.as_ref() {
             return Ok(client.clone());
@@ -68,7 +92,16 @@ enum FetchOutcome {
     Found(MediaResponse),
     NotFound,
     AuthError,
+    RateLimited(u64),
     TransientError,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RateLimitBody {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    retry_after_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -190,6 +223,9 @@ async fn lookup(params: Value, state: &mut RuntimeState) -> Result<Value, Plugin
     let request: ChapterLookupRpcRequest =
         serde_json::from_value(params).map_err(|_| invalid_lookup_request())?;
     validate_request(&request)?;
+    if let Some(remaining_secs) = state.remaining_rate_limit_secs() {
+        return Err(rate_limited_error(remaining_secs));
+    }
     let config = read_config().await.map_err(|_| config_error())?;
     let client = state.client()?;
     let mut markers = Vec::new();
@@ -253,6 +289,9 @@ async fn lookup_episode(
                 saw_not_found = true;
             }
             FetchOutcome::AuthError => return Err(upstream_error()),
+            FetchOutcome::RateLimited(retry_after_secs) => {
+                return Err(rate_limited_error(retry_after_secs));
+            }
             FetchOutcome::TransientError => {
                 saw_transient_failure = true;
             }
@@ -323,7 +362,32 @@ async fn fetch_media_for_provider(
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Ok(FetchOutcome::AuthError);
         }
-        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let header_secs = retry_after_header_seconds(&response);
+            let body = read_response_body(response)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RateLimitBody>(&bytes).ok())
+                .unwrap_or_default();
+            let retry_after_secs = body.retry_after_seconds.or(header_secs);
+            let is_quota_exhausted = body.code.as_deref() == Some("usage_limit_exceeded")
+                || retry_after_secs.is_some_and(|seconds| seconds > LONG_RATE_LIMIT_THRESHOLD_SECS);
+            if is_quota_exhausted {
+                let cooldown = state.mark_rate_limited(retry_after_secs);
+                return Ok(FetchOutcome::RateLimited(cooldown));
+            }
+            if attempt + 1 == MAX_RETRIES {
+                let cooldown = state
+                    .mark_rate_limited(retry_after_secs.or(Some(MIN_RATE_LIMIT_COOLDOWN_SECS)));
+                return Ok(FetchOutcome::RateLimited(cooldown));
+            }
+            let delay = retry_after_secs
+                .map(|seconds| Duration::from_secs(seconds.min(10)))
+                .unwrap_or_else(|| retry_delay(None, attempt, state.base_retry_delay));
+            sleep(delay).await;
+            continue;
+        }
+        if status.is_server_error() {
             if attempt + 1 == MAX_RETRIES {
                 return Ok(FetchOutcome::TransientError);
             }
@@ -370,16 +434,20 @@ async fn read_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
+fn retry_after_header_seconds(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
 fn retry_delay(
     response: Option<&reqwest::Response>,
     attempt: usize,
     base_delay: Duration,
 ) -> Duration {
-    if let Some(seconds) = response
-        .and_then(|resp| resp.headers().get("retry-after"))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-    {
+    if let Some(seconds) = response.and_then(retry_after_header_seconds) {
         return Duration::from_secs(seconds.min(10));
     }
     let multiplier = 1_u32.checked_shl(attempt.min(3) as u32).unwrap_or(8);
@@ -604,6 +672,13 @@ fn upstream_error() -> PluginRpcError {
     }
 }
 
+fn rate_limited_error(retry_after_secs: u64) -> PluginRpcError {
+    PluginRpcError {
+        code: "CHAPTER_LOOKUP_RATE_LIMITED".to_owned(),
+        message: format!("TheIntroDB usage limit exceeded; retry_after_seconds={retry_after_secs}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,6 +820,7 @@ mod tests {
             rate_limiter: RequestRateLimiter::new(Duration::ZERO),
             api_base: format!("http://{addr}/v3/media"),
             base_retry_delay: Duration::from_millis(5),
+            rate_limited_until: None,
         };
         let result_val = lookup(
             serde_json::to_value(ChapterLookupRpcRequest {
@@ -760,6 +836,87 @@ mod tests {
         assert_eq!(result.markers.len(), 3);
         assert!(result.markers.iter().all(|m| m.key == "ep-1"));
         assert_eq!(result.markers[0].start_position_ticks, 50_000_000);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn aborts_immediately_on_usage_limit_exceeded_and_skips_subsequent_batches() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{Router, routing::get};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v3/media",
+            get(move || {
+                let hits = Arc::clone(&hits_for_route);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        json!({
+                            "code": "usage_limit_exceeded",
+                            "error": "Usage limit exceeded",
+                            "retry_after": "14.0 hours",
+                            "retry_after_seconds": 50536
+                        })
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut ep1 = episode();
+        ep1.key = "ep-1".to_owned();
+        ep1.episode_number = 1;
+        let mut ep2 = episode();
+        ep2.key = "ep-2".to_owned();
+        ep2.episode_number = 2;
+
+        let mut state = RuntimeState {
+            client: None,
+            rate_limiter: RequestRateLimiter::new(Duration::ZERO),
+            api_base: format!("http://{addr}/v3/media"),
+            base_retry_delay: Duration::from_millis(5),
+            rate_limited_until: None,
+        };
+        let err = lookup(
+            serde_json::to_value(ChapterLookupRpcRequest {
+                episodes: vec![ep1.clone(), ep2.clone()],
+            })
+            .expect("request json"),
+            &mut state,
+        )
+        .await
+        .expect_err("quota exhaustion must abort immediately");
+        assert_eq!(err.code, "CHAPTER_LOOKUP_RATE_LIMITED");
+        assert!(
+            err.message.contains("retry_after_seconds=50536"),
+            "{}",
+            err.message
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let second_err = lookup(
+            serde_json::to_value(ChapterLookupRpcRequest {
+                episodes: vec![ep1],
+            })
+            .expect("request json"),
+            &mut state,
+        )
+        .await
+        .expect_err("subsequent batch during cooldown must fail fast without network call");
+        assert_eq!(second_err.code, "CHAPTER_LOOKUP_RATE_LIMITED");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
     }
 }
