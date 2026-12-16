@@ -15,9 +15,13 @@ const SAMPLE_RATE: u32 = 11_025;
 const MAX_FINGERPRINT_BYTES: usize = 384 * 1024;
 const MIN_FINGERPRINT_POINTS: usize = 8;
 const MAX_POINT_BIT_DIFFERENCES: u32 = 6;
-const MAX_MISMATCH_GAP_POINTS: usize = 1;
-const MAX_ALIGNMENT_SHIFTS: usize = 32;
+const MAX_MISMATCH_GAP_POINTS: usize = 4;
+const MIN_MATCH_DENSITY_PERCENT: usize = 75;
+const MAX_ALIGNMENT_SHIFTS: usize = 48;
 const MAX_PAIR_CANDIDATES: usize = 16;
+const MAX_FULL_PAIRWISE_EPISODES: usize = 16;
+const MAX_BUCKET_POSITIONS: usize = 8;
+const FINGERPRINT_BANDS: usize = 6;
 const MIN_DIVERSE_POINTS: usize = 2;
 const INTRO_START_SNAP_TICKS: i64 = 50_000_000;
 const FINGERPRINT_POINT_DURATION_TICKS: i64 = 1_238_095;
@@ -30,18 +34,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut output = stdout;
 
     while let Some(line) = lines.next_line().await? {
-        let response = match serde_json::from_str::<PluginRequest>(&line) {
-            Ok(request) => handle_request(request).await,
-            Err(_) => PluginResponse {
-                id: "invalid-request".to_owned(),
-                result: None,
-                error: Some(invalid_request()),
-            },
+        let (should_shutdown, response) = match serde_json::from_str::<PluginRequest>(&line) {
+            Ok(request) => {
+                let should_shutdown = request.method == "plugin.shutdown";
+                (should_shutdown, handle_request(request).await)
+            }
+            Err(_) => (
+                false,
+                PluginResponse {
+                    id: "invalid-request".to_owned(),
+                    result: None,
+                    error: Some(invalid_request()),
+                },
+            ),
         };
         let mut serialized = serde_json::to_vec(&response)?;
         serialized.push(b'\n');
         output.write_all(&serialized).await?;
         output.flush().await?;
+        if should_shutdown {
+            break;
+        }
     }
     Ok(())
 }
@@ -86,66 +99,42 @@ async fn detect(params: Value) -> Result<Value, PluginRpcError> {
 }
 
 fn detect_chapters(request: ChapterDetectRpcRequest) -> Result<ChapterDetectRpcResult, ()> {
-    validate_request(&request)?;
-    let point_duration_ticks = request
-        .episodes
-        .first()
-        .map(|episode| episode.fingerprint_point_duration_ticks)
-        .ok_or(())?;
-    let episodes = request
-        .episodes
-        .iter()
-        .map(|episode| {
-            Ok(DecodedEpisode {
-                key: episode.key.clone(),
-                intro: BASE64
-                    .decode(&episode.intro_fingerprint_base64)
-                    .map_err(|_| ())
-                    .and_then(|raw| decode_raw_fingerprint(&raw))?,
-                credits: BASE64
-                    .decode(&episode.credits_fingerprint_base64)
-                    .map_err(|_| ())
-                    .and_then(|raw| decode_raw_fingerprint(&raw))?,
-                point_duration_ticks,
-                intro_start: episode.intro_window_start_ticks,
-                intro_duration: episode.intro_window_duration_ticks,
-                credits_start: episode.credits_window_start_ticks,
-                credits_duration: episode.credits_window_duration_ticks,
-            })
-        })
-        .collect::<Result<Vec<_>, ()>>()?;
+    let minimum_match_duration_ticks = request.minimum_match_duration_ticks;
+    let match_threshold = request.match_threshold;
+    let episodes = validate_and_decode(&request)?;
+    let point_duration_ticks = episodes.first().ok_or(())?.point_duration_ticks;
 
     let intro_match = common_match(
         &episodes,
         |candidate| &candidate.intro,
-        request.minimum_match_duration_ticks,
+        minimum_match_duration_ticks,
     );
     let credits_match = common_match(
         &episodes,
         |candidate| &candidate.credits,
-        request.minimum_match_duration_ticks,
+        minimum_match_duration_ticks,
     );
     let mut markers = Vec::new();
     for (episode_index, episode) in episodes.iter().enumerate() {
         if let Some(match_result) = intro_match.as_ref()
-            && let Some(start) = match_result.starts.get(episode_index).copied().flatten()
+            && let Some(span) = match_result.spans.get(episode_index).copied().flatten()
         {
             let confidence = confidence(
-                match_result.length,
+                span.length,
                 match_result.matched_count,
                 episodes.len(),
                 match_result.quality,
                 point_duration_ticks,
-                request.minimum_match_duration_ticks,
+                minimum_match_duration_ticks,
             );
-            if confidence >= request.match_threshold {
+            if confidence >= match_threshold {
                 markers.push(ChapterDetectRpcMarker {
                     key: episode.key.clone(),
                     marker_type: ChapterDetectMarkerType::IntroStart,
                     start_position_ticks: project_intro_start(
                         episode.intro_start,
                         episode.intro_duration,
-                        start,
+                        span.start,
                         point_duration_ticks,
                     ),
                     name: Some("Intro".to_owned()),
@@ -157,8 +146,8 @@ fn detect_chapters(request: ChapterDetectRpcRequest) -> Result<ChapterDetectRpcR
                     start_position_ticks: project_end(
                         episode.intro_start,
                         episode.intro_duration,
-                        start,
-                        match_result.length,
+                        span.start,
+                        span.length,
                         point_duration_ticks,
                     ),
                     name: Some("Intro".to_owned()),
@@ -167,24 +156,24 @@ fn detect_chapters(request: ChapterDetectRpcRequest) -> Result<ChapterDetectRpcR
             }
         }
         if let Some(match_result) = credits_match.as_ref()
-            && let Some(start) = match_result.starts.get(episode_index).copied().flatten()
+            && let Some(span) = match_result.spans.get(episode_index).copied().flatten()
         {
             let confidence = confidence(
-                match_result.length,
+                span.length,
                 match_result.matched_count,
                 episodes.len(),
                 match_result.quality,
                 point_duration_ticks,
-                request.minimum_match_duration_ticks,
+                minimum_match_duration_ticks,
             );
-            if confidence >= request.match_threshold {
+            if confidence >= match_threshold {
                 markers.push(ChapterDetectRpcMarker {
                     key: episode.key.clone(),
                     marker_type: ChapterDetectMarkerType::CreditsStart,
                     start_position_ticks: project_start(
                         episode.credits_start,
                         episode.credits_duration,
-                        start,
+                        span.start,
                         point_duration_ticks,
                     ),
                     name: Some("Credits".to_owned()),
@@ -208,12 +197,62 @@ struct DecodedEpisode {
     credits_duration: i64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EpisodeSpan {
+    start: usize,
+    length: usize,
+}
+
 #[derive(Debug)]
 struct MatchResult {
-    length: usize,
+    consensus_length: usize,
     matched_count: usize,
     quality: f64,
-    starts: Vec<Option<usize>>,
+    spans: Vec<Option<EpisodeSpan>>,
+}
+
+struct FingerprintIndex {
+    bands: [HashMap<u16, Vec<usize>>; FINGERPRINT_BANDS],
+}
+
+impl FingerprintIndex {
+    fn build(points: &[u32]) -> Self {
+        let mut bands: [HashMap<u16, Vec<usize>>; FINGERPRINT_BANDS] =
+            std::array::from_fn(|_| HashMap::with_capacity(points.len().min(2048)));
+        for (position, point) in points.iter().copied().enumerate() {
+            let keys = point_bands(point);
+            for (band_idx, key) in keys.into_iter().enumerate() {
+                let positions = bands[band_idx].entry(key).or_default();
+                if positions.len() < MAX_BUCKET_POSITIONS {
+                    positions.push(position);
+                }
+            }
+        }
+        Self { bands }
+    }
+}
+
+#[inline]
+fn compact_even_bits(mut x: u32) -> u16 {
+    x &= 0x5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333;
+    x = (x | (x >> 2)) & 0x0F0F_0F0F;
+    x = (x | (x >> 4)) & 0x00FF_00FF;
+    x = (x | (x >> 8)) & 0x0000_FFFF;
+    x as u16
+}
+
+#[inline]
+fn point_bands(point: u32) -> [u16; FINGERPRINT_BANDS] {
+    let rotated = point.rotate_left(8);
+    [
+        (point & 0xFFFF) as u16,
+        (point >> 16) as u16,
+        (rotated & 0xFFFF) as u16,
+        (rotated >> 16) as u16,
+        compact_even_bits(point),
+        compact_even_bits(point >> 1),
+    ]
 }
 
 fn decode_raw_fingerprint(raw: &[u8]) -> Result<Vec<u32>, ()> {
@@ -228,6 +267,20 @@ fn decode_raw_fingerprint(raw: &[u8]) -> Result<Vec<u32>, ()> {
         .collect()
 }
 
+fn sampled_reference_indices(episode_count: usize) -> Vec<usize> {
+    if episode_count <= MAX_FULL_PAIRWISE_EPISODES {
+        return (0..episode_count).collect();
+    }
+    let mut indices = Vec::with_capacity(MAX_FULL_PAIRWISE_EPISODES);
+    for slot in 0..MAX_FULL_PAIRWISE_EPISODES {
+        let index = slot * (episode_count - 1) / (MAX_FULL_PAIRWISE_EPISODES - 1);
+        if indices.last().copied() != Some(index) {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
 fn common_match<F>(
     episodes: &[DecodedEpisode],
     select: F,
@@ -240,12 +293,19 @@ where
         minimum_match_duration_ticks,
         episodes.first()?.point_duration_ticks,
     );
+    let indexes = episodes
+        .iter()
+        .map(|episode| FingerprintIndex::build(select(episode)))
+        .collect::<Vec<_>>();
+    let sample_indices = sampled_reference_indices(episodes.len());
+
     let mut pair_candidates = Vec::new();
-    for reference_index in 0..episodes.len() {
-        for candidate_index in reference_index + 1..episodes.len() {
-            if let Some(pair_match) = find_best_match(
+    for (pos_a, &reference_index) in sample_indices.iter().enumerate() {
+        for &candidate_index in &sample_indices[pos_a + 1..] {
+            if let Some(pair_match) = find_best_match_indexed(
                 select(&episodes[reference_index]),
                 select(&episodes[candidate_index]),
+                &indexes[candidate_index],
                 minimum_points,
             ) {
                 pair_candidates.push((reference_index, pair_match));
@@ -265,32 +325,72 @@ where
         .filter_map(|(reference_index, pair_match)| {
             let reference = select(&episodes[reference_index]);
             let segment = reference.get(pair_match.reference_start..pair_match.reference_end)?;
-            let mut starts = vec![None; episodes.len()];
-            starts[reference_index] = Some(pair_match.reference_start);
+            let mut spans = vec![None; episodes.len()];
+            let mut ref_starts = Vec::with_capacity(episodes.len());
+            let mut ref_ends = Vec::with_capacity(episodes.len());
             let mut total_quality = pair_match.quality();
+
             for (index, episode) in episodes.iter().enumerate() {
                 if index == reference_index {
                     continue;
                 }
-                if let Some(matched) = find_best_match(segment, select(episode), minimum_points)
-                    .filter(|matched| matched.span() >= minimum_points)
+                if let Some(matched) = find_best_match_indexed(
+                    segment,
+                    select(episode),
+                    &indexes[index],
+                    minimum_points,
+                )
+                .filter(|matched| matched.span() >= minimum_points)
                 {
-                    starts[index] = Some(matched.candidate_start);
+                    spans[index] = Some(EpisodeSpan {
+                        start: matched.candidate_start,
+                        length: matched.span(),
+                    });
+                    ref_starts.push(matched.reference_start);
+                    ref_ends.push(matched.reference_end);
                     total_quality += matched.quality();
                 }
             }
-            let matched_count = starts.iter().flatten().count();
+            if ref_starts.is_empty() {
+                return None;
+            }
+            ref_starts.sort_unstable();
+            ref_ends.sort_unstable();
+            let consensus_rel_start = ref_starts[ref_starts.len() / 2];
+            let consensus_rel_end = ref_ends[ref_ends.len() / 2];
+            let (ref_start, ref_len) = if consensus_rel_end > consensus_rel_start
+                && consensus_rel_end - consensus_rel_start >= minimum_points
+            {
+                (
+                    pair_match.reference_start + consensus_rel_start,
+                    consensus_rel_end - consensus_rel_start,
+                )
+            } else {
+                (pair_match.reference_start, pair_match.span())
+            };
+            spans[reference_index] = Some(EpisodeSpan {
+                start: ref_start,
+                length: ref_len,
+            });
+            let matched_count = spans.iter().flatten().count();
+            let mut lengths = spans
+                .iter()
+                .flatten()
+                .map(|span| span.length)
+                .collect::<Vec<_>>();
+            lengths.sort_unstable();
+            let consensus_length = lengths[lengths.len() / 2];
             (matched_count >= 2).then_some(MatchResult {
-                length: pair_match.span(),
+                consensus_length,
                 matched_count,
                 quality: total_quality / matched_count as f64,
-                starts,
+                spans,
             })
         })
         .max_by(|left, right| {
             left.matched_count
                 .cmp(&right.matched_count)
-                .then_with(|| left.length.cmp(&right.length))
+                .then_with(|| left.consensus_length.cmp(&right.consensus_length))
                 .then_with(|| left.quality.total_cmp(&right.quality))
         })
 }
@@ -318,46 +418,59 @@ impl PointMatch {
     }
 }
 
+#[cfg(test)]
 fn find_best_match(
     reference: &[u32],
     candidate: &[u32],
     minimum_points: usize,
 ) -> Option<PointMatch> {
+    let index = FingerprintIndex::build(candidate);
+    find_best_match_indexed(reference, candidate, &index, minimum_points)
+}
+
+fn find_best_match_indexed(
+    reference: &[u32],
+    candidate: &[u32],
+    candidate_index: &FingerprintIndex,
+    minimum_points: usize,
+) -> Option<PointMatch> {
     if reference.len() < minimum_points || candidate.len() < minimum_points {
         return None;
     }
-    let mut index: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (position, point) in candidate.iter().copied().enumerate() {
-        let positions = index.entry(point).or_default();
-        if positions.len() < 8 {
-            positions.push(position);
-        }
-    }
     let mut shift_scores: HashMap<isize, usize> = HashMap::new();
     for (reference_position, point) in reference.iter().copied().enumerate() {
-        let Some(candidate_positions) = index.get(&point) else {
-            continue;
-        };
         let Ok(reference_position) = isize::try_from(reference_position) else {
             continue;
         };
-        for &candidate_position in candidate_positions {
-            let Ok(candidate_position) = isize::try_from(candidate_position) else {
+        let keys = point_bands(point);
+        for (band_idx, key) in keys.into_iter().enumerate() {
+            let Some(candidate_positions) = candidate_index.bands[band_idx].get(&key) else {
                 continue;
             };
-            let shift = candidate_position - reference_position;
-            *shift_scores.entry(shift).or_default() += 1;
+            for &candidate_position in candidate_positions {
+                let Ok(candidate_position) = isize::try_from(candidate_position) else {
+                    continue;
+                };
+                let shift = candidate_position - reference_position;
+                *shift_scores.entry(shift).or_default() += 1;
+            }
         }
     }
     let mut shifts = shift_scores.into_iter().collect::<Vec<_>>();
     shifts.sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     shifts.truncate(MAX_ALIGNMENT_SHIFTS);
+    if !shifts.iter().any(|(shift, _)| *shift == 0) {
+        shifts.push((0, 0));
+    }
     shifts
         .into_iter()
         .filter_map(|(shift, _)| best_run_for_shift(reference, candidate, shift))
         .filter(|point_match| {
+            let span = point_match.span();
             point_match.matched_points >= minimum_points
-                && point_match.span() >= MIN_FINGERPRINT_POINTS
+                && span >= MIN_FINGERPRINT_POINTS
+                && point_match.matched_points.saturating_mul(100)
+                    >= span.saturating_mul(MIN_MATCH_DENSITY_PERCENT)
                 && has_diverse_points(
                     &reference[point_match.reference_start..point_match.reference_end],
                 )
@@ -532,7 +645,7 @@ fn project_end(
     )
 }
 
-fn validate_request(request: &ChapterDetectRpcRequest) -> Result<(), ()> {
+fn validate_and_decode(request: &ChapterDetectRpcRequest) -> Result<Vec<DecodedEpisode>, ()> {
     if !(2..=64).contains(&request.episodes.len())
         || !(150_000_000..=3_000_000_000).contains(&request.intro_window_ticks)
         || !(150_000_000..=6_000_000_000).contains(&request.credits_window_ticks)
@@ -542,8 +655,9 @@ fn validate_request(request: &ChapterDetectRpcRequest) -> Result<(), ()> {
     {
         return Err(());
     }
-    let mut keys = HashMap::new();
+    let mut keys = HashMap::with_capacity(request.episodes.len());
     let mut point_duration_ticks = None;
+    let mut decoded = Vec::with_capacity(request.episodes.len());
     for episode in &request.episodes {
         if episode.sample_rate != SAMPLE_RATE
             || episode.fingerprint_point_duration_ticks != FINGERPRINT_POINT_DURATION_TICKS
@@ -560,23 +674,31 @@ fn validate_request(request: &ChapterDetectRpcRequest) -> Result<(), ()> {
             return Err(());
         }
         point_duration_ticks = Some(episode.fingerprint_point_duration_ticks);
-        let intro = BASE64
+        let intro_raw = BASE64
             .decode(&episode.intro_fingerprint_base64)
             .map_err(|_| ())?;
-        let credits = BASE64
+        let credits_raw = BASE64
             .decode(&episode.credits_fingerprint_base64)
             .map_err(|_| ())?;
-        if intro.is_empty()
-            || credits.is_empty()
-            || intro.len() > MAX_FINGERPRINT_BYTES
-            || credits.len() > MAX_FINGERPRINT_BYTES
-            || intro.len() % std::mem::size_of::<u32>() != 0
-            || credits.len() % std::mem::size_of::<u32>() != 0
+        if intro_raw.is_empty()
+            || credits_raw.is_empty()
+            || intro_raw.len() > MAX_FINGERPRINT_BYTES
+            || credits_raw.len() > MAX_FINGERPRINT_BYTES
         {
             return Err(());
         }
+        decoded.push(DecodedEpisode {
+            key: episode.key.clone(),
+            intro: decode_raw_fingerprint(&intro_raw)?,
+            credits: decode_raw_fingerprint(&credits_raw)?,
+            point_duration_ticks: episode.fingerprint_point_duration_ticks,
+            intro_start: episode.intro_window_start_ticks,
+            intro_duration: episode.intro_window_duration_ticks,
+            credits_start: episode.credits_window_start_ticks,
+            credits_duration: episode.credits_window_duration_ticks,
+        });
     }
-    Ok(())
+    Ok(decoded)
 }
 
 fn invalid_request() -> PluginRpcError {
@@ -884,5 +1006,48 @@ mod tests {
         let error = response.error.expect("malformed request should fail");
         assert_eq!(error.code, "CHAPTER_DETECT_INVALID_REQUEST");
         assert_eq!(error.message, "chapter detection request is invalid");
+    }
+
+    #[test]
+    fn matches_shifted_sequences_even_when_every_single_point_has_bit_errors() {
+        // Real-world Chromaprint fingerprints across different encodes rarely share 0-bit exact
+        // matches; multi-band indexing must still recover the exact alignment shift.
+        let reference = (0..12_u32)
+            .chain(200..250_u32)
+            .map(|value| value.wrapping_mul(0x9e37_79b1).rotate_left(7))
+            .collect::<Vec<_>>();
+        let candidate = (0..5_u32)
+            .map(|value| value.wrapping_mul(0x517c_c1b7))
+            .chain((200..250_u32).enumerate().map(|(idx, value)| {
+                let base = value.wrapping_mul(0x9e37_79b1).rotate_left(7);
+                // Flip 2 bits on EVERY point so zero exact 32-bit matches exist.
+                let mask = (1_u32 << (idx % 16)) | (1_u32 << (16 + ((idx * 3) % 16)));
+                base ^ mask
+            }))
+            .collect::<Vec<_>>();
+
+        let result = find_best_match(&reference, &candidate, MIN_FINGERPRINT_POINTS)
+            .expect("noisy shifted fingerprint with zero exact matches must still align");
+        assert_eq!(result.reference_start, 12);
+        assert_eq!(result.candidate_start, 5);
+        assert_eq!(result.span(), 50);
+    }
+
+    #[test]
+    fn bridges_brief_sound_effect_gap_within_intro() {
+        let mut reference = (100..150_u32)
+            .map(|value| value.wrapping_mul(0x9e37_79b1))
+            .collect::<Vec<_>>();
+        let candidate = reference.clone();
+        // Inject a 3-point (~0.37s) mismatch glitch right in the middle of the intro.
+        reference[22] ^= 0xFFFF_FFFF;
+        reference[23] ^= 0xFFFF_FFFF;
+        reference[24] ^= 0xFFFF_FFFF;
+
+        let result = find_best_match(&reference, &candidate, MIN_FINGERPRINT_POINTS)
+            .expect("intro with brief glitch should stay intact");
+        assert_eq!(result.reference_start, 0);
+        assert_eq!(result.span(), 50);
+        assert_eq!(result.matched_points, 47);
     }
 }
