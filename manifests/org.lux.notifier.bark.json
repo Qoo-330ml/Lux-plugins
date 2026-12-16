@@ -47,7 +47,7 @@
         {"value": "timeSensitive", "label": "timeSensitive（时效性通知）"},
         {"value": "passive", "label": "passive（静默进入通知中心）"}
       ],
-      "description": "对应对 Bark 的 level 参数。"
+      "description": "对应 Bark 的 level 参数。"
     },
     {
       "key": "icon",

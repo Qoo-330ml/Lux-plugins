@@ -1,7 +1,12 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use reqwest::Url;
 use tokio::net::lookup_host;
+
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RemoteMediaUrlError {
@@ -17,12 +22,17 @@ pub async fn validate_and_resolve_remote_media_url(
         return Err(RemoteMediaUrlError::Invalid);
     }
     let url = Url::parse(value).map_err(|_| RemoteMediaUrlError::Invalid)?;
-    let host = url.host_str().ok_or(RemoteMediaUrlError::Invalid)?;
+    let raw_host = url.host_str().ok_or(RemoteMediaUrlError::Invalid)?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(raw_host);
     let port = url
         .port_or_known_default()
         .ok_or(RemoteMediaUrlError::Invalid)?;
-    let addresses = lookup_host((host, port))
+    let addresses = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup_host((host, port)))
         .await
+        .map_err(|_| RemoteMediaUrlError::ResolutionFailed)?
         .map_err(|_| RemoteMediaUrlError::ResolutionFailed)?
         .collect::<Vec<_>>();
     let Some(address) = addresses.first().copied() else {
@@ -38,7 +48,7 @@ pub async fn validate_and_resolve_remote_media_url(
 }
 
 fn validate_remote_media_url(value: &str) -> bool {
-    if value.chars().count() > 8 * 1024 {
+    if value.chars().count() > 8 * 1024 || value.chars().any(char::is_control) {
         return false;
     }
     let Ok(url) = Url::parse(value) else {
@@ -52,13 +62,18 @@ fn validate_remote_media_url(value: &str) -> bool {
     {
         return false;
     }
-    let Some(host) = url.host_str() else {
+    let Some(raw_host) = url.host_str() else {
         return false;
     };
-    !(host.eq_ignore_ascii_case("localhost")
-        || host.ends_with(".localhost")
-        || host.eq_ignore_ascii_case("metadata.google.internal")
-        || host.ends_with(".metadata.google.internal")
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let trimmed = host.trim_end_matches('.');
+    !(trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.ends_with(".localhost")
+        || trimmed.eq_ignore_ascii_case("metadata.google.internal")
+        || trimmed.ends_with(".metadata.google.internal")
         || host.parse::<IpAddr>().is_ok_and(is_private_or_reserved))
 }
 
@@ -75,7 +90,8 @@ pub fn is_private_or_reserved(address: IpAddr) -> bool {
                     (first, second, third),
                     (0, _, _)
                         | (100, 64..=127, _)
-                        | (192, 0, 0..=255)
+                        | (192, 0, 0)
+                        | (192, 0, 2)
                         | (192, 88, 99)
                         | (198, 18..=19, _)
                         | (198, 51, 100)
@@ -99,12 +115,18 @@ pub fn is_private_or_reserved(address: IpAddr) -> bool {
                 || address.is_multicast()
                 || address.is_unique_local()
                 || address.is_unicast_link_local()
-                // 6to4, Teredo, and NAT64 can wrap arbitrary IPv4 destinations; 2001:db8::/32 is
-                // the IPv6 documentation range and never routable.
+                // 6to4, Teredo, NAT64, IPv4-translated (::ffff:0:0:0/96), RFC 6666 discard (100::/64),
+                // deprecated site-local (fec0::/10), RFC 5180 benchmarking (2001:2::/48),
+                // and documentation ranges (2001:db8::/32, 3fff::/20).
                 || segments[0] == 0x2002
-                || segments[0] == 0x2001 && segments[1] == 0
-                || segments[0] == 0x2001 && segments[1] == 0x0db8
-                || segments[0] == 0x0064 && segments[1] == 0xff9b
+                || (segments[0] == 0x2001 && segments[1] == 0)
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+                || (segments[0] == 0x0064 && segments[1] == 0xff9b)
+                || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+                || (segments[0] & 0xffc0) == 0xfec0
+                || (segments[0] & 0xfff0) == 0x3ff0
+                || (segments[0..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0)
         }
     }
 }
@@ -174,6 +196,11 @@ mod tests {
             "64:ff9b::7f00:1",
             "2002:7f00:1::",
             "2001:db8::1",
+            "100::1",
+            "fec0::1",
+            "3fff::1",
+            "192.0.0.1",
+            "192.0.2.1",
             "fc00::1",
             "fe80::1",
         ] {
@@ -183,6 +210,8 @@ mod tests {
         for value in [
             "1.1.1.1",
             "8.8.8.8",
+            "192.0.1.5",
+            "192.0.78.1",
             "2606:4700:4700::1111",
             "::93.184.216.34",
         ] {

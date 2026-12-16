@@ -17,6 +17,8 @@ pub fn is_dangerous_address(address: IpAddr) -> bool {
                 || value.is_link_local()
                 || value.is_multicast()
                 || value.octets()[0] == 0
+                // Alibaba Cloud metadata service (inside 100.64/10 CGNAT).
+                || value.octets() == [100, 100, 100, 200]
         }
         IpAddr::V6(value) => {
             if let Some(mapped) = value.to_ipv4_mapped() {
@@ -27,7 +29,12 @@ pub fn is_dangerous_address(address: IpAddr) -> bool {
             if let Some(compatible) = remote_url_policy::ipv4_compatible_target(value) {
                 return is_dangerous_address(IpAddr::V4(compatible));
             }
-            value.is_unspecified() || value.is_multicast() || value.is_unicast_link_local()
+            // AWS IPv6 IMDS (`fd00:ec2::254`, inside ULA `fc00::/7`).
+            let is_aws_imds_v6 = value.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            value.is_unspecified()
+                || value.is_multicast()
+                || value.is_unicast_link_local()
+                || is_aws_imds_v6
         }
     }
 }

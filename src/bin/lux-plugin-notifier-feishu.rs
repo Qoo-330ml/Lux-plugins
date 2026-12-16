@@ -7,15 +7,18 @@
 //! The destination credential arrives in [`NotificationSendRpcRequest::secret`] as `hookId` or
 //! `hookId#signSecret`. It is never logged, echoed in a result or written to a file.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fmt,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hmac::{Hmac, Mac};
 use luxd::application::{
     notifier_plugin_sdk::{
-        NotifierIdentity, delivered, failed, guard_destination,
-        outbound_http_client_builder_from_env, render_event_text, result_from_http_status,
-        retryable, run_notifier_with_identity,
+        BoundedBodyError, NOTIFIER_HTTP_TIMEOUT, NotifierIdentity, delivered, failed,
+        guard_destination, parse_retry_after, pinned_http_client_from_env, read_bounded_body,
+        render_event_text, result_from_http_status, retryable, run_notifier_with_identity,
     },
     plugin_protocol::{NotificationSendRpcRequest, NotificationSendRpcResult},
 };
@@ -29,6 +32,7 @@ const LARK_BASE_URL: &str = "https://open.larksuite.com";
 const HOOK_PATH: &str = "/open-apis/bot/v2/hook";
 const MAX_HOOK_ID_CHARS: usize = 128;
 const MAX_SIGN_SECRET_CHARS: usize = 256;
+const MAX_URL_CHARS: usize = 2_048;
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024;
 /// Returned when the host proxy policy cannot be turned into a usable outbound client.
 const CLIENT_UNAVAILABLE: &str = "client_unavailable";
@@ -65,10 +69,20 @@ struct FeishuConfig {
     msg_type: MsgType,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct FeishuCredential {
     hook_id: String,
     sign_secret: Option<String>,
+}
+
+impl fmt::Debug for FeishuCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FeishuCredential")
+            .field("hook_id", &"<redacted>")
+            .field("has_sign_secret", &self.sign_secret.is_some())
+            .finish()
+    }
 }
 
 impl FeishuCredential {
@@ -148,20 +162,13 @@ async fn deliver(request: NotificationSendRpcRequest) -> NotificationSendRpcResu
             };
         }
     };
-    let builder = match outbound_http_client_builder_from_env() {
-        Ok(builder) => builder,
-        Err(error) => {
-            // A broken proxy configuration is an operator-side transient problem: retrying keeps
-            // the delivery queued instead of dropping it permanently.
-            log_line(&format!("outbound client unavailable: {error}"));
-            return retryable(CLIENT_UNAVAILABLE);
-        }
-    };
-    // Pin the address the guard approved so a second DNS answer cannot redirect this delivery.
-    let client = match guarded.pin(builder).build() {
+    let client = match pinned_http_client_from_env(&guarded, NOTIFIER_HTTP_TIMEOUT) {
         Ok(client) => client,
-        Err(error) => {
-            log_line(&format!("outbound client unavailable: {error}"));
+        Err(_) => {
+            // A broken proxy configuration is an operator-side transient problem: retrying keeps
+            // the delivery queued instead of dropping it permanently. Never echo raw client/proxy
+            // errors so proxy credentials cannot leak into logs.
+            log_line("outbound client unavailable");
             return retryable(CLIENT_UNAVAILABLE);
         }
     };
@@ -205,18 +212,20 @@ async fn send(
         .map_err(classify_request_error)?;
     let status = response.status();
     if !status.is_success() {
-        let retry_after = parse_retry_after(
-            response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok()),
-        );
+        let retry_after = parse_retry_after(response.headers());
         return Ok(result_from_http_status(status.as_u16(), retry_after));
     }
-    let body = read_response_body(response).await?;
+    let body = read_bounded_body(response, MAX_PROVIDER_RESPONSE_BYTES)
+        .await
+        .map_err(|error| match error {
+            BoundedBodyError::TooLarge => FeishuError::ResponseTooLarge,
+            BoundedBodyError::Timeout => FeishuError::Timeout,
+            BoundedBodyError::Transport => FeishuError::Unreachable,
+        })?;
     let value: Value = serde_json::from_slice(&body).map_err(|_| FeishuError::InvalidResponse)?;
     let code = value
         .get("code")
+        .or_else(|| value.get("StatusCode"))
         .and_then(|code| {
             code.as_i64()
                 .or_else(|| code.as_str().and_then(|code| code.trim().parse().ok()))
@@ -246,7 +255,7 @@ fn parse_config(config: &Value) -> Result<FeishuConfig, FeishuError> {
         return Err(FeishuError::InvalidConfig);
     }
     let region = match object.get("region") {
-        None => Region::Feishu,
+        None | Some(Value::Null) => Region::Feishu,
         Some(value) => match value.as_str() {
             Some("feishu") => Region::Feishu,
             Some("lark") => Region::Lark,
@@ -254,7 +263,7 @@ fn parse_config(config: &Value) -> Result<FeishuConfig, FeishuError> {
         },
     };
     let msg_type = match object.get("msgType") {
-        None => MsgType::Post,
+        None | Some(Value::Null) => MsgType::Post,
         Some(value) => match value.as_str() {
             Some("post") => MsgType::Post,
             Some("text") => MsgType::Text,
@@ -262,7 +271,7 @@ fn parse_config(config: &Value) -> Result<FeishuConfig, FeishuError> {
         },
     };
     let base = match object.get("apiBase") {
-        None => parse_base_url(region.default_base_url())?,
+        None | Some(Value::Null) => parse_base_url(region.default_base_url())?,
         Some(value) => {
             let raw = value.as_str().ok_or(FeishuError::InvalidConfig)?.trim();
             if raw.is_empty() {
@@ -277,6 +286,9 @@ fn parse_config(config: &Value) -> Result<FeishuConfig, FeishuError> {
 
 /// Accepts only an absolute `http`/`https` base without credentials, query or fragment.
 fn parse_base_url(raw: &str) -> Result<Url, FeishuError> {
+    if raw.chars().count() > MAX_URL_CHARS || raw.chars().any(char::is_control) {
+        return Err(FeishuError::InvalidConfig);
+    }
     let url = Url::parse(raw).map_err(|_| FeishuError::InvalidConfig)?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
@@ -346,26 +358,41 @@ fn build_payload(
     body: &str,
     signature: Option<(String, String)>,
 ) -> Value {
-    let body = if body.trim().is_empty() { title } else { body };
+    let body_trimmed = body.trim();
     let mut payload = match msg_type {
-        // Feishu has no separate text title, so the title is the first line.
-        MsgType::Text => json!({
-            "msg_type": "text",
-            "content": {"text": format!("{title}\n{body}")},
-        }),
+        // Feishu has no separate text title, so the title is the first line (without duplicating
+        // when body is empty or identical to title).
+        MsgType::Text => {
+            let text = if body_trimmed.is_empty() || body_trimmed == title.trim() {
+                title.to_owned()
+            } else {
+                format!("{title}\n{body}")
+            };
+            json!({
+                "msg_type": "text",
+                "content": {"text": text},
+            })
+        }
         // A `post` message carries the title in its own field: repeating it in the body would
         // render the same text twice.
-        MsgType::Post => json!({
-            "msg_type": "post",
-            "content": {
-                "post": {
-                    "zh_cn": {
-                        "title": title,
-                        "content": [[{"tag": "text", "text": body}]],
+        MsgType::Post => {
+            let paragraphs = if body_trimmed.is_empty() {
+                json!([])
+            } else {
+                json!([[{"tag": "text", "text": body}]])
+            };
+            json!({
+                "msg_type": "post",
+                "content": {
+                    "post": {
+                        "zh_cn": {
+                            "title": title,
+                            "content": paragraphs,
+                        },
                     },
                 },
-            },
-        }),
+            })
+        }
     };
     if let Some((timestamp, sign)) = signature
         && let Some(object) = payload.as_object_mut()
@@ -396,33 +423,10 @@ fn is_rate_limited(code: i64) -> bool {
     code == FEISHU_RATE_LIMIT_CODE
 }
 
-fn parse_retry_after(value: Option<&str>) -> Option<i64> {
-    value
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .filter(|seconds| *seconds >= 0)
-}
-
 fn classify_request_error(error: reqwest::Error) -> FeishuError {
     if error.is_timeout() {
         FeishuError::Timeout
     } else {
         FeishuError::Unreachable
     }
-}
-
-async fn read_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, FeishuError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_PROVIDER_RESPONSE_BYTES as u64)
-    {
-        return Err(FeishuError::ResponseTooLarge);
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(classify_request_error)? {
-        if body.len().saturating_add(chunk.len()) > MAX_PROVIDER_RESPONSE_BYTES {
-            return Err(FeishuError::ResponseTooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }

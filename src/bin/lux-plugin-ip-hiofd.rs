@@ -3,12 +3,10 @@ mod ip_location_plugin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ip_location_plugin::{
-    invalid_ip, invalid_response, is_public_ip, read_limited_body, text_field, upstream_error,
-    value_as_i64,
+    IpLocationProviderIdentity, canonicalize_ip, invalid_response, read_limited_body,
+    record_upstream_cooldown, shared_http_client, text_field, upstream_error, value_as_i64,
 };
-use luxd::application::plugin_protocol::{
-    IP_LOCATION_CAPABILITY, IpLocationRpcRequest, IpLocationRpcResult, PluginRpcError,
-};
+use luxd::application::plugin_protocol::{IpLocationRpcResult, PluginRpcError};
 use md5::{Digest, Md5};
 use rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
@@ -21,42 +19,20 @@ const KEY: &str = "key11";
 const PWD: &str = "pwd11";
 const REFERER: &str = "https://tool.hiofd.com/ip/";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
-const LOOKUP_TIMEOUT_SECONDS: u64 = 10;
 const RANDOM_ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const SECURITY_INSERTION: &[u8] = b"3kp";
 const SECURITY_TAIL: &str = "135";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    ip_location_plugin::run(|method, params| async move {
-        match method.as_str() {
-            "plugin.hello" => Ok(json!({
-                "id": PLUGIN_ID,
-                "name": PLUGIN_NAME,
-                "apiVersion": 1,
-                "capabilities": [IP_LOCATION_CAPABILITY],
-                "supportedItemTypes": []
-            })),
-            "plugin.health" => Ok(json!({
-                "available": true,
-                "configured": true
-            })),
-            "ip.location" => lookup(params).await,
-            "plugin.shutdown" => Ok(json!({"accepted": true})),
-            _ => Err(PluginRpcError {
-                code: "PLUGIN_INVALID_REQUEST".to_owned(),
-                message: "unsupported plugin method".to_owned(),
-            }),
-        }
-    })
+    ip_location_plugin::run_provider(
+        IpLocationProviderIdentity {
+            id: PLUGIN_ID,
+            name: PLUGIN_NAME,
+        },
+        lookup_hiofd,
+    )
     .await
-}
-
-async fn lookup(params: Value) -> Result<Value, PluginRpcError> {
-    let request: IpLocationRpcRequest = serde_json::from_value(params).map_err(|_| invalid_ip())?;
-    let ip = is_public_ip(&request.ip).ok_or_else(invalid_ip)?;
-    let result = lookup_hiofd(ip).await?;
-    serde_json::to_value(result).map_err(|_| invalid_response())
 }
 
 async fn lookup_hiofd(ip: std::net::IpAddr) -> Result<IpLocationRpcResult, PluginRpcError> {
@@ -72,12 +48,7 @@ async fn lookup_hiofd(ip: std::net::IpAddr) -> Result<IpLocationRpcResult, Plugi
         "x": signature,
         "r": request_nonce,
     });
-    let client = luxd::network::client_builder_from_env()
-        .map_err(|_| upstream_error())?
-        .timeout(std::time::Duration::from_secs(LOOKUP_TIMEOUT_SECONDS))
-        .user_agent("Lux IP location plugin")
-        .build()
-        .map_err(|_| upstream_error())?;
+    let client = shared_http_client()?;
     let url = format!("{API_URL}?method={SERVICE_ID}&r={timestamp_millis}");
     let response = client
         .post(url)
@@ -87,7 +58,12 @@ async fn lookup_hiofd(ip: std::net::IpAddr) -> Result<IpLocationRpcResult, Plugi
         .send()
         .await
         .map_err(|_| upstream_error())?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        record_upstream_cooldown(response.headers());
+        return Err(upstream_error());
+    }
+    if !status.is_success() {
         return Err(upstream_error());
     }
     let body = read_limited_body(response, MAX_RESPONSE_BYTES).await?;
@@ -105,17 +81,37 @@ fn parse_hiofd_response(
         return Err(upstream_error());
     }
     let result_ip = text_field(&value, "ip").unwrap_or_else(|| query_ip.to_string());
-    if result_ip.trim().parse().ok() != Some(query_ip) {
+    let parsed_ip = result_ip
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(canonicalize_ip);
+    if parsed_ip != Some(canonicalize_ip(query_ip)) {
+        return Err(invalid_response());
+    }
+    let country = text_field(&value, "country");
+    let province = text_field(&value, "province");
+    let city = text_field(&value, "city");
+    let district = text_field(&value, "district");
+    let street = text_field(&value, "street");
+    let isp = text_field(&value, "isp");
+    if country.is_none()
+        && province.is_none()
+        && city.is_none()
+        && district.is_none()
+        && street.is_none()
+        && isp.is_none()
+    {
         return Err(invalid_response());
     }
     Ok(IpLocationRpcResult {
-        ip: query_ip.to_string(),
-        country: text_field(&value, "country"),
-        province: text_field(&value, "province"),
-        city: text_field(&value, "city"),
-        district: text_field(&value, "district"),
-        street: text_field(&value, "street"),
-        isp: text_field(&value, "isp"),
+        ip: canonicalize_ip(query_ip).to_string(),
+        country,
+        province,
+        city,
+        district,
+        street,
+        isp,
         latitude: text_field(&value, "latitude"),
         longitude: text_field(&value, "longitude"),
     })
@@ -182,4 +178,25 @@ fn current_timestamp_millis() -> Option<u128> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|duration| duration.as_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hiofd_response;
+
+    #[test]
+    fn rejects_empty_result_code_zero_responses_and_canonicalizes_mapped_ipv4() {
+        let query_ip: std::net::IpAddr = "8.8.8.8".parse().expect("valid IP");
+        assert!(parse_hiofd_response(br#"{"resultCode":0,"ip":"8.8.8.8"}"#, query_ip).is_err());
+
+        let mapped_ip: std::net::IpAddr = "::ffff:8.8.8.8".parse().expect("mapped IPv6");
+        let parsed = parse_hiofd_response(
+            r#"{"resultCode":0,"ip":"8.8.8.8","country":"美国","isp":"Google"}"#.as_bytes(),
+            mapped_ip,
+        )
+        .expect("mapped IPv4 should match canonical echoed IP");
+        assert_eq!(parsed.ip, "8.8.8.8");
+        assert_eq!(parsed.country.as_deref(), Some("美国"));
+        assert_eq!(parsed.isp.as_deref(), Some("Google"));
+    }
 }

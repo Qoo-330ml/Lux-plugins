@@ -18,7 +18,13 @@
 //! then connects to that validated address while the configured host name still drives the TLS
 //! handshake, so a second DNS answer cannot redirect the delivery.
 
-use std::{str::FromStr, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    str::FromStr,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 use lettre::{
     Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
@@ -30,8 +36,8 @@ use lettre::{
 };
 use luxd::application::{
     notifier_plugin_sdk::{
-        DestinationGuardError, GuardedHost, NOTIFIER_HTTP_TIMEOUT, NotifierIdentity, delivered,
-        failed, guard_host, render_event_text, retryable, run_notifier_with_identity,
+        DestinationGuardError, NOTIFIER_HTTP_TIMEOUT, NotifierIdentity, delivered, failed,
+        guard_host, render_event_text, retryable, run_notifier_with_identity,
     },
     plugin_protocol::{
         NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
@@ -49,6 +55,10 @@ const MAX_SMTP_HOST_CHARS: usize = 253;
 const MAX_ADDRESS_CHARS: usize = 320;
 const MAX_SMTP_USERNAME_CHARS: usize = 320;
 const MAX_SECRET_CHARS: usize = 4_096;
+/// Upper bound of cached per-host TLS parameter sets (avoids reloading root certs per email).
+const MAX_TLS_CACHE_ENTRIES: usize = 32;
+/// Fallback subject when the event title collapses to empty after control-character stripping.
+const DEFAULT_SUBJECT: &str = "Lux 通知";
 /// Upper bound of one destination's recipient list.
 const MAX_RECIPIENTS: usize = 20;
 /// Test-only tightening knob: it can only shorten the delivery window, never extend it.
@@ -115,32 +125,69 @@ async fn attempt(
 ) -> Result<NotificationSendRpcResult, &'static str> {
     let secret = transport_secret(request.secret.as_deref())?;
     let config = config.ok_or(INVALID_CONFIG)?;
+    let timeout = delivery_timeout();
+    let deadline = tokio::time::Instant::now() + timeout;
     // The host decides whether the relay may be private; the plugin never widens that approval.
-    // A rejected destination never reaches the network.
-    let guarded = match guard_host(
-        &config.host,
-        config.port,
-        allowed_private_network(&request.target),
+    // DNS lookup runs inside the same delivery deadline so stalled DNS cannot exceed the window.
+    let guarded = match tokio::time::timeout_at(
+        deadline,
+        guard_host(
+            &config.host,
+            config.port,
+            allowed_private_network(&request.target),
+        ),
     )
     .await
     {
-        Ok(guarded) => guarded,
-        Err(error) => return Ok(guard_failure(error)),
+        Ok(Ok(guarded)) => guarded,
+        Ok(Err(error)) => return Ok(guard_failure(error)),
+        Err(_) => return Ok(retryable(SMTP_TIMEOUT)),
     };
-    // The plaintext seam is decided by the address the guard validated, never by the configured
+    // The plaintext seam is decided by the addresses the guard validated, never by the configured
     // name: an approved private relay that is not loopback still must not receive plaintext SMTP.
-    if config.security == SmtpSecurity::None && !guarded.primary().ip().is_loopback() {
+    if config.security == SmtpSecurity::None
+        && !guarded
+            .addresses()
+            .iter()
+            .all(|address| address.ip().is_loopback())
+    {
         return Err(INVALID_CONFIG);
     }
     let (title, body) = render_event_text(&request.event);
     let message = config.message(&title, &body)?;
-    let timeout = delivery_timeout();
-    let transport = build_transport(config, &guarded, config.credentials(secret), timeout)?;
-    match tokio::time::timeout(timeout, transport.send(message)).await {
-        Err(_) => Ok(retryable(SMTP_TIMEOUT)),
-        Ok(Ok(_)) => Ok(delivered()),
-        Ok(Err(error)) => Ok(classify_smtp_error(&error)),
+    let credentials = config.credentials(secret);
+    let addresses = guarded.addresses();
+    let mut last_result = retryable(SMTP_UNAVAILABLE);
+    for (index, &address) in addresses.iter().enumerate() {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Ok(retryable(SMTP_TIMEOUT));
+        };
+        if remaining.is_zero() {
+            return Ok(retryable(SMTP_TIMEOUT));
+        }
+        let transport = build_transport(config, address, credentials.clone(), remaining)?;
+        match tokio::time::timeout_at(deadline, transport.send(message.clone())).await {
+            Ok(Ok(_)) => return Ok(delivered()),
+            Ok(Err(error)) => {
+                let classified = classify_smtp_error(&error);
+                let is_connect_retryable = classified.status == NotificationSendStatus::Retryable
+                    && matches!(
+                        classified.error_code.as_deref(),
+                        Some(SMTP_UNAVAILABLE | SMTP_TIMEOUT)
+                    );
+                last_result = classified;
+                // Fail over across remaining dual-stack / MX addresses only on connect/timeout
+                // failures; permanent 5xx/TLS/protocol errors or 4xx SMTP replies stop immediately.
+                if !is_connect_retryable || index + 1 >= addresses.len() {
+                    return Ok(last_result);
+                }
+            }
+            Err(_) => {
+                return Ok(retryable(SMTP_TIMEOUT));
+            }
+        }
     }
+    Ok(last_result)
 }
 
 /// Reads the host `allowPrivateNetwork` approval; an absent or non-boolean value means "not allowed".
@@ -169,7 +216,7 @@ fn transport_secret(secret: Option<&str>) -> Result<&str, &'static str> {
     if secret.trim().is_empty() {
         return Err(MISSING_SECRET);
     }
-    if secret.chars().count() > MAX_SECRET_CHARS {
+    if secret.chars().count() > MAX_SECRET_CHARS || secret.chars().any(char::is_control) {
         return Err(INVALID_CONFIG);
     }
     Ok(secret)
@@ -228,13 +275,16 @@ impl EmailConfig {
         if !valid_smtp_host(host) {
             return Err(INVALID_CONFIG);
         }
-        let security = match object.get("security").and_then(Value::as_str) {
-            None => SmtpSecurity::StartTls,
-            Some("starttls") => SmtpSecurity::StartTls,
-            Some("ssl") => SmtpSecurity::Ssl,
-            // Unencrypted SMTP is not a destination option: the value is only reachable while the
-            // test seam is enabled, and even then the guarded connection address must be loopback.
-            Some("none") if plaintext_test_enabled() => SmtpSecurity::None,
+        let security = match object.get("security") {
+            None | Some(Value::Null) => SmtpSecurity::StartTls,
+            Some(Value::String(value)) => match value.as_str() {
+                "starttls" => SmtpSecurity::StartTls,
+                "ssl" => SmtpSecurity::Ssl,
+                // Unencrypted SMTP is not a destination option: the value is only reachable while the
+                // test seam is enabled, and even then every guarded address must be loopback.
+                "none" if plaintext_test_enabled() => SmtpSecurity::None,
+                _ => return Err(INVALID_CONFIG),
+            },
             Some(_) => return Err(INVALID_CONFIG),
         };
         // An unusable TLS server name is a configuration error, not a retryable upstream failure.
@@ -309,7 +359,7 @@ impl EmailConfig {
 
 /// Flattens the core title into a single safe header value.
 fn header_text(value: &str) -> String {
-    value
+    let cleaned = value
         .chars()
         .map(|character| {
             if character.is_control() {
@@ -320,7 +370,12 @@ fn header_text(value: &str) -> String {
         })
         .collect::<String>()
         .trim()
-        .to_owned()
+        .to_owned();
+    if cleaned.is_empty() {
+        DEFAULT_SUBJECT.to_owned()
+    } else {
+        cleaned
+    }
 }
 
 fn parse_address(value: &str) -> Result<Address, &'static str> {
@@ -336,14 +391,19 @@ fn parse_address(value: &str) -> Result<Address, &'static str> {
 
 fn parse_recipients(value: &str) -> Result<Vec<Address>, &'static str> {
     let mut recipients = Vec::new();
+    let mut seen = HashSet::new();
     for candidate in value.split(',') {
         let candidate = candidate.trim();
         if candidate.is_empty() {
             continue;
         }
-        recipients.push(parse_address(candidate)?);
-        if recipients.len() > MAX_RECIPIENTS {
-            return Err(INVALID_CONFIG);
+        let parsed = parse_address(candidate)?;
+        let dedupe_key = parsed.to_string().to_ascii_lowercase();
+        if seen.insert(dedupe_key) {
+            recipients.push(parsed);
+            if recipients.len() > MAX_RECIPIENTS {
+                return Err(INVALID_CONFIG);
+            }
         }
     }
     if recipients.is_empty() {
@@ -352,26 +412,19 @@ fn parse_recipients(value: &str) -> Result<Vec<Address>, &'static str> {
     Ok(recipients)
 }
 
-/// Builds the async SMTP transport for the configured security mode.
-///
-/// The transport connects to the address the destination guard validated instead of resolving the
-/// configured host again, so a second DNS answer cannot redirect the delivery. The configured host
-/// name still drives the TLS handshake, so the certificate must match the administrator's target
-/// rather than the resolved address. A relay that cannot even be described (for example an
-/// unusable TLS server name) is a configuration failure rather than a retryable upstream condition.
+/// Builds the async SMTP transport for the configured security mode and a specific validated address.
 fn build_transport(
     config: &EmailConfig,
-    guarded: &GuardedHost,
+    address: SocketAddr,
     credentials: Option<Credentials>,
     timeout: Duration,
 ) -> Result<AsyncSmtpTransport<Tokio1Executor>, &'static str> {
-    let address = guarded.primary();
     let server = address.ip().to_string();
     let builder = match config.security {
         SmtpSecurity::Ssl => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server)
-            .tls(Tls::Wrapper(tls_parameters(&config.host)?)),
+            .tls(Tls::Wrapper(cached_tls_parameters(&config.host)?)),
         SmtpSecurity::StartTls => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server)
-            .tls(Tls::Required(tls_parameters(&config.host)?)),
+            .tls(Tls::Required(cached_tls_parameters(&config.host)?)),
         SmtpSecurity::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server),
     };
     let builder = builder.port(address.port()).timeout(Some(timeout));
@@ -382,9 +435,24 @@ fn build_transport(
     Ok(builder.build())
 }
 
-/// Builds the TLS parameters for the configured host name.
-fn tls_parameters(host: &str) -> Result<TlsParameters, &'static str> {
-    TlsParameters::new(host.to_owned()).map_err(|_| INVALID_CONFIG)
+/// Builds or reuses cached TLS parameters (avoiding reloading `webpki-roots` per delivery).
+fn cached_tls_parameters(host: &str) -> Result<TlsParameters, &'static str> {
+    static TLS_CACHE: OnceLock<Mutex<HashMap<String, TlsParameters>>> = OnceLock::new();
+    let cache = TLS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = host.to_ascii_lowercase();
+    if let Ok(guard) = cache.lock()
+        && let Some(params) = guard.get(&key)
+    {
+        return Ok(params.clone());
+    }
+    let params = TlsParameters::new(host.to_owned()).map_err(|_| INVALID_CONFIG)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_TLS_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, params.clone());
+    }
+    Ok(params)
 }
 
 /// The submission port a security mode falls back to when the destination omits `smtpPort`.

@@ -18,16 +18,14 @@ use std::process::ExitCode;
 
 use luxd::application::{
     notifier_plugin_sdk::{
-        DestinationGuardError, NotifierIdentity, delivered, failed, guard_destination,
-        outbound_http_client_builder_from_env, outbound_http_client_from_env, render_event_text,
-        result_from_http_status, retryable, run_notifier_with_identity,
+        BoundedBodyError, DestinationGuardError, NOTIFIER_HTTP_TIMEOUT, NotifierIdentity,
+        delivered, failed, guard_destination, outbound_http_client_from_env, parse_retry_after,
+        pinned_http_client_from_env, read_bounded_body, render_event_text, result_from_http_status,
+        retryable, run_notifier_with_identity,
     },
     plugin_protocol::{NotificationSendRpcRequest, NotificationSendRpcResult},
 };
-use reqwest::{
-    Url,
-    header::{HeaderMap, RETRY_AFTER},
-};
+use reqwest::Url;
 use serde_json::{Map, Value, json};
 
 const PLUGIN_IDENTITY: NotifierIdentity = NotifierIdentity {
@@ -44,6 +42,10 @@ const MAX_URL_CHARS: usize = 2_048;
 const MAX_TEXT_CHARS: usize = 64;
 /// Upper bound of a Bark response body; the plugin only needs the small JSON status envelope.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Safe UTF-8 byte budget for Bark `title + body` so the full APNs payload stays under 4,096 bytes.
+const MAX_APNS_TEXT_BYTES: usize = 3_200;
+/// Maximum UTF-8 bytes allocated to the Bark `title` when enforcing [`MAX_APNS_TEXT_BYTES`].
+const MAX_APNS_TITLE_BYTES: usize = 512;
 /// The provider request identifier is informational and must stay bounded.
 const MAX_PROVIDER_REQUEST_ID_CHARS: usize = 128;
 /// The `level` values Bark accepts.
@@ -85,12 +87,7 @@ async fn deliver(request: NotificationSendRpcRequest) -> NotificationSendRpcResu
             Ok(guarded) => guarded,
             Err(error) => return guard_failure(error),
         };
-    let client = match outbound_http_client_builder_from_env() {
-        // Pin the validated address so a second DNS answer cannot redirect this delivery.
-        Ok(builder) => builder,
-        Err(_) => return retryable("provider_unavailable"),
-    };
-    let client = match guarded.pin(client).build() {
+    let client = match pinned_http_client_from_env(&guarded, NOTIFIER_HTTP_TIMEOUT) {
         Ok(client) => client,
         Err(_) => return retryable("provider_unavailable"),
     };
@@ -110,16 +107,18 @@ async fn deliver(request: NotificationSendRpcRequest) -> NotificationSendRpcResu
     };
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        let retry_after = retry_after_seconds(response.headers());
+        let retry_after = parse_retry_after(response.headers());
         eprintln!("bark notifier: upstream status {status}");
         return result_from_http_status(status, retry_after);
     }
-    match read_bounded_body(response).await {
+    match read_bounded_body(response, MAX_RESPONSE_BYTES).await {
         Ok(body) => classify_push_body(&body),
         // A transport error or timeout while reading the body is transient, unlike an oversized or
         // unparsable body produced by a reachable server.
-        Err(BarkResponseError::Unavailable) => retryable("provider_unavailable"),
-        Err(BarkResponseError::ResponseTooLarge) => rejected("provider_response_too_large"),
+        Err(BoundedBodyError::Timeout | BoundedBodyError::Transport) => {
+            retryable("provider_unavailable")
+        }
+        Err(BoundedBodyError::TooLarge) => rejected("provider_response_too_large"),
     }
 }
 
@@ -165,13 +164,6 @@ impl BarkConfigError {
             Self::InvalidConfig => "invalid_config",
         }
     }
-}
-
-/// A response this plugin could not turn into a delivery classification.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BarkResponseError {
-    Unavailable,
-    ResponseTooLarge,
 }
 
 /// Validates the Bark device key without ever echoing it.
@@ -252,7 +244,7 @@ fn bounded_text(
 
 /// Validates the configured base URL and drops a trailing slash.
 fn validate_base_url(raw: &str) -> Result<String, BarkConfigError> {
-    if raw.chars().count() > MAX_URL_CHARS {
+    if raw.chars().count() > MAX_URL_CHARS || raw.chars().any(char::is_control) {
         return Err(BarkConfigError::InvalidServerUrl);
     }
     let url = Url::parse(raw).map_err(|_| BarkConfigError::InvalidServerUrl)?;
@@ -270,7 +262,7 @@ fn validate_base_url(raw: &str) -> Result<String, BarkConfigError> {
 
 /// Validates an optional Bark icon URL.
 fn validate_icon_url(raw: &str) -> Result<String, BarkConfigError> {
-    if raw.chars().count() > MAX_URL_CHARS {
+    if raw.chars().count() > MAX_URL_CHARS || raw.chars().any(char::is_control) {
         return Err(BarkConfigError::InvalidConfig);
     }
     let url = Url::parse(raw).map_err(|_| BarkConfigError::InvalidConfig)?;
@@ -285,8 +277,26 @@ fn validate_icon_url(raw: &str) -> Result<String, BarkConfigError> {
     Ok(url.as_str().to_owned())
 }
 
+fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    let budget = max_bytes.saturating_sub(ELLIPSIS.len());
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = text[..end].to_owned();
+    truncated.push_str(ELLIPSIS);
+    truncated
+}
+
 /// Builds the Bark `/push` JSON body. The device key travels here, never in the URL.
 fn push_payload(device_key: &str, target: &BarkTarget, title: String, body: String) -> Value {
+    let title = truncate_utf8_with_ellipsis(&title, MAX_APNS_TITLE_BYTES);
+    let remaining_body_bytes = MAX_APNS_TEXT_BYTES.saturating_sub(title.len());
+    let body = truncate_utf8_with_ellipsis(&body, remaining_body_bytes);
     let mut payload = Map::new();
     payload.insert("device_key".to_owned(), json!(device_key));
     payload.insert("title".to_owned(), json!(title));
@@ -304,28 +314,6 @@ fn push_payload(device_key: &str, target: &BarkTarget, title: String, body: Stri
     Value::Object(payload)
 }
 
-/// Reads at most [`MAX_RESPONSE_BYTES`] of a `2xx` response body.
-async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, BarkResponseError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(BarkResponseError::ResponseTooLarge);
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| BarkResponseError::Unavailable)?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(BarkResponseError::ResponseTooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 /// Maps the Bark JSON envelope onto a delivery classification.
 fn classify_push_body(body: &[u8]) -> NotificationSendRpcResult {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
@@ -336,8 +324,12 @@ fn classify_push_body(body: &[u8]) -> NotificationSendRpcResult {
     };
     if code != BARK_SUCCESS_CODE {
         // Only the numeric code is propagated: the upstream message is untrusted free text.
-        let code = format!("bark_code_{code}");
-        return rejected(&code);
+        let code_str = format!("bark_code_{code}");
+        if matches!(code, 408 | 425 | 429 | 500..=599) {
+            eprintln!("bark notifier: transient upstream business code ({code_str})");
+            return retryable(&code_str);
+        }
+        return rejected(&code_str);
     }
     let mut result = delivered();
     result.provider_request_id = value
@@ -356,17 +348,6 @@ fn json_text(value: &Value) -> Option<String> {
     }
 }
 
-/// Parses an integer `Retry-After` header; the HTTP-date form is ignored.
-fn retry_after_seconds(headers: &HeaderMap) -> Option<i64> {
-    headers
-        .get(RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<i64>()
-        .ok()
-}
-
 /// Logs a rejection with its stable code only.
 fn rejected(code: &str) -> NotificationSendRpcResult {
     eprintln!("bark notifier: delivery rejected ({code})");
@@ -375,10 +356,12 @@ fn rejected(code: &str) -> NotificationSendRpcResult {
 
 #[cfg(test)]
 mod tests {
+    use luxd::application::plugin_protocol::NotificationSendStatus;
     use serde_json::json;
 
     use super::{
-        BarkConfigError, DEFAULT_SERVER_URL, parse_target, retry_after_seconds, validate_device_key,
+        BarkConfigError, DEFAULT_SERVER_URL, MAX_APNS_TEXT_BYTES, classify_push_body,
+        parse_retry_after, parse_target, push_payload, validate_device_key,
     };
 
     #[test]
@@ -457,18 +440,47 @@ mod tests {
     }
 
     #[test]
-    fn parses_only_integer_retry_after_headers() {
+    fn parses_retry_after_headers_and_rejects_negative_or_past_values() {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static(" 30 "),
         );
-        assert_eq!(retry_after_seconds(&headers), Some(30));
+        assert_eq!(parse_retry_after(&headers), Some(30));
+
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("-10"),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
 
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
-        assert_eq!(retry_after_seconds(&headers), None);
+        assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn transient_bark_business_codes_are_retryable_and_long_chinese_body_stays_under_apns_budget() {
+        let rate_limited = classify_push_body(br#"{"code":429,"message":"slow down"}"#);
+        assert_eq!(rate_limited.status, NotificationSendStatus::Retryable);
+        assert_eq!(rate_limited.error_code.as_deref(), Some("bark_code_429"));
+
+        let bad_req = classify_push_body(br#"{"code":400,"message":"bad key"}"#);
+        assert_eq!(bad_req.status, NotificationSendStatus::Failed);
+        assert_eq!(bad_req.error_code.as_deref(), Some("bark_code_400"));
+
+        let target = parse_target(&json!({})).expect("default target");
+        let payload = push_payload(
+            "device-key-1",
+            &target,
+            "标".repeat(300),
+            "正".repeat(2_000),
+        );
+        let title_bytes = payload["title"].as_str().expect("title").len();
+        let body_bytes = payload["body"].as_str().expect("body").len();
+        assert!(title_bytes + body_bytes <= MAX_APNS_TEXT_BYTES);
+        assert!(payload["body"].as_str().expect("body").ends_with('…'));
     }
 }

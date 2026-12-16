@@ -20,15 +20,20 @@
 //! read the Lux config directory: the host starts notification plugins without `LUX_CONFIG_DIR`.
 
 use std::{
+    collections::VecDeque,
     fmt,
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{Mutex, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use reqwest::{ClientBuilder, Url};
 use serde_json::{Map, Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
     net::lookup_host,
@@ -50,6 +55,16 @@ use crate::{
 /// Timeout for every outbound provider request. The host already bounds a delivery attempt, so the
 /// plugin must fail inside the same window and let the host own retries.
 pub const NOTIFIER_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connect timeout for outbound HTTP connections so unreachable IPs fail over promptly.
+pub const NOTIFIER_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for DNS resolution inside the destination guard.
+const GUARD_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent `notification.send` RPCs processed per plugin process.
+const MAX_CONCURRENT_SENDS: usize = 16;
+/// Maximum line length accepted on stdin JSON-RPC framing.
+const MAX_STDIN_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum number of pinned HTTP clients cached per plugin process.
+const MAX_PINNED_CLIENT_CACHE: usize = 16;
 /// Environment variable carrying the normalized Lux outbound proxy.
 pub const NOTIFIER_PROXY_URL_ENV: &str = network::PROXY_URL_ENV;
 /// Upper bound of the rendered notification title.
@@ -198,6 +213,10 @@ where
 
 /// Runs the notification plugin loop over arbitrary streams with optional identity metadata for
 /// `plugin.hello`.
+///
+/// `notification.send` requests are dispatched concurrently up to [`MAX_CONCURRENT_SENDS`], while
+/// `plugin.hello`, `plugin.health`, and `plugin.shutdown` are answered immediately without waiting
+/// behind slow outbound deliveries.
 pub async fn run_notifier_session_with_identity<R, W, F, Fut>(
     reader: R,
     writer: W,
@@ -210,19 +229,128 @@ where
     F: FnMut(NotificationSendRpcRequest) -> Fut,
     Fut: Future<Output = NotificationSendRpcResult>,
 {
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
     let mut output = BufWriter::new(writer);
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let (response, is_shutdown) = handle_line(&line, identity, &mut handler).await;
-        write_response(&mut output, &response).await?;
-        if is_shutdown {
+    let mut line_buf = Vec::with_capacity(4096);
+    let mut inflight: Vec<Pin<Box<dyn Future<Output = PluginResponse> + '_>>> = Vec::new();
+    let mut stdin_eof = false;
+
+    loop {
+        if stdin_eof && inflight.is_empty() {
             break;
+        }
+        tokio::select! {
+            biased;
+            response = poll_next_ready(&mut inflight), if !inflight.is_empty() => {
+                write_response(&mut output, &response).await?;
+            }
+            read_result = read_bounded_line(&mut reader, &mut line_buf, MAX_STDIN_LINE_BYTES), if !stdin_eof && inflight.len() < MAX_CONCURRENT_SENDS => {
+                match read_result {
+                    Ok(0) => {
+                        stdin_eof = true;
+                    }
+                    Ok(_) => {
+                        let line = match std::str::from_utf8(&line_buf) {
+                            Ok(line) => line.trim(),
+                            Err(error) => {
+                                let response = error_response(
+                                    "",
+                                    PLUGIN_INVALID_REQUEST,
+                                    format!("invalid plugin request encoding: {error}"),
+                                );
+                                write_response(&mut output, &response).await?;
+                                continue;
+                            }
+                        };
+                        if line.is_empty() {
+                            continue;
+                        }
+                        match dispatch_line(line, identity, &mut handler) {
+                            LineAction::Immediate { response, shutdown } => {
+                                write_response(&mut output, &response).await?;
+                                if shutdown {
+                                    inflight.clear();
+                                    break;
+                                }
+                            }
+                            LineAction::Spawn(future) => {
+                                inflight.push(future);
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        let response = error_response(
+                            "",
+                            PLUGIN_INVALID_REQUEST,
+                            "plugin request line exceeds maximum length".to_owned(),
+                        );
+                        write_response(&mut output, &response).await?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
     }
     Ok(())
+}
+
+async fn poll_next_ready<'a>(
+    inflight: &mut Vec<Pin<Box<dyn Future<Output = PluginResponse> + 'a>>>,
+) -> PluginResponse {
+    std::future::poll_fn(|cx: &mut Context<'_>| {
+        for index in 0..inflight.len() {
+            if let Poll::Ready(response) = inflight[index].as_mut().poll(cx) {
+                drop(inflight.swap_remove(index));
+                return Poll::Ready(response);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    output: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    output.clear();
+    let mut total = 0usize;
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consume = newline.map_or(available.len(), |pos| pos + 1);
+        total = total.saturating_add(consume);
+        if total > max_bytes {
+            exceeded = true;
+        } else {
+            output.extend_from_slice(&available[..consume]);
+        }
+        reader.consume(consume);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if exceeded {
+        output.clear();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stdin line exceeds limit",
+        ));
+    }
+    Ok(total)
+}
+
+enum LineAction<'a> {
+    Immediate {
+        response: PluginResponse,
+        shutdown: bool,
+    },
+    Spawn(Pin<Box<dyn Future<Output = PluginResponse> + 'a>>),
 }
 
 fn hello_payload(identity: Option<NotifierIdentity>) -> Value {
@@ -236,6 +364,10 @@ fn hello_payload(identity: Option<NotifierIdentity>) -> Value {
             payload.insert("id".to_owned(), Value::String(trimmed.to_owned()));
         }
     }
+    payload.insert(
+        "version".to_owned(),
+        Value::String(env!("CARGO_PKG_VERSION").to_owned()),
+    );
     payload.insert("apiVersion".to_owned(), json!(PLUGIN_API_VERSION));
     payload.insert(
         "capabilities".to_owned(),
@@ -244,93 +376,100 @@ fn hello_payload(identity: Option<NotifierIdentity>) -> Value {
     Value::Object(payload)
 }
 
-async fn handle_line<F, Fut>(
+fn health_payload() -> Value {
+    let proxy_valid = network::proxy_url_from_env().is_ok();
+    json!({
+        "status": if proxy_valid { "ok" } else { "error" },
+        "available": proxy_valid,
+        "configured": proxy_valid
+    })
+}
+
+fn dispatch_line<'a, F, Fut>(
     line: &str,
     identity: Option<NotifierIdentity>,
     handler: &mut F,
-) -> (PluginResponse, bool)
+) -> LineAction<'a>
 where
     F: FnMut(NotificationSendRpcRequest) -> Fut,
-    Fut: Future<Output = NotificationSendRpcResult>,
+    Fut: Future<Output = NotificationSendRpcResult> + 'a,
 {
     let request: PluginRequest = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(error) => {
-            return (
-                error_response(
+            return LineAction::Immediate {
+                response: error_response(
                     "",
                     PLUGIN_INVALID_REQUEST,
                     format!("invalid plugin request: {error}"),
                 ),
-                false,
-            );
+                shutdown: false,
+            };
         }
     };
     match request.method.as_str() {
-        "plugin.hello" => (
-            PluginResponse {
+        "plugin.hello" => LineAction::Immediate {
+            response: PluginResponse {
                 id: request.id,
                 result: Some(hello_payload(identity)),
                 error: None,
             },
-            false,
-        ),
-        "plugin.health" => (
-            PluginResponse {
+            shutdown: false,
+        },
+        "plugin.health" => LineAction::Immediate {
+            response: PluginResponse {
                 id: request.id,
-                result: Some(json!({"available": true, "configured": true})),
+                result: Some(health_payload()),
                 error: None,
             },
-            false,
-        ),
+            shutdown: false,
+        },
         NOTIFICATION_SEND_METHOD => {
             let Ok(params) = serde_json::from_value::<NotificationSendRpcRequest>(request.params)
             else {
-                return (
-                    error_response(
+                return LineAction::Immediate {
+                    response: error_response(
                         &request.id,
                         PLUGIN_INVALID_REQUEST,
                         "notification send request is invalid".to_owned(),
                     ),
-                    false,
-                );
+                    shutdown: false,
+                };
             };
-            let result = handler(params).await;
-            match serde_json::to_value(result) {
-                Ok(result) => (
-                    PluginResponse {
-                        id: request.id,
+            let request_id = request.id;
+            let fut = handler(params);
+            LineAction::Spawn(Box::pin(async move {
+                let result = fut.await;
+                match serde_json::to_value(result) {
+                    Ok(result) => PluginResponse {
+                        id: request_id,
                         result: Some(result),
                         error: None,
                     },
-                    false,
-                ),
-                Err(error) => (
-                    error_response(
-                        &request.id,
+                    Err(error) => error_response(
+                        &request_id,
                         PLUGIN_INTERNAL_ERROR,
                         format!("notification result is invalid: {error}"),
                     ),
-                    false,
-                ),
-            }
+                }
+            }))
         }
-        "plugin.shutdown" => (
-            PluginResponse {
+        "plugin.shutdown" => LineAction::Immediate {
+            response: PluginResponse {
                 id: request.id,
                 result: Some(json!({"accepted": true})),
                 error: None,
             },
-            true,
-        ),
-        _ => (
-            error_response(
+            shutdown: true,
+        },
+        _ => LineAction::Immediate {
+            response: error_response(
                 &request.id,
                 PLUGIN_UNSUPPORTED_METHOD,
                 "unsupported plugin method".to_owned(),
             ),
-            false,
-        ),
+            shutdown: false,
+        },
     }
 }
 
@@ -372,20 +511,148 @@ pub fn outbound_http_client_builder(
     proxy_url: Option<&str>,
 ) -> Result<ClientBuilder, NotifierSdkError> {
     let proxy_url = match proxy_url {
-        Some(proxy_url) => Some(proxy_url.to_owned()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    network::normalize_proxy_url(trimmed)
+                        .map_err(|_| NotifierSdkError::InvalidProxy)?,
+                )
+            }
+        }
         None => network::proxy_url_from_env().map_err(|_| NotifierSdkError::InvalidProxy)?,
     };
-    let builder = network::apply_proxy(reqwest::Client::builder(), proxy_url.as_deref())
+    // Always disable ambient/OS system proxies before optionally installing the explicit Lux proxy
+    // so `HTTP_PROXY`/`HTTPS_PROXY` or `NO_PROXY` misses can never bypass destination pinning.
+    let builder = reqwest::Client::builder().no_proxy();
+    let builder = network::apply_proxy(builder, proxy_url.as_deref())
         .map_err(|_| NotifierSdkError::InvalidProxy)?;
-    let builder = if proxy_url.is_some() {
-        builder
-    } else {
-        builder.no_proxy()
-    };
     Ok(builder
+        .connect_timeout(NOTIFIER_HTTP_CONNECT_TIMEOUT)
         .timeout(NOTIFIER_HTTP_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("lux-notifier-sdk/", env!("CARGO_PKG_VERSION"))))
+}
+
+/// Builds or reuses a DNS-pinned outbound HTTP client from a bounded in-process LRU pool.
+///
+/// Reusing clients preserves TLS session resumption and HTTP keep-alive pools across notifications
+/// while keeping every resolved address pinned against DNS rebinding.
+pub fn pinned_http_client_from_env(
+    guarded: &GuardedDestination,
+    timeout: Duration,
+) -> Result<reqwest::Client, NotifierSdkError> {
+    let proxy_url = network::proxy_url_from_env().map_err(|_| NotifierSdkError::InvalidProxy)?;
+    let mut addresses = guarded.addresses().to_vec();
+    addresses.sort_unstable();
+    let key = PinnedClientCacheKey {
+        host: guarded.host().to_ascii_lowercase(),
+        addresses,
+        timeout_ms: timeout.as_millis() as u64,
+        proxy_url: proxy_url.clone(),
+    };
+    let pool = PINNED_CLIENT_POOL
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_PINNED_CLIENT_CACHE)));
+    if let Ok(mut guard) = pool.lock()
+        && let Some(pos) = guard.iter().position(|(cached_key, _)| cached_key == &key)
+        && let Some((cached_key, client)) = guard.remove(pos)
+    {
+        guard.push_back((cached_key, client.clone()));
+        return Ok(client);
+    }
+
+    let client = guarded
+        .pin(outbound_http_client_builder(proxy_url.as_deref())?)
+        .timeout(timeout)
+        .build()
+        .map_err(client_error)?;
+
+    if let Ok(mut guard) = pool.lock() {
+        if let Some(pos) = guard.iter().position(|(cached_key, _)| cached_key == &key) {
+            guard.remove(pos);
+        } else if guard.len() >= MAX_PINNED_CLIENT_CACHE {
+            guard.pop_front();
+        }
+        guard.push_back((key, client.clone()));
+    }
+    Ok(client)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PinnedClientCacheKey {
+    host: String,
+    addresses: Vec<SocketAddr>,
+    timeout_ms: u64,
+    proxy_url: Option<String>,
+}
+
+static PINNED_CLIENT_POOL: OnceLock<Mutex<VecDeque<(PinnedClientCacheKey, reqwest::Client)>>> =
+    OnceLock::new();
+
+/// Error returned while reading a bounded HTTP response body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoundedBodyError {
+    TooLarge,
+    Timeout,
+    Transport,
+}
+
+/// Reads an HTTP response body up to `max_bytes`, failing early without buffering unbounded data.
+pub async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(BoundedBodyError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            BoundedBodyError::Timeout
+        } else {
+            BoundedBodyError::Transport
+        }
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedBodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Parses an HTTP `Retry-After` header supporting both non-negative integer seconds and RFC 9110
+/// HTTP-date (`IMF-fixdate`) values. Negative delays are ignored (`None`).
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<i64>() {
+        return (seconds >= 0).then(|| seconds.min(7_200));
+    }
+    let target = OffsetDateTime::parse(raw, &Rfc2822).ok()?;
+    let delta = (target - OffsetDateTime::now_utc()).whole_seconds();
+    (delta >= 0).then(|| delta.min(7_200))
+}
+
+/// Classifies an outbound `reqwest::Error` into a stable, credential-free notifier error code.
+pub fn classify_transport_error(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "provider_timeout"
+    } else {
+        "provider_unreachable"
+    }
 }
 
 /// Builds the outbound client builder from the plugin process environment.
@@ -482,12 +749,12 @@ impl fmt::Display for DestinationGuardError {
 
 impl std::error::Error for DestinationGuardError {}
 
-/// A validated HTTP destination with the address the request must connect to.
+/// A validated HTTP destination with every validated address the request may connect to.
 #[derive(Clone, Debug)]
 pub struct GuardedDestination {
     url: Url,
     host: String,
-    address: SocketAddr,
+    addresses: Vec<SocketAddr>,
 }
 
 impl GuardedDestination {
@@ -501,15 +768,26 @@ impl GuardedDestination {
         &self.host
     }
 
-    /// The validated address the request must connect to.
+    /// The primary validated address.
     pub fn address(&self) -> SocketAddr {
-        self.address
+        self.addresses[0]
     }
 
-    /// Pins the validated address into a client builder, so a second DNS answer cannot redirect the
-    /// request (DNS rebinding) after the guard approved the destination.
+    /// All validated addresses for this destination, preserving dual-stack / CDN failover order.
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+
+    /// Pins every validated address into a client builder, so a second DNS answer cannot redirect
+    /// the request (DNS rebinding) while preserving IPv4/IPv6 dual-stack and CDN failover.
     pub fn pin(&self, builder: ClientBuilder) -> ClientBuilder {
-        builder.resolve(&self.host, self.address)
+        let builder = builder.resolve_to_addrs(&self.host, &self.addresses);
+        let trimmed = self.host.trim_end_matches('.');
+        if !trimmed.is_empty() && trimmed != self.host {
+            builder.resolve_to_addrs(trimmed, &self.addresses)
+        } else {
+            builder
+        }
     }
 }
 
@@ -575,8 +853,8 @@ pub async fn guard_destination(
     let guarded = resolve_guarded_host(host, port, allow_private_network).await?;
     Ok(GuardedDestination {
         url: url.clone(),
-        host: guarded.host.clone(),
-        address: guarded.primary(),
+        host: guarded.host,
+        addresses: guarded.addresses,
     })
 }
 
@@ -587,6 +865,9 @@ pub async fn guard_destination_str(
     value: &str,
     allow_private_network: bool,
 ) -> Result<GuardedDestination, DestinationGuardError> {
+    if value.chars().any(char::is_control) {
+        return Err(DestinationGuardError::InvalidUrl);
+    }
     let url = Url::parse(value).map_err(|_| DestinationGuardError::InvalidUrl)?;
     guard_destination(&url, allow_private_network).await
 }
@@ -598,6 +879,10 @@ pub async fn guard_host(
     allow_private_network: bool,
 ) -> Result<GuardedHost, DestinationGuardError> {
     let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
     if host.is_empty()
         || host.chars().count() > 255
         || host
@@ -610,18 +895,35 @@ pub async fn guard_host(
     resolve_guarded_host(host, port, allow_private_network).await
 }
 
+fn canonical_socket_addr(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V4(_) => address,
+        SocketAddr::V6(v6) => {
+            if let Some(mapped) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::new(IpAddr::V4(mapped), v6.port())
+            } else {
+                address
+            }
+        }
+    }
+}
+
 async fn resolve_guarded_host(
     host: &str,
     port: u16,
     allow_private_network: bool,
 ) -> Result<GuardedHost, DestinationGuardError> {
-    let resolved = lookup_host((host, port))
+    let resolved = tokio::time::timeout(GUARD_DNS_TIMEOUT, lookup_host((host, port)))
         .await
+        .map_err(|_| DestinationGuardError::ResolutionFailed)?
         .map_err(|_| DestinationGuardError::ResolutionFailed)?;
     let mut addresses = Vec::new();
-    for address in resolved.take(MAX_GUARDED_ADDRESSES) {
-        check_destination_address(address.ip(), allow_private_network)?;
-        addresses.push(address);
+    for raw_address in resolved.take(MAX_GUARDED_ADDRESSES) {
+        check_destination_address(raw_address.ip(), allow_private_network)?;
+        let canonical = canonical_socket_addr(raw_address);
+        if !addresses.contains(&canonical) {
+            addresses.push(canonical);
+        }
     }
     let Some(primary) = addresses.first().copied() else {
         return Err(DestinationGuardError::ResolutionFailed);
@@ -680,7 +982,9 @@ pub fn result_from_http_status(
         NotificationSendStatus::Failed => failed(&format!("PROVIDER_HTTP_{status}")),
     };
     if classified == NotificationSendStatus::Retryable {
-        result.retry_after_seconds = retry_after_seconds.map(|seconds| seconds.clamp(0, 7_200));
+        result.retry_after_seconds = retry_after_seconds
+            .filter(|seconds| *seconds >= 0)
+            .map(|seconds| seconds.min(7_200));
     }
     result
 }
@@ -1361,8 +1665,149 @@ mod tests {
     fn builds_an_outbound_client_without_redirects_and_a_ten_second_timeout() {
         assert_eq!(NOTIFIER_HTTP_TIMEOUT, std::time::Duration::from_secs(10));
         assert!(outbound_http_client(Some("http://127.0.0.1:3128")).is_ok());
+        assert!(outbound_http_client(Some("")).is_ok());
+        assert!(outbound_http_client(Some("   ")).is_ok());
         assert!(outbound_http_client(None).is_ok());
         assert!(outbound_http_client(Some("ftp://127.0.0.1")).is_err());
         assert!(outbound_http_client_from_env().is_ok());
+    }
+
+    #[test]
+    fn retry_after_rejects_negative_and_parses_http_dates() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+        let result = result_from_http_status(429, Some(-10));
+        assert_eq!(result.retry_after_seconds, None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("-5"));
+        assert_eq!(super::parse_retry_after(&headers), None);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("45"));
+        assert_eq!(super::parse_retry_after(&headers), Some(45));
+
+        let future = time::OffsetDateTime::now_utc() + time::Duration::seconds(90);
+        let formatted = future
+            .format(&time::format_description::well_known::Rfc2822)
+            .expect("format rfc2822");
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_str(&formatted).expect("header value"),
+        );
+        let parsed = super::parse_retry_after(&headers).expect("parsed http date");
+        assert!((80..=95).contains(&parsed));
+    }
+
+    #[tokio::test]
+    async fn guard_blocks_cloud_metadata_and_allows_public_192_0_1() {
+        for blocked in [
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+        ] {
+            let error = guard_destination_str(blocked, true)
+                .await
+                .expect_err("cloud metadata must be blocked even with allowPrivateNetwork");
+            assert_eq!(error, DestinationGuardError::DangerousAddress);
+        }
+
+        let allowed = guard_destination_str("https://192.0.1.5/hook", false)
+            .await
+            .expect("192.0.1.5 is ordinary public IPv4");
+        assert_eq!(allowed.address().ip().to_string(), "192.0.1.5");
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_answers_health_while_send_is_inflight() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::sync::Notify;
+
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        let release_send = Arc::new(Notify::new());
+        let send_started = Arc::new(Notify::new());
+
+        let release_for_handler = Arc::clone(&release_send);
+        let started_for_handler = Arc::clone(&send_started);
+        let server = run_notifier_session(server_in, server_out, move |_request| {
+            let release = Arc::clone(&release_for_handler);
+            let started = Arc::clone(&started_for_handler);
+            async move {
+                started.notify_one();
+                release.notified().await;
+                super::delivered()
+            }
+        });
+
+        let client = async move {
+            let mut writer = client_in;
+            let mut reader = BufReader::new(client_out).lines();
+
+            let send_req = serde_json::json!({
+                "id": "send-1",
+                "method": "notification.send",
+                "params": {
+                    "event": {"eventType": "SYSTEM_TEST"},
+                    "target": {"url": "https://example.com/hook", "allowPrivateNetwork": false},
+                    "config": {}
+                }
+            });
+            writer
+                .write_all(format!("{send_req}\n").as_bytes())
+                .await
+                .expect("write send");
+            writer.flush().await.expect("flush send");
+            send_started.notified().await;
+
+            let health_req =
+                serde_json::json!({"id": "health-1", "method": "plugin.health", "params": {}});
+            writer
+                .write_all(format!("{health_req}\n").as_bytes())
+                .await
+                .expect("write health");
+            writer.flush().await.expect("flush health");
+
+            let health_line =
+                tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_line())
+                    .await
+                    .expect("health should not block behind send")
+                    .expect("read health")
+                    .expect("health response");
+            let health_json: serde_json::Value =
+                serde_json::from_str(&health_line).expect("parse health");
+            assert_eq!(health_json["id"], "health-1");
+            assert_eq!(health_json["result"]["available"], true);
+
+            release_send.notify_one();
+            let send_line = reader
+                .next_line()
+                .await
+                .expect("read send")
+                .expect("send response");
+            let send_json: serde_json::Value =
+                serde_json::from_str(&send_line).expect("parse send");
+            assert_eq!(send_json["id"], "send-1");
+            assert_eq!(send_json["result"]["status"], "DELIVERED");
+
+            let shutdown_req =
+                serde_json::json!({"id": "stop-1", "method": "plugin.shutdown", "params": {}});
+            writer
+                .write_all(format!("{shutdown_req}\n").as_bytes())
+                .await
+                .expect("write shutdown");
+            writer.flush().await.expect("flush shutdown");
+            let shutdown_line = reader
+                .next_line()
+                .await
+                .expect("read shutdown")
+                .expect("shutdown response");
+            let shutdown_json: serde_json::Value =
+                serde_json::from_str(&shutdown_line).expect("parse shutdown");
+            assert_eq!(shutdown_json["id"], "stop-1");
+            assert_eq!(shutdown_json["result"]["accepted"], true);
+        };
+
+        let (server_res, ()) = tokio::join!(server, client);
+        server_res.expect("server ok");
     }
 }

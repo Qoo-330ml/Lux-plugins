@@ -10,9 +10,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -20,16 +19,18 @@ use std::{
 
 use luxd::application::{
     notifier_plugin_sdk::{
-        DestinationGuardError, NotifierIdentity, delivered, failed, guard_destination,
-        outbound_http_client_builder_from_env, render_event_text, result_from_http_status,
+        BoundedBodyError, DestinationGuardError, NotifierIdentity, delivered, failed,
+        guard_destination, outbound_http_client_builder_from_env, parse_retry_after,
+        pinned_http_client_from_env, read_bounded_body, render_event_text, result_from_http_status,
         retryable, run_notifier_with_identity,
     },
     plugin_protocol::{
         NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
     },
 };
-use reqwest::{Client, Url, header::HeaderMap};
+use reqwest::{Client, Url};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// WeCom app API base used when the destination config does not override it.
 const DEFAULT_API_BASE: &str = "https://qyapi.weixin.qq.com";
@@ -56,6 +57,8 @@ const MAX_SECRET_CHARS: usize = 4_096;
 const MAX_ACCESS_TOKEN_CHARS: usize = 1_024;
 /// The recipient list used only when the target omits `toUser` entirely.
 const DEFAULT_TO_USER: &str = "@all";
+/// Maximum recipients accepted in one `toUser` list (matches WeCom API limit).
+const MAX_TO_USER_RECIPIENTS: usize = 1_000;
 /// WeCom `agentid` is a positive 32-bit integer.
 const MAX_AGENT_ID: i64 = 2_147_483_647;
 const MAX_PROVIDER_REQUEST_ID_CHARS: usize = 128;
@@ -153,14 +156,16 @@ impl Delivery {
     }
 }
 
+type TokenCacheKey = [u8; 32];
+
 /// Runs the delivery attempts inside the total deadline set by [`deliver`].
 ///
 /// The configured API base passes the shared destination guard before any connection is opened, and
-/// the accepted address is pinned into the request client against DNS rebinding.
+/// the accepted addresses are pinned into the shared pooled HTTP client against DNS rebinding.
 async fn run_delivery(
     config: &WecomAppConfig,
     secret: &str,
-    cache_key: u64,
+    cache_key: TokenCacheKey,
     content: &str,
     allow_private: bool,
     dispatched: &AtomicBool,
@@ -169,11 +174,18 @@ async fn run_delivery(
         Ok(guarded) => guarded,
         Err(error) => return Delivery::plain(guard_failure(error)),
     };
-    let client = match outbound_http_client_builder_from_env() {
-        Ok(builder) => builder,
-        Err(_) => return Delivery::plain(retryable(ERROR_NETWORK)),
-    };
-    let client = match guarded.pin(client).build() {
+    // WeCom transmits `corpsecret` and `access_token` in URL query parameters; plaintext `http://`
+    // is only allowed for explicitly approved loopback endpoints (such as local test mocks).
+    if config.api_base.scheme() == "http"
+        && !(allow_private
+            && guarded
+                .addresses()
+                .iter()
+                .all(|address| address.ip().is_loopback()))
+    {
+        return Delivery::plain(failed(ERROR_INVALID_CONFIG));
+    }
+    let client = match pinned_http_client_from_env(&guarded, REQUEST_TIMEOUT) {
         Ok(client) => client,
         Err(_) => return Delivery::plain(retryable(ERROR_NETWORK)),
     };
@@ -183,16 +195,18 @@ async fn run_delivery(
     .await
     {
         Attempt::Done(delivery) => delivery,
-        Attempt::TokenRejected => {
-            // WeCom rejected the cached token: drop it, fetch a fresh one and retry exactly once.
-            evict_token(cache_key);
+        Attempt::TokenRejected(rejected_token) => {
+            // WeCom confirmed rejection before delivering the message, so reset `dispatched` before
+            // fetching a fresh token and retrying once.
+            dispatched.store(false, Ordering::SeqCst);
+            evict_token(cache_key, &rejected_token);
             match send_message(
                 &client, config, secret, cache_key, content, true, dispatched,
             )
             .await
             {
                 Attempt::Done(delivery) => delivery,
-                Attempt::TokenRejected => Delivery::plain(failed(ERROR_TOKEN_REJECTED)),
+                Attempt::TokenRejected(_) => Delivery::plain(failed(ERROR_TOKEN_REJECTED)),
             }
         }
     }
@@ -222,15 +236,16 @@ fn guard_failure(error: DestinationGuardError) -> NotificationSendRpcResult {
 /// One WeCom delivery attempt.
 enum Attempt {
     Done(Delivery),
-    /// WeCom answered with a token error, so the caller must refresh the token and retry once.
-    TokenRejected,
+    /// WeCom answered with a token error, so the caller must evict that exact token, refresh, and
+    /// retry once.
+    TokenRejected(String),
 }
 
 async fn send_message(
     client: &Client,
     config: &WecomAppConfig,
     secret: &str,
-    cache_key: u64,
+    cache_key: TokenCacheKey,
     content: &str,
     force_refresh: bool,
     dispatched: &AtomicBool,
@@ -267,21 +282,25 @@ async fn send_message(
     };
     match errcode {
         0 => Attempt::Done(delivered_message(&value, &config.to_user)),
-        40001 | 40014 | 42001 => Attempt::TokenRejected,
+        40001 | 40014 | 42001 => Attempt::TokenRejected(access_token),
         other => Attempt::Done(Delivery::plain(errcode_result(other, retry_after))),
     }
 }
 
-/// Returns a usable access token, using and refreshing the in-process cache.
-///
-/// The cache lock is only held for a map lookup or insert, never across an `.await`.
+/// Returns a usable access token, using single-flight refresh over the in-process cache.
 async fn access_token(
     client: &Client,
     config: &WecomAppConfig,
     secret: &str,
-    cache_key: u64,
+    cache_key: TokenCacheKey,
     force_refresh: bool,
 ) -> Result<String, NotificationSendRpcResult> {
+    let now = unix_now();
+    if !force_refresh && let Some(access_token) = cached_token(cache_key, now) {
+        return Ok(access_token);
+    }
+    let refresh_lock = token_refresh_lock(cache_key);
+    let _refresh_guard = refresh_lock.lock().await;
     let now = unix_now();
     if !force_refresh && let Some(access_token) = cached_token(cache_key, now) {
         return Ok(access_token);
@@ -323,7 +342,7 @@ async fn access_token(
         .get("expires_in")
         .and_then(Value::as_i64)
         .unwrap_or(DEFAULT_TOKEN_LIFETIME_SECONDS);
-    store_token(cache_key, access_token.clone(), expires_in, now);
+    store_token(cache_key, access_token.clone(), expires_in, unix_now());
     Ok(access_token)
 }
 
@@ -333,37 +352,17 @@ async fn exchange(
 ) -> Result<(Vec<u8>, Option<i64>), NotificationSendRpcResult> {
     let response = request.send().await.map_err(|_| retryable(ERROR_NETWORK))?;
     let status = response.status();
-    let retry_after = retry_after_seconds(response.headers());
+    let retry_after = parse_retry_after(response.headers());
     if !status.is_success() {
         return Err(result_from_http_status(status.as_u16(), retry_after));
     }
-    let body = read_bounded(response).await?;
+    let body = read_bounded_body(response, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|error| match error {
+            BoundedBodyError::TooLarge => failed(ERROR_RESPONSE_TOO_LARGE),
+            BoundedBodyError::Timeout | BoundedBodyError::Transport => retryable(ERROR_NETWORK),
+        })?;
     Ok((body, retry_after))
-}
-
-/// Reads a bounded response body.
-async fn read_bounded(
-    mut response: reqwest::Response,
-) -> Result<Vec<u8>, NotificationSendRpcResult> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(failed(ERROR_RESPONSE_TOO_LARGE));
-    }
-    let mut body = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                    return Err(failed(ERROR_RESPONSE_TOO_LARGE));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => return Ok(body),
-            Err(_) => return Err(retryable(ERROR_NETWORK)),
-        }
-    }
 }
 
 fn parse_body(body: &[u8]) -> Option<Value> {
@@ -384,7 +383,8 @@ fn budget_expiry_result(message_dispatched: bool) -> NotificationSendRpcResult {
 fn errcode_result(errcode: i64, retry_after: Option<i64>) -> NotificationSendRpcResult {
     match errcode {
         -1 => retryable_with(ERROR_SYSTEM_BUSY, retry_after),
-        45009 => retryable_with(ERROR_RATE_LIMITED, retry_after),
+        // 45009: API daily/minute limit; 45011: API call frequency limit; 45033: concurrent call limit.
+        45009 | 45011 | 45033 => retryable_with(ERROR_RATE_LIMITED, retry_after),
         40001 | 40014 | 42001 => failed(ERROR_TOKEN_REJECTED),
         other => failed(&format!("upstream_errcode_{}", other.unsigned_abs())),
     }
@@ -392,8 +392,9 @@ fn errcode_result(errcode: i64, retry_after: Option<i64>) -> NotificationSendRpc
 
 fn retryable_with(code: &str, retry_after: Option<i64>) -> NotificationSendRpcResult {
     let mut result = retryable(code);
-    result.retry_after_seconds =
-        retry_after.map(|seconds| seconds.clamp(0, MAX_RETRY_AFTER_SECONDS));
+    result.retry_after_seconds = retry_after
+        .filter(|seconds| *seconds >= 0)
+        .map(|seconds| seconds.min(MAX_RETRY_AFTER_SECONDS));
     result
 }
 
@@ -479,17 +480,6 @@ fn delivered_with_provider_id(value: &Value) -> NotificationSendRpcResult {
         })
         .map(str::to_owned);
     result
-}
-
-fn retry_after_seconds(headers: &HeaderMap) -> Option<i64> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .map(|seconds| seconds.clamp(0, MAX_RETRY_AFTER_SECONDS))
 }
 
 /// Appends API path segments to the configured base without re-encoding existing path escapes.
@@ -584,16 +574,35 @@ fn parse_to_user(value: Option<&Value>) -> Result<String, ()> {
     let Some(value) = value else {
         return Ok(DEFAULT_TO_USER.to_owned());
     };
-    let to_user = value.as_str().ok_or(())?.trim();
-    if to_user.is_empty()
-        || to_user.chars().count() > MAX_CONFIG_TEXT_CHARS
-        || !to_user
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "@._-|".contains(character))
-    {
+    let raw = value.as_str().ok_or(())?.trim();
+    if raw.is_empty() || raw.chars().count() > MAX_CONFIG_TEXT_CHARS {
         return Err(());
     }
-    Ok(to_user.to_owned())
+    let mut segments = Vec::new();
+    for part in raw.split('|') {
+        let part = part.trim();
+        if part.is_empty()
+            || !part
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "@._-".contains(character))
+        {
+            return Err(());
+        }
+        segments.push(part);
+    }
+    if segments.is_empty() || segments.len() > MAX_TO_USER_RECIPIENTS {
+        return Err(());
+    }
+    if segments
+        .iter()
+        .any(|part| part.eq_ignore_ascii_case("@all"))
+    {
+        if segments.len() != 1 {
+            return Err(());
+        }
+        return Ok(DEFAULT_TO_USER.to_owned());
+    }
+    Ok(segments.join("|"))
 }
 
 fn parse_api_base(value: Option<&Value>) -> Result<Url, ()> {
@@ -651,7 +660,8 @@ struct CachedToken {
 
 #[derive(Debug, Default)]
 struct TokenCache {
-    entries: Mutex<HashMap<u64, CachedToken>>,
+    entries: Mutex<HashMap<TokenCacheKey, CachedToken>>,
+    refresh_locks: Mutex<HashMap<TokenCacheKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 fn token_cache() -> &'static TokenCache {
@@ -659,37 +669,66 @@ fn token_cache() -> &'static TokenCache {
     CACHE.get_or_init(TokenCache::default)
 }
 
-/// Hashes the credential-bearing cache identity so the map key never holds the secret itself.
-///
-/// The API base (scheme, host, port and path) is part of the identity: a token issued for one
-/// endpoint or proxy prefix must never be replayed against another.
-fn token_cache_key(config: &WecomAppConfig, secret: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    config.corp_id.hash(&mut hasher);
-    config.agent_id.hash(&mut hasher);
-    config.api_base.scheme().hash(&mut hasher);
-    config.api_base.host_str().hash(&mut hasher);
-    config.api_base.port_or_known_default().hash(&mut hasher);
-    config.api_base.path().hash(&mut hasher);
-    secret.hash(&mut hasher);
-    hasher.finish()
+fn token_refresh_lock(cache_key: TokenCacheKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = token_cache()
+        .refresh_locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if locks.len() >= MAX_CACHE_ENTRIES && !locks.contains_key(&cache_key) {
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    Arc::clone(
+        locks
+            .entry(cache_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
 }
 
-fn cached_token(cache_key: u64, now: i64) -> Option<String> {
+/// Cryptographically hashes the credential-bearing cache identity with SHA-256 and length prefixes
+/// so the map key never holds the secret itself and cannot collide across destinations.
+fn token_cache_key(config: &WecomAppConfig, secret: &str) -> TokenCacheKey {
+    fn feed(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    let mut hasher = Sha256::new();
+    feed(&mut hasher, config.corp_id.as_bytes());
+    hasher.update(config.agent_id.to_be_bytes());
+    feed(&mut hasher, config.api_base.scheme().as_bytes());
+    feed(
+        &mut hasher,
+        config.api_base.host_str().unwrap_or_default().as_bytes(),
+    );
+    hasher.update(
+        config
+            .api_base
+            .port_or_known_default()
+            .unwrap_or_default()
+            .to_be_bytes(),
+    );
+    feed(&mut hasher, config.api_base.path().as_bytes());
+    feed(&mut hasher, secret.as_bytes());
+    hasher.finalize().into()
+}
+
+fn cached_token(cache_key: TokenCacheKey, now: i64) -> Option<String> {
     let entries = token_cache().entries.lock().ok()?;
     let entry = entries.get(&cache_key)?;
     (entry.refresh_at > now).then(|| entry.access_token.clone())
 }
 
-fn store_token(cache_key: u64, access_token: String, expires_in: i64, now: i64) {
+fn store_token(cache_key: TokenCacheKey, access_token: String, expires_in: i64, now: i64) {
     let lifetime = expires_in.clamp(0, MAX_TOKEN_LIFETIME_SECONDS);
     let refresh_at = now.saturating_add(lifetime - TOKEN_REFRESH_MARGIN_SECONDS);
     let Ok(mut entries) = token_cache().entries.lock() else {
         return;
     };
-    // Tokens that can no longer be used are dropped so the cache stays small; when it still grows
-    // past the bound it is emptied instead of tracking an eviction order for a pure cache.
     entries.retain(|_, entry| entry.refresh_at > now);
+    // Do not cache tokens that are already within the refresh margin.
+    if refresh_at <= now {
+        entries.remove(&cache_key);
+        return;
+    }
     if entries.len() >= MAX_CACHE_ENTRIES {
         entries.clear();
     }
@@ -702,8 +741,12 @@ fn store_token(cache_key: u64, access_token: String, expires_in: i64, now: i64) 
     );
 }
 
-fn evict_token(cache_key: u64) {
-    if let Ok(mut entries) = token_cache().entries.lock() {
+fn evict_token(cache_key: TokenCacheKey, rejected_token: &str) {
+    if let Ok(mut entries) = token_cache().entries.lock()
+        && entries
+            .get(&cache_key)
+            .is_some_and(|entry| entry.access_token == rejected_token)
+    {
         entries.remove(&cache_key);
     }
 }
@@ -767,5 +810,29 @@ mod tests {
         assert!(TOTAL_DELIVERY_BUDGET < std::time::Duration::from_secs(30));
         // Two attempts, each a token request plus a message request, must fit the budget.
         assert!(REQUEST_TIMEOUT * 4 < TOTAL_DELIVERY_BUDGET);
+    }
+
+    #[test]
+    fn parse_to_user_rejects_empty_pipes_and_normalizes_at_all() {
+        assert!(super::parse_to_user(Some(&serde_json::json!("|||"))).is_err());
+        assert!(super::parse_to_user(Some(&serde_json::json!("alice||bob"))).is_err());
+        assert!(super::parse_to_user(Some(&serde_json::json!("@all|bob"))).is_err());
+        assert_eq!(
+            super::parse_to_user(Some(&serde_json::json!("@ALL"))).expect("@ALL"),
+            "@all"
+        );
+        assert_eq!(
+            super::parse_to_user(Some(&serde_json::json!("alice|bob"))).expect("list"),
+            "alice|bob"
+        );
+    }
+
+    #[test]
+    fn transient_wecom_rate_limit_errcodes_are_retryable() {
+        for code in [45009, 45011, 45033] {
+            let result = super::errcode_result(code, Some(15));
+            assert_eq!(result.status, NotificationSendStatus::Retryable);
+            assert_eq!(result.retry_after_seconds, Some(15));
+        }
     }
 }

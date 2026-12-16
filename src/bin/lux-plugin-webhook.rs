@@ -1,29 +1,36 @@
 use std::{
-    net::{IpAddr, SocketAddr},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    net::IpAddr,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use hmac::{Hmac, Mac};
-use luxd::application::plugin_protocol::{
-    NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD, NotificationSendRpcResult,
-    NotificationSendStatus, PluginRequest, PluginResponse, PluginRpcError,
+use luxd::application::{
+    ip_policy,
+    notifier_plugin_sdk::{
+        DestinationGuardError, NOTIFIER_HTTP_TIMEOUT, NotifierIdentity, classify_transport_error,
+        failed, guard_destination, parse_retry_after, pinned_http_client_from_env,
+        read_bounded_body, result_from_http_status, retryable, run_notifier_with_identity,
+    },
+    plugin_protocol::{
+        NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
+    },
+    remote_url_policy,
 };
-use reqwest::{Client, StatusCode, Url, redirect::Policy};
+use reqwest::{StatusCode, Url, header::HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::lookup_host,
-};
 
 const PLUGIN_ID: &str = "org.lux.webhook";
 const PLUGIN_NAME: &str = "Webhook 通知器";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const PLUGIN_IDENTITY: NotifierIdentity = NotifierIdentity {
+    id: PLUGIN_ID,
+    name: PLUGIN_NAME,
+};
 const MAX_URL_LENGTH: usize = 2048;
 const MAX_SECRET_LENGTH: usize = 256;
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
-const MAX_RETRY_AFTER_SECONDS: i64 = 3600;
+const MAX_RESPONSE_DRAIN_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PayloadFormat {
@@ -32,36 +39,17 @@ enum PayloadFormat {
 }
 
 impl PayloadFormat {
-    fn parse(value: Option<&str>) -> Result<Self, PluginRpcError> {
+    fn parse(value: Option<&str>) -> Result<Self, &'static str> {
         match value.unwrap_or("LUX").trim().to_ascii_uppercase().as_str() {
             "LUX" => Ok(Self::Lux),
             "EMBY" => Ok(Self::Emby),
-            _ => Err(invalid_request()),
+            _ => Err("invalid_config"),
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NotificationSendRequest {
-    event: Value,
-    target: WebhookTarget,
-    config: WebhookConfig,
-    #[serde(default)]
-    secret: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WebhookTarget {
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    allow_private_network: bool,
-}
-
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct WebhookConfig {
     #[serde(default)]
     payload_format: Option<String>,
@@ -84,104 +72,96 @@ enum WebhookUrlError {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut output = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
-        let response = match serde_json::from_str::<PluginRequest>(&line) {
-            Ok(request) => handle_request(request).await,
-            Err(_) => PluginResponse {
-                id: "invalid-request".to_owned(),
-                result: None,
-                error: Some(invalid_request()),
-            },
-        };
-        let mut serialized = serde_json::to_vec(&response)?;
-        serialized.push(b'\n');
-        output.write_all(&serialized).await?;
-        output.flush().await?;
-    }
+    run_notifier_with_identity(PLUGIN_IDENTITY, deliver).await?;
     Ok(())
 }
 
-async fn handle_request(request: PluginRequest) -> PluginResponse {
-    let id = request.id.clone();
-    match handle_method(&request.method, request.params).await {
-        Ok(result) => PluginResponse {
-            id,
-            result: Some(result),
-            error: None,
-        },
-        Err(error) => PluginResponse {
-            id,
-            result: None,
-            error: Some(error),
-        },
-    }
-}
-
-async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcError> {
-    match method {
-        "plugin.hello" => Ok(json!({
-            "id": PLUGIN_ID,
-            "name": PLUGIN_NAME,
-            "apiVersion": 1,
-            "capabilities": [NOTIFICATION_SEND_CAPABILITY],
-            "supportedItemTypes": []
-        })),
-        "plugin.health" => Ok(json!({"available": true, "configured": true})),
-        NOTIFICATION_SEND_METHOD => send_notification(params).await,
-        "plugin.shutdown" => Ok(json!({"accepted": true})),
-        _ => Err(invalid_request()),
-    }
-}
-
-async fn send_notification(params: Value) -> Result<Value, PluginRpcError> {
-    let request: NotificationSendRequest =
-        serde_json::from_value(params).map_err(|_| invalid_request())?;
-    let secret = validate_secret(request.secret.as_deref())?;
-    let format = PayloadFormat::parse(request.config.payload_format.as_deref())?;
-    let payload = build_payload(&request.event, format)?;
-    let body = serde_json::to_vec(&payload).map_err(|_| invalid_response())?;
+async fn deliver(request: NotificationSendRpcRequest) -> NotificationSendRpcResult {
+    let secret = match validate_secret(request.secret.as_deref()) {
+        Ok(secret) => secret,
+        Err(code) => return failed(code),
+    };
+    let config: WebhookConfig = match serde_json::from_value(request.config.clone()) {
+        Ok(config) => config,
+        Err(_) => return failed("invalid_config"),
+    };
+    let format = match PayloadFormat::parse(config.payload_format.as_deref()) {
+        Ok(format) => format,
+        Err(code) => return failed(code),
+    };
+    let payload = match build_payload(&request.event, format) {
+        Ok(payload) => payload,
+        Err(code) => return failed(code),
+    };
+    let body = match serde_json::to_vec(&payload) {
+        Ok(body) => body,
+        Err(_) => return failed("invalid_payload"),
+    };
     if body.len() > MAX_PAYLOAD_BYTES {
-        return Err(invalid_request());
+        return failed("payload_too_large");
     }
-    let configured_url = request
-        .config
-        .url
-        .as_deref()
+    let event_id = match event_header_value(&request.event, "eventId") {
+        Ok(value) => value,
+        Err(code) => return failed(code),
+    };
+    let event_type = match event_header_value(&request.event, "eventType") {
+        Ok(value) => value,
+        Err(code) => return failed(code),
+    };
+
+    let allow_private_network = request
+        .target
+        .get("allowPrivateNetwork")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Prefer the host-approved `target.url` so legacy `config.url` can never silently hijack
+    // `target.allowPrivateNetwork` approval.
+    let target_url = request
+        .target
+        .get("url")
+        .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let target_url = configured_url
+        .filter(|value| !value.is_empty())
         .or_else(|| {
-            request
-                .target
+            config
                 .url
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-        })
-        .ok_or_else(invalid_request)?;
-    let template_values = build_payload(&request.event, PayloadFormat::Lux)?;
-    let rendered_url = render_url_template(target_url, &template_values)?;
-    let url = validate_webhook_url(&rendered_url, request.target.allow_private_network)
-        .map_err(|_| invalid_request())?;
-    let (host, address) =
-        resolve_webhook_address(&url, request.target.allow_private_network).await?;
+        });
+    let Some(target_url) = target_url else {
+        return failed("invalid_destination_url");
+    };
+    let template_values = match build_payload(&request.event, PayloadFormat::Lux) {
+        Ok(values) => values,
+        Err(code) => return failed(code),
+    };
+    let rendered_url = match render_url_template(target_url, &template_values) {
+        Ok(url) => url,
+        Err(code) => return failed(code),
+    };
+    let url = match validate_webhook_url(&rendered_url, allow_private_network) {
+        Ok(url) => url,
+        Err(WebhookUrlError::PrivateNetwork | WebhookUrlError::DangerousAddress) => {
+            return failed("destination_not_allowed");
+        }
+        Err(_) => return failed("invalid_destination_url"),
+    };
+    let guarded = match guard_destination(&url, allow_private_network).await {
+        Ok(guarded) => guarded,
+        Err(error) => return guard_failure(error),
+    };
+    let client = match pinned_http_client_from_env(&guarded, NOTIFIER_HTTP_TIMEOUT) {
+        Ok(client) => client,
+        Err(_) => return retryable("provider_unavailable"),
+    };
+
     let timestamp = unix_now().to_string();
-    let client = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(Policy::none())
-        .resolve(&host, address)
-        .build()
-        .map_err(|_| upstream_error())?;
-    let response = client
-        .post(url)
+    let response = match client
+        .post(guarded.url().clone())
         .header("Content-Type", "application/json")
-        .header("X-Lux-Event-Id", event_string(&request.event, "eventId")?)
-        .header(
-            "X-Lux-Event-Type",
-            event_string(&request.event, "eventType")?,
-        )
+        .header("X-Lux-Event-Id", event_id)
+        .header("X-Lux-Event-Type", event_type)
         .header("X-Lux-Timestamp", &timestamp)
         .header(
             "X-Lux-Signature",
@@ -190,30 +170,43 @@ async fn send_notification(params: Value) -> Result<Value, PluginRpcError> {
         .body(body)
         .send()
         .await
-        .map_err(|_| upstream_error())?;
+    {
+        Ok(response) => response,
+        Err(error) => return retryable(classify_transport_error(&error)),
+    };
     let status = response.status();
-    let mut result = notification_result(
-        status,
-        parse_retry_after(response.headers().get("retry-after")),
-    );
+    let retry_after = parse_retry_after(response.headers());
+    let provider_request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() <= 256 && !value.chars().any(char::is_control))
+        .map(str::to_owned);
+    // Drain a small response body so HTTP/1.1 keep-alive connections can be reused cleanly.
+    let _ = read_bounded_body(response, MAX_RESPONSE_DRAIN_BYTES).await;
+
+    let mut result = notification_result(status, retry_after);
     if result.status == NotificationSendStatus::Delivered {
-        result.provider_request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| value.len() <= 256)
-            .map(str::to_owned);
+        result.provider_request_id = provider_request_id;
     }
-    serde_json::to_value(result).map_err(|_| invalid_response())
+    result
 }
 
-fn build_payload(event: &Value, format: PayloadFormat) -> Result<Value, PluginRpcError> {
-    let object = event.as_object().ok_or_else(invalid_request)?;
+fn guard_failure(error: DestinationGuardError) -> NotificationSendRpcResult {
+    if error.is_retryable() {
+        retryable(error.code())
+    } else {
+        failed(error.code())
+    }
+}
+
+fn build_payload(event: &Value, format: PayloadFormat) -> Result<Value, &'static str> {
+    let object = event.as_object().ok_or("invalid_event")?;
     let event_type = event_string(event, "eventType")?;
     let data = object
         .get("data")
         .and_then(Value::as_object)
-        .ok_or_else(invalid_request)?;
+        .ok_or("invalid_event")?;
     if format == PayloadFormat::Lux {
         let mut payload = Map::new();
         for key in [
@@ -223,7 +216,7 @@ fn build_payload(event: &Value, format: PayloadFormat) -> Result<Value, PluginRp
             "occurredAt",
             "serverId",
         ] {
-            let value = object.get(key).ok_or_else(invalid_request)?;
+            let value = object.get(key).ok_or("invalid_event")?;
             payload.insert(key.to_owned(), value.clone());
         }
         for (key, value) in data {
@@ -242,18 +235,15 @@ fn build_payload(event: &Value, format: PayloadFormat) -> Result<Value, PluginRp
         ("Event".to_owned(), json!(emby_event_name(event_type))),
         (
             "EventId".to_owned(),
-            object.get("eventId").cloned().ok_or_else(invalid_request)?,
+            object.get("eventId").cloned().ok_or("invalid_event")?,
         ),
         (
             "Timestamp".to_owned(),
-            object
-                .get("occurredAt")
-                .cloned()
-                .ok_or_else(invalid_request)?,
+            object.get("occurredAt").cloned().ok_or("invalid_event")?,
         ),
         (
             "Server".to_owned(),
-            json!({"Id": object.get("serverId").cloned().ok_or_else(invalid_request)?}),
+            json!({"Id": object.get("serverId").cloned().ok_or("invalid_event")?}),
         ),
     ]);
     let mappings = [
@@ -293,8 +283,8 @@ fn build_payload(event: &Value, format: PayloadFormat) -> Result<Value, PluginRp
     Ok(Value::Object(payload))
 }
 
-fn render_url_template(template: &str, readable: &Value) -> Result<String, PluginRpcError> {
-    let object = readable.as_object().ok_or_else(invalid_request)?;
+fn render_url_template(template: &str, readable: &Value) -> Result<String, &'static str> {
+    let object = readable.as_object().ok_or("invalid_event")?;
     let mut rendered = template.to_owned();
     for (key, value) in object {
         let value = value
@@ -303,12 +293,17 @@ fn render_url_template(template: &str, readable: &Value) -> Result<String, Plugi
             .unwrap_or_else(|| value.to_string());
         for placeholder in [format!("{{{{{key}}}}}"), format!("{{{key}}}")] {
             if rendered.contains(&placeholder) {
-                rendered = rendered.replace(&placeholder, &percent_encode(&value));
+                let encoded = if value == "." || value == ".." {
+                    value.replace('.', "%2E")
+                } else {
+                    percent_encode(&value)
+                };
+                rendered = rendered.replace(&placeholder, &encoded);
             }
         }
     }
     if rendered.len() > MAX_URL_LENGTH {
-        return Err(invalid_request());
+        return Err("invalid_destination_url");
     }
     Ok(rendered)
 }
@@ -325,19 +320,24 @@ fn percent_encode(value: &str) -> String {
     encoded
 }
 
-fn event_string<'a>(event: &'a Value, key: &str) -> Result<&'a str, PluginRpcError> {
+fn event_string<'a>(event: &'a Value, key: &str) -> Result<&'a str, &'static str> {
     event
         .get(key)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty() && value.len() <= 256)
-        .ok_or_else(invalid_request)
+        .ok_or("invalid_event")
+}
+
+fn event_header_value(event: &Value, key: &str) -> Result<HeaderValue, &'static str> {
+    let raw = event_string(event, key)?;
+    HeaderValue::from_str(raw).map_err(|_| "invalid_event")
 }
 
 fn event_field_allowed(event_type: &str, key: &str) -> bool {
     match key {
         "source" | "title" | "content" | "body" | "timestamp" => true,
-        "libraryId" | "jobId" | "jobType" | "status" | "processedCount" | "totalCount"
-        | "errorCode" => matches!(
+        "libraryId" | "libraryName" | "jobId" | "jobType" | "status" | "processedCount"
+        | "totalCount" | "errorCode" => matches!(
             event_type,
             "MEDIA_ADDED"
                 | "MEDIA_REMOVED"
@@ -348,9 +348,20 @@ fn event_field_allowed(event_type: &str, key: &str) -> bool {
         ),
         "addedCount" => event_type == "MEDIA_ADDED",
         "removedCount" | "sourceId" | "deletedFileCount" => event_type == "MEDIA_REMOVED",
-        "itemId" => matches!(
+        "itemId"
+        | "itemName"
+        | "itemNameParent"
+        | "itemNameGrandparent"
+        | "itemType"
+        | "seriesTitle"
+        | "seasonNumber"
+        | "seriesSeasonCount"
+        | "indexNumber"
+        | "parentIndexNumber" => matches!(
             event_type,
-            "MEDIA_REMOVED"
+            "MEDIA_ADDED"
+                | "MEDIA_REMOVED"
+                | "METADATA_UPDATED"
                 | "PLAYBACK_STARTED"
                 | "PLAYBACK_PAUSED"
                 | "PLAYBACK_PROGRESS"
@@ -360,8 +371,8 @@ fn event_field_allowed(event_type: &str, key: &str) -> bool {
         "test" => event_type == "JOB_FAILED",
         "itemTitle" | "userName" | "container" | "size" | "bitrate" | "overview" | "playMethod"
         | "resumed" | "mediaSourceId" | "playSessionId" | "state" | "positionTicks"
-        | "durationTicks" | "isPaused" | "client" | "deviceName" | "deviceType"
-        | "clientVersion" => {
+        | "durationTicks" | "durationSeconds" | "isPaused" | "client" | "deviceName"
+        | "deviceType" | "clientVersion" => {
             matches!(
                 event_type,
                 "PLAYBACK_STARTED" | "PLAYBACK_PAUSED" | "PLAYBACK_PROGRESS" | "PLAYBACK_STOPPED"
@@ -386,12 +397,12 @@ fn emby_event_name(event_type: &str) -> &'static str {
     }
 }
 
-fn validate_secret(secret: Option<&str>) -> Result<&str, PluginRpcError> {
+fn validate_secret(secret: Option<&str>) -> Result<&str, &'static str> {
     let secret = secret
         .filter(|value| !value.is_empty())
-        .ok_or_else(invalid_request)?;
-    if !(16..=MAX_SECRET_LENGTH).contains(&secret.len()) {
-        return Err(invalid_request());
+        .ok_or("missing_secret")?;
+    if !(16..=MAX_SECRET_LENGTH).contains(&secret.len()) || secret.chars().any(char::is_control) {
+        return Err("invalid_secret");
     }
     Ok(secret)
 }
@@ -413,10 +424,11 @@ fn canonical_signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
 }
 
 fn validate_webhook_url(value: &str, allow_private_network: bool) -> Result<Url, WebhookUrlError> {
-    if value.trim().len() > MAX_URL_LENGTH {
+    let trimmed = value.trim();
+    if trimmed.len() > MAX_URL_LENGTH || trimmed.chars().any(char::is_control) {
         return Err(WebhookUrlError::Invalid);
     }
-    let url = Url::parse(value.trim()).map_err(|_| WebhookUrlError::Invalid)?;
+    let url = Url::parse(trimmed).map_err(|_| WebhookUrlError::Invalid)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(WebhookUrlError::Scheme);
     }
@@ -426,128 +438,46 @@ fn validate_webhook_url(value: &str, allow_private_network: bool) -> Result<Url,
     if url.fragment().is_some() {
         return Err(WebhookUrlError::Fragment);
     }
-    let host = url
-        .host_str()
-        .ok_or(WebhookUrlError::MissingHost)?
-        .to_ascii_lowercase();
-    if (host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host.ends_with(".home.arpa"))
+    let raw_host = url.host_str().ok_or(WebhookUrlError::MissingHost)?;
+    let bare_host = raw_host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let normalized_host = bare_host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized_host == "metadata.google.internal"
+        || normalized_host.ends_with(".metadata.google.internal")
+    {
+        return Err(WebhookUrlError::DangerousAddress);
+    }
+    if (normalized_host == "localhost"
+        || normalized_host.ends_with(".localhost")
+        || normalized_host.ends_with(".local")
+        || normalized_host.ends_with(".internal")
+        || normalized_host.ends_with(".home.arpa"))
         && !allow_private_network
     {
         return Err(WebhookUrlError::PrivateNetwork);
     }
-    if let Some(address) = url.host_str().and_then(|host| host.parse::<IpAddr>().ok()) {
-        if is_dangerous_address(address) {
+    if let Ok(address) = bare_host.parse::<IpAddr>() {
+        if ip_policy::is_dangerous_address(address) {
             return Err(WebhookUrlError::DangerousAddress);
         }
-        if !allow_private_network && is_private_address(address) {
+        let private = ip_policy::is_private_address(address);
+        if !private && remote_url_policy::is_private_or_reserved(address) {
+            return Err(WebhookUrlError::DangerousAddress);
+        }
+        if private && !allow_private_network {
             return Err(WebhookUrlError::PrivateNetwork);
         }
     }
     Ok(url)
 }
 
-async fn resolve_webhook_address(
-    url: &Url,
-    allow_private_network: bool,
-) -> Result<(String, SocketAddr), PluginRpcError> {
-    let host = url.host_str().ok_or_else(invalid_request)?;
-    let port = url.port_or_known_default().ok_or_else(invalid_request)?;
-    let addresses = lookup_host((host, port))
-        .await
-        .map_err(|_| upstream_error())?
-        .collect::<Vec<_>>();
-    let first = addresses.first().copied().ok_or_else(upstream_error)?;
-    for address in &addresses {
-        if is_dangerous_address(address.ip())
-            || (!allow_private_network && is_private_address(address.ip()))
-        {
-            return Err(invalid_request());
-        }
-    }
-    Ok((host.to_owned(), first))
-}
-
-fn is_dangerous_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(value) => {
-            value.is_unspecified()
-                || value.is_link_local()
-                || value.is_multicast()
-                || value.octets()[0] == 0
-        }
-        IpAddr::V6(value) => {
-            value.is_unspecified()
-                || value.is_multicast()
-                || value.is_unicast_link_local()
-                || value
-                    .to_ipv4()
-                    .is_some_and(|mapped| is_dangerous_address(IpAddr::V4(mapped)))
-        }
-    }
-}
-
-fn is_private_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(value) => {
-            value.is_private()
-                || value.is_loopback()
-                || value.is_link_local()
-                || (value.octets()[0] == 100 && (value.octets()[1] & 0b1100_0000) == 0b0100_0000)
-                || (value.octets()[0] == 198 && matches!(value.octets()[1], 18 | 19))
-                || (value.octets()[0] == 192 && value.octets()[1] == 0 && value.octets()[2] == 0)
-        }
-        IpAddr::V6(value) => {
-            value
-                .to_ipv4()
-                .is_some_and(|mapped| is_private_address(IpAddr::V4(mapped)))
-                || value.is_loopback()
-                || value.is_unicast_link_local()
-                || (value.octets()[0] & 0xfe) == 0xfc
-        }
-    }
-}
-
-fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<i64> {
-    value
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .filter(|value| (0..=MAX_RETRY_AFTER_SECONDS).contains(value))
-}
-
 fn notification_result(
     status: StatusCode,
     retry_after_seconds: Option<i64>,
 ) -> NotificationSendRpcResult {
-    if status.is_success() {
-        return NotificationSendRpcResult {
-            status: NotificationSendStatus::Delivered,
-            provider_request_id: None,
-            retry_after_seconds: None,
-            error_code: None,
-        };
-    }
-    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-        return NotificationSendRpcResult {
-            status: NotificationSendStatus::Retryable,
-            provider_request_id: None,
-            retry_after_seconds,
-            error_code: Some(if status == StatusCode::TOO_MANY_REQUESTS {
-                "RATE_LIMITED".to_owned()
-            } else {
-                "UPSTREAM_SERVER_ERROR".to_owned()
-            }),
-        };
-    }
-    NotificationSendRpcResult {
-        status: NotificationSendStatus::Failed,
-        provider_request_id: None,
-        retry_after_seconds: None,
-        error_code: Some(format!("HTTP_{}", status.as_u16())),
-    }
+    result_from_http_status(status.as_u16(), retry_after_seconds)
 }
 
 fn unix_now() -> i64 {
@@ -555,27 +485,6 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs() as i64)
         .unwrap_or_default()
-}
-
-fn invalid_request() -> PluginRpcError {
-    PluginRpcError {
-        code: "PLUGIN_INVALID_REQUEST".to_owned(),
-        message: "invalid notification request".to_owned(),
-    }
-}
-
-fn invalid_response() -> PluginRpcError {
-    PluginRpcError {
-        code: "PLUGIN_INVALID_RESPONSE".to_owned(),
-        message: "notification response could not be encoded".to_owned(),
-    }
-}
-
-fn upstream_error() -> PluginRpcError {
-    PluginRpcError {
-        code: "PLUGIN_INTERNAL_ERROR".to_owned(),
-        message: "notification upstream request failed".to_owned(),
-    }
 }
 
 #[cfg(test)]
@@ -690,22 +599,45 @@ mod tests {
 
     #[test]
     fn legacy_body_template_is_accepted_but_not_used() {
-        let request = serde_json::from_value::<NotificationSendRequest>(json!({
+        let request = serde_json::from_value::<NotificationSendRpcRequest>(json!({
             "event": playback_event(),
-            "target": {"url": "https://example.com/hook"},
+            "target": {"url": "https://example.com/hook", "futureHostField": true},
             "config": {
                 "url": "https://example.com/hook",
                 "bodyTemplate": "{\"title\":\"overridden\"}",
-                "payloadFormat": "LUX"
+                "payloadFormat": "LUX",
+                "futureConfigField": 123
             },
             "secret": "1234567890123456"
         }))
-        .expect("legacy bodyTemplate should remain deserializable");
-        assert_eq!(request.config.payload_format.as_deref(), Some("LUX"));
+        .expect("legacy bodyTemplate and future fields should remain deserializable");
+        let config: WebhookConfig = serde_json::from_value(request.config).expect("webhook config");
+        assert_eq!(config.payload_format.as_deref(), Some("LUX"));
         assert_eq!(
-            request.config._body_template.as_deref(),
+            config._body_template.as_deref(),
             Some("{\"title\":\"overridden\"}")
         );
+    }
+
+    #[test]
+    fn webhook_url_handles_ipv6_loopback_tunnels_and_trailing_dots() {
+        assert!(validate_webhook_url("http://[::1]:8787/hook", false).is_err());
+        assert!(validate_webhook_url("http://[::1]:8787/hook", true).is_ok());
+        assert!(validate_webhook_url("http://localhost.:8787/hook", false).is_err());
+        assert!(validate_webhook_url("http://[64:ff9b::169.254.169.254]/hook", true).is_err());
+        assert!(validate_webhook_url("http://[2002:7f00:1::]/hook", true).is_err());
+        assert!(validate_webhook_url("http://metadata.google.internal./hook", true).is_err());
+        assert!(validate_webhook_url("https://192.0.1.5/hook", false).is_ok());
+    }
+
+    #[test]
+    fn url_template_encodes_dot_segments_to_prevent_path_traversal() {
+        let rendered = render_url_template(
+            "https://example.com/items/{itemTitle}",
+            &json!({"itemTitle": ".."}),
+        )
+        .expect("rendered");
+        assert_eq!(rendered, "https://example.com/items/%2E%2E");
     }
 
     #[test]
@@ -713,6 +645,9 @@ mod tests {
         let result = notification_result(StatusCode::TOO_MANY_REQUESTS, Some(30));
         assert_eq!(result.status, NotificationSendStatus::Retryable);
         assert_eq!(result.retry_after_seconds, Some(30));
+
+        let result = notification_result(StatusCode::REQUEST_TIMEOUT, None);
+        assert_eq!(result.status, NotificationSendStatus::Retryable);
 
         let result = notification_result(StatusCode::INTERNAL_SERVER_ERROR, None);
         assert_eq!(result.status, NotificationSendStatus::Retryable);

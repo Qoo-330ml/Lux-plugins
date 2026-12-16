@@ -1,54 +1,30 @@
 mod ip_location_plugin;
 
-use std::time::Duration;
-
 use ip_location_plugin::{
-    invalid_ip, invalid_response, is_public_ip, read_limited_body, upstream_error,
+    IpLocationProviderIdentity, canonicalize_ip, invalid_response, read_limited_body,
+    record_upstream_cooldown, shared_http_client, upstream_error,
 };
-use luxd::application::plugin_protocol::{
-    IP_LOCATION_CAPABILITY, IpLocationRpcRequest, IpLocationRpcResult, PluginRpcError,
-};
-use serde_json::{Value, json};
+use luxd::application::plugin_protocol::{IpLocationRpcResult, PluginRpcError};
 
 const PLUGIN_ID: &str = "org.lux.qoo-ip138";
 const PLUGIN_NAME: &str = "ip138 IP归属地查询";
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    ip_location_plugin::run(|method, params| async move {
-        match method.as_str() {
-            "plugin.hello" => Ok(json!({
-                "id": PLUGIN_ID,
-                "name": PLUGIN_NAME,
-                "apiVersion": 1,
-                "capabilities": [IP_LOCATION_CAPABILITY],
-                "supportedItemTypes": []
-            })),
-            "plugin.health" => Ok(json!({
-                "available": true,
-                "configured": true
-            })),
-            "ip.location" => lookup(params).await,
-            "plugin.shutdown" => Ok(json!({"accepted": true})),
-            _ => Err(PluginRpcError {
-                code: "PLUGIN_INVALID_REQUEST".to_owned(),
-                message: "unsupported plugin method".to_owned(),
-            }),
-        }
-    })
+    ip_location_plugin::run_provider(
+        IpLocationProviderIdentity {
+            id: PLUGIN_ID,
+            name: PLUGIN_NAME,
+        },
+        lookup_ipshudi,
+    )
     .await
 }
 
-async fn lookup(params: Value) -> Result<Value, PluginRpcError> {
-    let request: IpLocationRpcRequest = serde_json::from_value(params).map_err(|_| invalid_ip())?;
-    let ip = is_public_ip(&request.ip).ok_or_else(invalid_ip)?;
-    let client = luxd::network::client_builder_from_env()
-        .map_err(|_| upstream_error())?
-        .timeout(Duration::from_secs(10))
-        .user_agent("Lux IP location plugin")
-        .build()
-        .map_err(|_| upstream_error())?;
+async fn lookup_ipshudi(ip: std::net::IpAddr) -> Result<IpLocationRpcResult, PluginRpcError> {
+    let ip = canonicalize_ip(ip);
+    let client = shared_http_client()?;
     let url = format!("https://www.ipshudi.com/{ip}.htm");
     let response = client
         .get(url)
@@ -56,38 +32,47 @@ async fn lookup(params: Value) -> Result<Value, PluginRpcError> {
         .send()
         .await
         .map_err(|_| upstream_error())?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        record_upstream_cooldown(response.headers());
+        return Err(upstream_error());
+    }
+    if !status.is_success() {
         return Err(upstream_error());
     }
     let body = read_limited_body(response, MAX_RESPONSE_BYTES).await?;
-    let result = parse_ipshudi_html(&body, ip)?;
-    serde_json::to_value(result).map_err(|_| invalid_response())
+    parse_ipshudi_html(&body, ip)
 }
 
 fn parse_ipshudi_html(
     body: &[u8],
     query_ip: std::net::IpAddr,
 ) -> Result<IpLocationRpcResult, PluginRpcError> {
-    let html = std::str::from_utf8(body).map_err(|_| invalid_response())?;
-    let table = first_tag_content(html, "table").ok_or_else(invalid_response)?;
+    let html = String::from_utf8_lossy(body);
     let mut location = None;
     let mut isp = None;
-    for row in tag_contents(table, "tr") {
-        let cells = row_cells(row);
-        if cells.len() < 2 {
-            continue;
+    for table in tag_contents(&html, "table") {
+        for row in tag_contents(table, "tr") {
+            let cells = row_cells(row);
+            if cells.len() < 2 {
+                continue;
+            }
+            let key = clean_html_text(cells[0]);
+            let key = key.trim_end_matches([':', '：']).trim();
+            let value = clean_html_text(cells[1]);
+            if key == "归属地" && location.is_none() {
+                location = (!value.is_empty()).then_some(value);
+            } else if key == "运营商" && isp.is_none() {
+                isp = (!value.is_empty()).then_some(value);
+            }
         }
-        let key = clean_html_text(cells[0]);
-        let value = clean_html_text(cells[1]);
-        if key == "归属地" {
-            location = (!value.is_empty()).then_some(value);
-        } else if key == "运营商" {
-            isp = (!value.is_empty()).then_some(value);
+        if location.is_some() {
+            break;
         }
     }
     let location = location.ok_or_else(invalid_response)?;
     Ok(IpLocationRpcResult {
-        ip: query_ip.to_string(),
+        ip: canonicalize_ip(query_ip).to_string(),
         country: Some(location),
         province: None,
         city: None,
@@ -99,23 +84,27 @@ fn parse_ipshudi_html(
     })
 }
 
-fn first_tag_content<'a>(html: &'a str, tag: &str) -> Option<&'a str> {
-    let lower = html.to_ascii_lowercase();
-    let open = lower.find(&format!("<{tag}"))?;
-    let start = lower[open..].find('>')? + open + 1;
-    let close_marker = format!("</{tag}>");
-    let end = lower[start..].find(&close_marker)? + start;
-    Some(&html[start..end])
+fn find_open_tag(lower: &str, start_cursor: usize, tag: &str) -> Option<usize> {
+    let open_marker = format!("<{tag}");
+    let mut cursor = start_cursor;
+    while let Some(relative) = lower[cursor..].find(&open_marker) {
+        let open = cursor + relative;
+        let after = open + open_marker.len();
+        let next = lower.as_bytes().get(after).copied();
+        if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(open);
+        }
+        cursor = after;
+    }
+    None
 }
 
 fn tag_contents<'a>(html: &'a str, tag: &str) -> Vec<&'a str> {
     let lower = html.to_ascii_lowercase();
-    let open_marker = format!("<{tag}");
     let close_marker = format!("</{tag}>");
     let mut values = Vec::new();
     let mut cursor = 0;
-    while let Some(relative_open) = lower[cursor..].find(&open_marker) {
-        let open = cursor + relative_open;
+    while let Some(open) = find_open_tag(&lower, cursor, tag) {
         let Some(relative_start) = lower[open..].find('>') else {
             break;
         };
@@ -135,18 +124,17 @@ fn row_cells(row: &str) -> Vec<&str> {
     let mut cells = Vec::new();
     let mut cursor = 0;
     while cursor < row.len() {
-        let td = lower[cursor..].find("<td");
-        let th = lower[cursor..].find("<th");
-        let Some((relative_open, tag)) = (match (td, th) {
+        let td = find_open_tag(&lower, cursor, "td");
+        let th = find_open_tag(&lower, cursor, "th");
+        let Some((open, tag)) = (match (td, th) {
             (None, None) => None,
             (Some(td), None) => Some((td, "td")),
             (None, Some(th)) => Some((th, "th")),
             (Some(td), Some(th)) if td < th => Some((td, "td")),
-            (Some(th), Some(_td)) => Some((th, "th")),
+            (Some(_td), Some(th)) => Some((th, "th")),
         }) else {
             break;
         };
-        let open = cursor + relative_open;
         let Some(relative_start) = lower[open..].find('>') else {
             break;
         };
@@ -167,19 +155,26 @@ fn clean_html_text(value: &str) -> String {
     let mut in_tag = false;
     for character in value.chars() {
         match character {
-            '<' => in_tag = true,
+            '<' => {
+                in_tag = true;
+                text.push(' ');
+            }
             '>' => in_tag = false,
             character if !in_tag => text.push(character),
             _ => {}
         }
     }
-    text.replace("&nbsp;", " ")
+    let decoded = text
+        .replace("&nbsp;", " ")
         .replace("&#39;", "'")
+        .replace("&#x27;", "'")
         .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("上报纠错", "")
-        .replace("Ping", "")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    decoded
         .split_whitespace()
+        .filter(|token| !matches!(*token, "上报纠错" | "Ping"))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -198,5 +193,20 @@ mod tests {
             .expect("provider table should parse");
         assert_eq!(result.country.as_deref(), Some("中国 北京市"));
         assert_eq!(result.isp.as_deref(), Some("中国电信"));
+    }
+
+    #[test]
+    fn parses_th_td_rows_multiple_tables_and_preserves_ping_inside_isp_name() {
+        let html = r#"
+            <table class="nav"><thead><tr><th>导航</th></tr></thead></table>
+            <table class="result">
+                <tr><th>归属地：</th><td>中国 上海市</td></tr>
+                <tr><th>运营商：</th><td>PingAn Cloud <a>Ping</a> <a>上报纠错</a></td></tr>
+            </table>
+        "#;
+        let result = parse_ipshudi_html(html.as_bytes(), "1.1.1.1".parse().expect("valid IP"))
+            .expect("second table with th+td rows should parse");
+        assert_eq!(result.country.as_deref(), Some("中国 上海市"));
+        assert_eq!(result.isp.as_deref(), Some("PingAn Cloud"));
     }
 }

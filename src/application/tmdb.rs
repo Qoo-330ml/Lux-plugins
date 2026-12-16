@@ -1070,7 +1070,7 @@ impl TmdbClient {
                 }
                 TmdbCredential::ReadAccessToken(token) => request.bearer_auth(token).send().await,
             };
-            let response = match response {
+            let mut response = match response {
                 Ok(response) => response,
                 Err(error) if error.is_timeout() => {
                     if retry_count < self.max_retries {
@@ -1097,25 +1097,53 @@ impl TmdbClient {
             let status = response.status();
             let retry_after = retry_after(&response);
             if status.is_success() {
-                match response.bytes().await {
-                    Ok(bytes) => {
-                        if bytes.len() > MAX_RESPONSE_BYTES {
-                            return Err(TmdbError::InvalidResponse(
-                                "TMDb response is too large".to_owned(),
-                            ));
+                if response
+                    .content_length()
+                    .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+                {
+                    return Err(TmdbError::InvalidResponse(
+                        "TMDb response is too large".to_owned(),
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(
+                    response
+                        .content_length()
+                        .map(|length| (length as usize).min(MAX_RESPONSE_BYTES))
+                        .unwrap_or(0),
+                );
+                let mut read_error = None;
+                let mut too_large = false;
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                                too_large = true;
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk);
                         }
-                        return Ok(bytes.to_vec());
-                    }
-                    Err(error) => {
-                        if retry_count < self.max_retries {
-                            drop(request_permit);
-                            self.wait_before_retry(retry_count, None).await;
-                            retry_count += 1;
-                            continue;
+                        Ok(None) => break,
+                        Err(error) => {
+                            read_error = Some(error);
+                            break;
                         }
-                        return Err(classify_transport_error(error));
                     }
                 }
+                if too_large {
+                    return Err(TmdbError::InvalidResponse(
+                        "TMDb response is too large".to_owned(),
+                    ));
+                }
+                if let Some(error) = read_error {
+                    if retry_count < self.max_retries {
+                        drop(request_permit);
+                        self.wait_before_retry(retry_count, None).await;
+                        retry_count += 1;
+                        continue;
+                    }
+                    return Err(classify_transport_error(error));
+                }
+                return Ok(bytes);
             }
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(TmdbError::NotFound);

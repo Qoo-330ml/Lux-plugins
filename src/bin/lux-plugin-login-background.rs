@@ -1,4 +1,4 @@
-use std::{env, fmt, io, path::PathBuf, time::Duration};
+use std::{env, fmt, io, path::PathBuf, sync::OnceLock, time::Duration};
 
 use luxd::{
     application::{
@@ -7,7 +7,7 @@ use luxd::{
             LOGIN_BACKGROUND_GET_METHOD, LoginBackgroundContentKind, LoginBackgroundRpcItem,
             LoginBackgroundRpcResult, PluginRequest, PluginResponse, PluginRpcError,
         },
-        tmdb::{TmdbClient, TmdbClientConfig},
+        tmdb::{TmdbClient, TmdbClientConfig, TmdbError},
     },
     network::{client_builder_from_env, proxy_url_from_env},
 };
@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
 };
 
 const PLUGIN_ID: &str = "org.lux.login-background";
@@ -25,6 +25,7 @@ const BING_BASE_URL: &str = "https://www.bing.com";
 const BING_ARCHIVE_URL: &str = "https://www.bing.com/HPImageArchive.aspx";
 const MAX_CONFIG_BYTES: usize = 32 * 1024;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_STDIN_LINE_BYTES: usize = 128 * 1024;
 const REQUEST_LANGUAGE: &str = "zh-CN";
 const TMDB_IMAGE_HOST: &str = "image.tmdb.org";
 
@@ -115,23 +116,112 @@ impl From<UnifiedBackgroundError> for PluginRpcError {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut output = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
-        let response = match serde_json::from_str::<PluginRequest>(&line) {
-            Ok(request) => handle_request(request).await,
-            Err(_) => PluginResponse {
-                id: "invalid-request".to_owned(),
-                result: None,
-                error: Some(UnifiedBackgroundError::InvalidRequest.into()),
-            },
-        };
-        let mut serialized = serde_json::to_vec(&response)?;
-        serialized.push(b'\n');
-        output.write_all(&serialized).await?;
-        output.flush().await?;
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut output = BufWriter::new(tokio::io::stdout());
+    let mut line_buf = Vec::with_capacity(4096);
+    loop {
+        match read_bounded_line(&mut reader, &mut line_buf, MAX_STDIN_LINE_BYTES).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = match std::str::from_utf8(&line_buf) {
+                    Ok(line) => line.trim(),
+                    Err(_) => {
+                        write_response(
+                            &mut output,
+                            &PluginResponse {
+                                id: String::new(),
+                                result: None,
+                                error: Some(UnifiedBackgroundError::InvalidRequest.into()),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                let (response, should_shutdown) = match serde_json::from_str::<PluginRequest>(line)
+                {
+                    Ok(request) => {
+                        let shutdown = request.method == "plugin.shutdown";
+                        (handle_request(request).await, shutdown)
+                    }
+                    Err(_) => (
+                        PluginResponse {
+                            id: String::new(),
+                            result: None,
+                            error: Some(UnifiedBackgroundError::InvalidRequest.into()),
+                        },
+                        false,
+                    ),
+                };
+                write_response(&mut output, &response).await?;
+                if should_shutdown {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                write_response(
+                    &mut output,
+                    &PluginResponse {
+                        id: String::new(),
+                        result: None,
+                        error: Some(UnifiedBackgroundError::InvalidRequest.into()),
+                    },
+                )
+                .await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    output: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    output.clear();
+    let mut total = 0usize;
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consume = newline.map_or(available.len(), |pos| pos + 1);
+        total = total.saturating_add(consume);
+        if total > max_bytes {
+            exceeded = true;
+        } else {
+            output.extend_from_slice(&available[..consume]);
+        }
+        reader.consume(consume);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if exceeded {
+        output.clear();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stdin line exceeds limit",
+        ));
+    }
+    Ok(total)
+}
+
+async fn write_response<W: tokio::io::AsyncWrite + Unpin>(
+    output: &mut BufWriter<W>,
+    response: &PluginResponse,
+) -> io::Result<()> {
+    let mut serialized = serde_json::to_vec(response).map_err(io::Error::other)?;
+    serialized.push(b'\n');
+    output.write_all(&serialized).await?;
+    output.flush().await
 }
 
 async fn handle_request(request: PluginRequest) -> PluginResponse {
@@ -155,20 +245,50 @@ async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcEr
         "plugin.hello" => Ok(json!({
             "id": PLUGIN_ID,
             "name": PLUGIN_NAME,
+            "version": env!("CARGO_PKG_VERSION"),
             "apiVersion": 1,
             "capabilities": [LOGIN_BACKGROUND_GET_CAPABILITY]
         })),
-        "plugin.health" => {
-            let config = read_plugin_config().await.map_err(PluginRpcError::from)?;
-            Ok(json!({
-                "available": true,
-                "configured": config.ensure_selected_source_is_configured().is_ok()
-            }))
-        }
+        "plugin.health" => match read_plugin_config().await {
+            Ok(config) => {
+                let configured = config.ensure_selected_source_is_configured().is_ok();
+                Ok(json!({
+                    "status": if configured { "ok" } else { "degraded" },
+                    "available": true,
+                    "configured": configured
+                }))
+            }
+            Err(_) => Ok(json!({
+                "status": "error",
+                "available": false,
+                "configured": false
+            })),
+        },
         LOGIN_BACKGROUND_GET_METHOD => get_background(params).await,
-        "plugin.shutdown" => Ok(json!({"accepted": true})),
-        _ => Err(UnifiedBackgroundError::InvalidRequest.into()),
+        "plugin.shutdown" => Ok(json!({"ok": true, "accepted": true})),
+        _ => Err(PluginRpcError {
+            code: "PLUGIN_UNSUPPORTED_METHOD".to_owned(),
+            message: "unsupported plugin method".to_owned(),
+        }),
     }
+}
+
+fn shared_bing_client() -> Result<&'static Client, UnifiedBackgroundError> {
+    static CLIENT: OnceLock<Result<Client, ()>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            client_builder_from_env()
+                .map_err(|_| ())?
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .redirect(Policy::none())
+                .user_agent(concat!("lux-login-background/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| UnifiedBackgroundError::ConfigurationInvalid)
 }
 
 fn tmdb_client_config(proxy_url: Option<String>) -> TmdbClientConfig {
@@ -192,13 +312,8 @@ async fn get_background(params: Value) -> Result<Value, PluginRpcError> {
 
     let result = match config.source {
         Some(LoginBackgroundSource::BingDaily) => {
-            let client = client_builder_from_env()
-                .map_err(|_| PluginRpcError::from(UnifiedBackgroundError::ConfigurationInvalid))?
-                .timeout(Duration::from_secs(10))
-                .redirect(Policy::none())
-                .build()
-                .map_err(|_| PluginRpcError::from(UnifiedBackgroundError::ConfigurationInvalid))?;
-            fetch_bing_daily_image(&client, BING_ARCHIVE_URL)
+            let client = shared_bing_client().map_err(PluginRpcError::from)?;
+            fetch_bing_daily_image(client, BING_ARCHIVE_URL)
                 .await
                 .map_err(PluginRpcError::from)?
         }
@@ -224,6 +339,16 @@ async fn read_plugin_config() -> Result<PluginConfig, UnifiedBackgroundError> {
     let Some(path) = env::var_os("LUX_PLUGIN_CONFIG_PATH").map(PathBuf::from) else {
         return Ok(PluginConfig::default());
     };
+    let metadata = match fs::metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(PluginConfig::default());
+        }
+        Err(_) => return Err(UnifiedBackgroundError::ConfigurationInvalid),
+    };
+    if metadata.len() > MAX_CONFIG_BYTES as u64 {
+        return Err(UnifiedBackgroundError::ConfigurationInvalid);
+    }
     let bytes = match fs::read(path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -387,10 +512,18 @@ fn safe_bing_image_url(value: &str) -> Option<String> {
     let image_id = url
         .query_pairs()
         .find_map(|(name, value)| (name == "id").then_some(value))?;
-    if !image_id.starts_with("OHR.") || !image_id.ends_with("_1920x1080.jpg") {
+    if !image_id.starts_with("OHR.")
+        || !image_id.ends_with("_1920x1080.jpg")
+        || image_id.len() > 256
+        || !image_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
         return None;
     }
-    Some(url.into())
+    let mut clean_url = Url::parse("https://www.bing.com/th").ok()?;
+    clean_url.query_pairs_mut().append_pair("id", &image_id);
+    Some(clean_url.into())
 }
 
 async fn fetch_tmdb_daily_backdrop(
@@ -402,7 +535,10 @@ async fn fetch_tmdb_daily_backdrop(
             &[("language".to_owned(), REQUEST_LANGUAGE.to_owned())],
         )
         .await
-        .map_err(|_| UnifiedBackgroundError::Upstream)?;
+        .map_err(|error| match error {
+            TmdbError::InvalidResponse(_) => UnifiedBackgroundError::InvalidResponse,
+            _ => UnifiedBackgroundError::Upstream,
+        })?;
     tmdb_login_background_result(&response)
 }
 

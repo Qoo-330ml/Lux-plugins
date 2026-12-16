@@ -84,7 +84,7 @@ pub fn apply_proxy(
     let proxy = Proxy::all(proxy_url)
         .map_err(|_| NetworkProxyError::InvalidUrl)?
         .no_proxy(reqwest::NoProxy::from_env());
-    Ok(builder.proxy(proxy))
+    Ok(builder.no_proxy().proxy(proxy))
 }
 
 #[derive(Clone, Debug, Default)]
