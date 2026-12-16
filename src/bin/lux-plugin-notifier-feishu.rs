@@ -13,8 +13,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hmac::{Hmac, Mac};
 use luxd::application::{
     notifier_plugin_sdk::{
-        delivered, failed, guard_destination, outbound_http_client_builder_from_env,
-        render_event_text, result_from_http_status, retryable, run_notifier,
+        NotifierIdentity, delivered, failed, guard_destination,
+        outbound_http_client_builder_from_env, render_event_text, result_from_http_status,
+        retryable, run_notifier_with_identity,
     },
     plugin_protocol::{NotificationSendRpcRequest, NotificationSendRpcResult},
 };
@@ -113,9 +114,14 @@ impl FeishuError {
     }
 }
 
+const PLUGIN_IDENTITY: NotifierIdentity = NotifierIdentity {
+    id: PLUGIN_ID,
+    name: "飞书 / Lark 通知",
+};
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    run_notifier(deliver).await
+    run_notifier_with_identity(PLUGIN_IDENTITY, deliver).await
 }
 
 /// Delivers one notification and classifies the outcome for the host.

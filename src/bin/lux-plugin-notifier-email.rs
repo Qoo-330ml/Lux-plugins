@@ -30,8 +30,8 @@ use lettre::{
 };
 use luxd::application::{
     notifier_plugin_sdk::{
-        DestinationGuardError, GuardedHost, NOTIFIER_HTTP_TIMEOUT, delivered, failed, guard_host,
-        render_event_text, retryable, run_notifier,
+        DestinationGuardError, GuardedHost, NOTIFIER_HTTP_TIMEOUT, NotifierIdentity, delivered,
+        failed, guard_host, render_event_text, retryable, run_notifier_with_identity,
     },
     plugin_protocol::{
         NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
@@ -79,9 +79,18 @@ const SMTP_PROTOCOL_ERROR: &str = "smtp_protocol_error";
 /// The relay could not be reached at all.
 const SMTP_UNAVAILABLE: &str = "smtp_unavailable";
 
+const PLUGIN_IDENTITY: NotifierIdentity = NotifierIdentity {
+    id: PLUGIN_ID,
+    name: "SMTP 邮件通知",
+};
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_notifier(|request| async move { deliver(request).await }).await?;
+    run_notifier_with_identity(
+        PLUGIN_IDENTITY,
+        |request| async move { deliver(request).await },
+    )
+    .await?;
     Ok(())
 }
 

@@ -899,7 +899,26 @@ async fn unknown_methods_are_reported_without_stopping_the_plugin()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut session = Session::start_plaintext(None).await?;
 
-    let response = session.send("ping", "plugin.health", json!({})).await?;
+    let hello = session.send("hello", "plugin.hello", json!({})).await?;
+    assert_eq!(
+        hello
+            .result
+            .as_ref()
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str),
+        Some("org.lux.notifier.email")
+    );
+    let health = session.send("health", "plugin.health", json!({})).await?;
+    assert_eq!(
+        health
+            .result
+            .as_ref()
+            .and_then(|value| value.get("available"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let response = session.send("ping", "plugin.unknown", json!({})).await?;
     assert_eq!(
         response.error.map(|error| error.code).as_deref(),
         Some("PLUGIN_UNSUPPORTED_METHOD")

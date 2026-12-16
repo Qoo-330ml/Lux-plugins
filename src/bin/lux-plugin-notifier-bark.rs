@@ -18,9 +18,9 @@ use std::process::ExitCode;
 
 use luxd::application::{
     notifier_plugin_sdk::{
-        DestinationGuardError, delivered, failed, guard_destination,
+        DestinationGuardError, NotifierIdentity, delivered, failed, guard_destination,
         outbound_http_client_builder_from_env, outbound_http_client_from_env, render_event_text,
-        result_from_http_status, retryable, run_notifier,
+        result_from_http_status, retryable, run_notifier_with_identity,
     },
     plugin_protocol::{NotificationSendRpcRequest, NotificationSendRpcResult},
 };
@@ -30,6 +30,10 @@ use reqwest::{
 };
 use serde_json::{Map, Value, json};
 
+const PLUGIN_IDENTITY: NotifierIdentity = NotifierIdentity {
+    id: "org.lux.notifier.bark",
+    name: "Bark 推送",
+};
 /// Bark's public push server; used when a destination does not configure `serverUrl`.
 const DEFAULT_SERVER_URL: &str = "https://api.day.app";
 /// Upper bound of a Bark device key, matching the format Bark issues.
@@ -55,7 +59,7 @@ async fn main() -> ExitCode {
         eprintln!("bark notifier: outbound HTTP client is unavailable");
         return ExitCode::FAILURE;
     }
-    match run_notifier(deliver).await {
+    match run_notifier_with_identity(PLUGIN_IDENTITY, deliver).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
             // The protocol loop failed on stdin/stdout. No request data is included on purpose.

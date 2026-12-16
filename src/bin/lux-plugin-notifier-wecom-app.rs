@@ -20,9 +20,9 @@ use std::{
 
 use luxd::application::{
     notifier_plugin_sdk::{
-        DestinationGuardError, delivered, failed, guard_destination,
+        DestinationGuardError, NotifierIdentity, delivered, failed, guard_destination,
         outbound_http_client_builder_from_env, render_event_text, result_from_http_status,
-        retryable, run_notifier,
+        retryable, run_notifier_with_identity,
     },
     plugin_protocol::{
         NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
@@ -77,12 +77,17 @@ const ERROR_DELIVERY_TIMEOUT: &str = "delivery_timeout";
 /// A message may already have reached WeCom, so retrying could send a duplicate notification.
 const ERROR_TIMEOUT_AFTER_SEND: &str = "timeout_after_send";
 
+const PLUGIN_IDENTITY: NotifierIdentity = NotifierIdentity {
+    id: "org.lux.notifier.wecom-app",
+    name: "企业微信应用通知",
+};
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Refuse to serve deliveries with a client that ignores the host proxy policy. The delivery
     // path rebuilds the client around each guarded destination, so only the policy is checked here.
     let _ = outbound_http_client_builder_from_env()?;
-    run_notifier(deliver).await?;
+    run_notifier_with_identity(PLUGIN_IDENTITY, deliver).await?;
     Ok(())
 }
 

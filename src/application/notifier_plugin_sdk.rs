@@ -38,8 +38,9 @@ use crate::{
     application::{
         ip_policy, notification_template,
         plugin_protocol::{
-            NOTIFICATION_SEND_METHOD, NotificationSendRpcRequest, NotificationSendRpcResult,
-            NotificationSendStatus, PluginRequest, PluginResponse, PluginRpcError,
+            NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD, NotificationSendRpcRequest,
+            NotificationSendRpcResult, NotificationSendStatus, PLUGIN_API_VERSION, PluginRequest,
+            PluginResponse, PluginRpcError,
         },
         remote_url_policy,
     },
@@ -136,6 +137,13 @@ impl From<io::Error> for NotifierSdkError {
     }
 }
 
+/// Static identity reported by a notification plugin in `plugin.hello`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NotifierIdentity {
+    pub id: &'static str,
+    pub name: &'static str,
+}
+
 /// Runs the notification plugin loop over stdin/stdout.
 ///
 /// `handler` receives the validated `notification.send` request and must return the delivery
@@ -159,13 +167,41 @@ where
     run_notifier_session(stdin, stdout, handler).await
 }
 
+/// Runs the notification plugin loop over stdin/stdout with explicit plugin identity for
+/// `plugin.hello` diagnostics.
+pub async fn run_notifier_with_identity<F, Fut>(
+    identity: NotifierIdentity,
+    handler: F,
+) -> io::Result<()>
+where
+    F: FnMut(NotificationSendRpcRequest) -> Fut,
+    Fut: Future<Output = NotificationSendRpcResult>,
+{
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+    run_notifier_session_with_identity(stdin, stdout, Some(identity), handler).await
+}
+
 /// Runs the notification plugin loop over arbitrary streams.
 ///
 /// The host protocol is line-delimited JSON: an empty line is ignored, a malformed line produces an
 /// error response for id `""` instead of stopping the plugin, and `plugin.shutdown` ends the loop.
-pub async fn run_notifier_session<R, W, F, Fut>(
+pub async fn run_notifier_session<R, W, F, Fut>(reader: R, writer: W, handler: F) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnMut(NotificationSendRpcRequest) -> Fut,
+    Fut: Future<Output = NotificationSendRpcResult>,
+{
+    run_notifier_session_with_identity(reader, writer, None, handler).await
+}
+
+/// Runs the notification plugin loop over arbitrary streams with optional identity metadata for
+/// `plugin.hello`.
+pub async fn run_notifier_session_with_identity<R, W, F, Fut>(
     reader: R,
     writer: W,
+    identity: Option<NotifierIdentity>,
     mut handler: F,
 ) -> io::Result<()>
 where
@@ -180,7 +216,7 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let (response, is_shutdown) = handle_line(&line, &mut handler).await;
+        let (response, is_shutdown) = handle_line(&line, identity, &mut handler).await;
         write_response(&mut output, &response).await?;
         if is_shutdown {
             break;
@@ -189,7 +225,30 @@ where
     Ok(())
 }
 
-async fn handle_line<F, Fut>(line: &str, handler: &mut F) -> (PluginResponse, bool)
+fn hello_payload(identity: Option<NotifierIdentity>) -> Value {
+    let mut payload = Map::new();
+    if let Some(identity) = identity {
+        payload.insert("id".to_owned(), Value::String(identity.id.to_owned()));
+        payload.insert("name".to_owned(), Value::String(identity.name.to_owned()));
+    } else if let Ok(plugin_id) = std::env::var("LUX_PLUGIN_ID") {
+        let trimmed = plugin_id.trim();
+        if !trimmed.is_empty() {
+            payload.insert("id".to_owned(), Value::String(trimmed.to_owned()));
+        }
+    }
+    payload.insert("apiVersion".to_owned(), json!(PLUGIN_API_VERSION));
+    payload.insert(
+        "capabilities".to_owned(),
+        json!([NOTIFICATION_SEND_CAPABILITY]),
+    );
+    Value::Object(payload)
+}
+
+async fn handle_line<F, Fut>(
+    line: &str,
+    identity: Option<NotifierIdentity>,
+    handler: &mut F,
+) -> (PluginResponse, bool)
 where
     F: FnMut(NotificationSendRpcRequest) -> Fut,
     Fut: Future<Output = NotificationSendRpcResult>,
@@ -208,6 +267,22 @@ where
         }
     };
     match request.method.as_str() {
+        "plugin.hello" => (
+            PluginResponse {
+                id: request.id,
+                result: Some(hello_payload(identity)),
+                error: None,
+            },
+            false,
+        ),
+        "plugin.health" => (
+            PluginResponse {
+                id: request.id,
+                result: Some(json!({"available": true, "configured": true})),
+                error: None,
+            },
+            false,
+        ),
         NOTIFICATION_SEND_METHOD => {
             let Ok(params) = serde_json::from_value::<NotificationSendRpcRequest>(request.params)
             else {
@@ -830,6 +905,45 @@ mod tests {
         assert_eq!(responses[1]["error"]["code"], "PLUGIN_UNSUPPORTED_METHOD");
         assert_eq!(responses[2]["error"]["code"], "PLUGIN_INVALID_REQUEST");
         assert_eq!(responses[3]["result"]["accepted"], true);
+    }
+
+    #[tokio::test]
+    async fn reports_hello_and_health_with_identity() {
+        let input = format!(
+            "{}\n{}\n{}\n",
+            json!({"id": "hello", "method": "plugin.hello", "params": {}}),
+            json!({"id": "health", "method": "plugin.health", "params": {}}),
+            json!({"id": "shutdown", "method": "plugin.shutdown", "params": {}}),
+        );
+        let mut reader = input.as_bytes();
+        let mut writer = TestWriter::default();
+        super::run_notifier_session_with_identity(
+            &mut reader,
+            &mut writer,
+            Some(super::NotifierIdentity {
+                id: "org.lux.notifier.test",
+                name: "Test Notifier",
+            }),
+            |_| async { super::delivered() },
+        )
+        .await
+        .expect("the plugin session must terminate cleanly");
+
+        let responses = writer.lines();
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[0]["id"], "hello");
+        assert_eq!(responses[0]["result"]["id"], "org.lux.notifier.test");
+        assert_eq!(responses[0]["result"]["name"], "Test Notifier");
+        assert_eq!(responses[0]["result"]["apiVersion"], 1);
+        assert_eq!(
+            responses[0]["result"]["capabilities"],
+            json!(["notification.send"])
+        );
+        assert_eq!(responses[1]["id"], "health");
+        assert_eq!(responses[1]["result"]["available"], true);
+        assert_eq!(responses[1]["result"]["configured"], true);
+        assert_eq!(responses[2]["id"], "shutdown");
+        assert_eq!(responses[2]["result"]["accepted"], true);
     }
 
     #[tokio::test]

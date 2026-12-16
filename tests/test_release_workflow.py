@@ -84,7 +84,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         fields = {field["key"]: field for field in manifest["configFields"]}
 
         self.assertNotIn("url", fields)
-        self.assertFalse(fields["bodyTemplate"]["required"])
+        self.assertNotIn("bodyTemplate", fields)
         self.assertEqual(fields["payloadFormat"]["defaultValue"], "LUX")
 
     def test_tmdb_manifest_exposes_selectable_language_and_api_options(self):

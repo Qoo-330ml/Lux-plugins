@@ -106,7 +106,7 @@ async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcEr
             "id": PLUGIN_ID,
             "name": PLUGIN_NAME,
             "apiVersion": 1,
-            "capabilities": ["media.probe", "emby.route"],
+            "capabilities": ["media.probe", "emby.route", "media.info.import"],
             "supportedItemTypes": []
         })),
         "plugin.health" => Ok(json!({
@@ -117,7 +117,7 @@ async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcEr
         "emby.sync_media_info" => sync_media_info(params),
         "plugin.shutdown" => Ok(json!({"accepted": true})),
         _ => Err(PluginRpcError {
-            code: "PLUGIN_INVALID_REQUEST".to_owned(),
+            code: "PLUGIN_UNSUPPORTED_METHOD".to_owned(),
             message: "unsupported plugin method".to_owned(),
         }),
     }
@@ -1053,5 +1053,22 @@ mod tests {
             classify_failure(b"something odd", process_error).code,
             "MEDIA_PROBE_PROCESS_FAILED"
         );
+    }
+
+    #[tokio::test]
+    async fn hello_matches_manifest_capabilities_and_unknown_method_reports_unsupported() {
+        let hello = super::handle_method("plugin.hello", serde_json::Value::Null)
+            .await
+            .expect("plugin.hello should succeed");
+        assert_eq!(hello["id"], super::PLUGIN_ID);
+        assert_eq!(
+            hello["capabilities"],
+            serde_json::json!(["media.probe", "emby.route", "media.info.import"])
+        );
+
+        let err = super::handle_method("unknown.method", serde_json::Value::Null)
+            .await
+            .expect_err("unknown method should fail");
+        assert_eq!(err.code, "PLUGIN_UNSUPPORTED_METHOD");
     }
 }
