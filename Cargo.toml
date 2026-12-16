@@ -9,7 +9,7 @@ publish = false
 base64 = "0.22"
 hmac = "0.12"
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
-lux-plugin-protocol = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "51efd2957cd8639b242f08bf17479e92befe748a" }
+lux-plugin-protocol = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "9cc3101e22f22b14cc08d33f3e9453774b37a7e2" }
 md-5 = "0.11"
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "stream", "system-proxy"] }

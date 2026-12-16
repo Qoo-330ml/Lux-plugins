@@ -707,7 +707,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 [[package]]
 name = "lux-plugin-protocol"
 version = "0.1.0"
-source = "git+https://github.com/Qoo-330ml/Lux.git?rev=51efd2957cd8639b242f08bf17479e92befe748a#51efd2957cd8639b242f08bf17479e92befe748a"
+source = "git+https://github.com/Qoo-330ml/Lux.git?rev=9cc3101e22f22b14cc08d33f3e9453774b37a7e2#9cc3101e22f22b14cc08d33f3e9453774b37a7e2"
 dependencies = [
  "base64 0.22.1",
  "quick-xml",
