@@ -27,7 +27,49 @@ const MAX_CONFIG_BYTES: usize = 32 * 1024;
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(350);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RETRIES: usize = 3;
+const MAX_CONSECUTIVE_UPSTREAM_FAILURES: usize = 3;
 const TICKS_PER_MILLISECOND: i64 = 10_000;
+
+struct RuntimeState {
+    client: Option<Client>,
+    rate_limiter: RequestRateLimiter,
+    api_base: String,
+    base_retry_delay: Duration,
+}
+
+impl Default for RuntimeState {
+    fn default() -> Self {
+        Self {
+            client: None,
+            rate_limiter: RequestRateLimiter::new(MIN_REQUEST_INTERVAL),
+            api_base: API_BASE.to_owned(),
+            base_retry_delay: Duration::from_secs(1),
+        }
+    }
+}
+
+impl RuntimeState {
+    fn client(&mut self) -> Result<Client, PluginRpcError> {
+        if let Some(client) = self.client.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = client_builder_from_env()
+            .map_err(|_| upstream_error())?
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent("lux-theintrodb-chapter-source/0.2")
+            .build()
+            .map_err(|_| upstream_error())?;
+        self.client = Some(client.clone());
+        Ok(client)
+    }
+}
+
+enum FetchOutcome {
+    Found(MediaResponse),
+    NotFound,
+    AuthError,
+    TransientError,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,26 +123,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
     let mut output = stdout;
+    let mut state = RuntimeState::default();
     while let Some(line) = lines.next_line().await? {
-        let response = match serde_json::from_str::<PluginRequest>(&line) {
-            Ok(request) => handle_request(request).await,
-            Err(_) => PluginResponse {
-                id: "invalid-request".to_owned(),
-                result: None,
-                error: Some(invalid_request()),
-            },
+        let (should_shutdown, response) = match serde_json::from_str::<PluginRequest>(&line) {
+            Ok(request) => {
+                let should_shutdown = request.method == "plugin.shutdown";
+                (should_shutdown, handle_request(request, &mut state).await)
+            }
+            Err(_) => (
+                false,
+                PluginResponse {
+                    id: "invalid-request".to_owned(),
+                    result: None,
+                    error: Some(invalid_request()),
+                },
+            ),
         };
         let mut serialized = serde_json::to_vec(&response)?;
         serialized.push(b'\n');
         output.write_all(&serialized).await?;
         output.flush().await?;
+        if should_shutdown {
+            break;
+        }
     }
     Ok(())
 }
 
-async fn handle_request(request: PluginRequest) -> PluginResponse {
+async fn handle_request(request: PluginRequest, state: &mut RuntimeState) -> PluginResponse {
     let id = request.id.clone();
-    match handle_method(&request.method, request.params).await {
+    match handle_method(&request.method, request.params, state).await {
         Ok(result) => PluginResponse {
             id,
             result: Some(result),
@@ -114,7 +166,11 @@ async fn handle_request(request: PluginRequest) -> PluginResponse {
     }
 }
 
-async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcError> {
+async fn handle_method(
+    method: &str,
+    params: Value,
+    state: &mut RuntimeState,
+) -> Result<Value, PluginRpcError> {
     match method {
         "plugin.hello" => Ok(json!({
             "id": PLUGIN_ID,
@@ -124,43 +180,102 @@ async fn handle_method(method: &str, params: Value) -> Result<Value, PluginRpcEr
             "supportedItemTypes": ["Episode"]
         })),
         "plugin.health" => Ok(json!({"available": true, "configured": true})),
-        CHAPTER_LOOKUP_METHOD => lookup(params).await,
+        CHAPTER_LOOKUP_METHOD => lookup(params, state).await,
         "plugin.shutdown" => Ok(json!({"accepted": true})),
         _ => Err(invalid_request()),
     }
 }
 
-async fn lookup(params: Value) -> Result<Value, PluginRpcError> {
+async fn lookup(params: Value, state: &mut RuntimeState) -> Result<Value, PluginRpcError> {
     let request: ChapterLookupRpcRequest =
         serde_json::from_value(params).map_err(|_| invalid_lookup_request())?;
     validate_request(&request)?;
     let config = read_config().await.map_err(|_| config_error())?;
-    let client = client_builder_from_env()
-        .map_err(|_| upstream_error())?
-        .timeout(REQUEST_TIMEOUT)
-        .user_agent("lux-theintrodb-chapter-source/0.1")
-        .build()
-        .map_err(|_| upstream_error())?;
-    let mut rate_limiter = RequestRateLimiter::default();
+    let client = state.client()?;
     let mut markers = Vec::new();
+    let mut succeeded_episodes = 0_usize;
+    let mut consecutive_failures = 0_usize;
+
     for episode in request.episodes {
-        let Some(response) = fetch_media(&client, &config, &mut rate_limiter, &episode).await?
-        else {
-            continue;
-        };
-        markers.extend(markers_for_episode(&episode, &response, &config));
+        match lookup_episode(&client, &config, state, &episode).await? {
+            EpisodeLookupResult::Markers(episode_markers) => {
+                succeeded_episodes += 1;
+                consecutive_failures = 0;
+                markers.extend(episode_markers);
+            }
+            EpisodeLookupResult::NotFound => {
+                succeeded_episodes += 1;
+                consecutive_failures = 0;
+            }
+            EpisodeLookupResult::TransientFailure => {
+                consecutive_failures += 1;
+                if consecutive_failures >= MAX_CONSECUTIVE_UPSTREAM_FAILURES {
+                    return Err(upstream_error());
+                }
+            }
+        }
+    }
+    if succeeded_episodes == 0 {
+        return Err(upstream_error());
     }
     serde_json::to_value(ChapterLookupRpcResult { markers }).map_err(|_| invalid_output())
 }
 
-async fn fetch_media(
+enum EpisodeLookupResult {
+    Markers(Vec<ChapterDetectRpcMarker>),
+    NotFound,
+    TransientFailure,
+}
+
+async fn lookup_episode(
     client: &Client,
     config: &PluginConfig,
-    rate_limiter: &mut RequestRateLimiter,
+    state: &mut RuntimeState,
     episode: &ChapterLookupRpcEpisode,
-) -> Result<Option<MediaResponse>, PluginRpcError> {
-    let provider = provider_for(episode).ok_or_else(invalid_lookup_request)?;
-    let mut url = Url::parse(API_BASE).map_err(|_| upstream_error())?;
+) -> Result<EpisodeLookupResult, PluginRpcError> {
+    let providers = providers_for(episode);
+    if providers.is_empty() {
+        return Err(invalid_lookup_request());
+    }
+    let mut saw_not_found = false;
+    let mut saw_transient_failure = false;
+
+    for provider in providers {
+        match fetch_media_for_provider(client, config, state, episode, provider).await? {
+            FetchOutcome::Found(response) => {
+                let episode_markers = markers_for_episode(episode, &response, config);
+                if !episode_markers.is_empty() {
+                    return Ok(EpisodeLookupResult::Markers(episode_markers));
+                }
+                saw_not_found = true;
+            }
+            FetchOutcome::NotFound => {
+                saw_not_found = true;
+            }
+            FetchOutcome::AuthError => return Err(upstream_error()),
+            FetchOutcome::TransientError => {
+                saw_transient_failure = true;
+            }
+        }
+    }
+
+    if saw_not_found {
+        Ok(EpisodeLookupResult::NotFound)
+    } else if saw_transient_failure {
+        Ok(EpisodeLookupResult::TransientFailure)
+    } else {
+        Ok(EpisodeLookupResult::NotFound)
+    }
+}
+
+async fn fetch_media_for_provider(
+    client: &Client,
+    config: &PluginConfig,
+    state: &mut RuntimeState,
+    episode: &ChapterLookupRpcEpisode,
+    provider: LookupProvider<'_>,
+) -> Result<FetchOutcome, PluginRpcError> {
+    let mut url = Url::parse(&state.api_base).map_err(|_| upstream_error())?;
     {
         let mut query = url.query_pairs_mut();
         match provider {
@@ -181,7 +296,7 @@ async fn fetch_media(
         }
     }
     for attempt in 0..MAX_RETRIES {
-        rate_limiter.wait().await;
+        state.rate_limiter.wait().await;
         let mut request = client.get(url.clone()).header("Accept", "application/json");
         if let Some(api_key) = config
             .api_key
@@ -191,28 +306,51 @@ async fn fetch_media(
         {
             request = request.bearer_auth(api_key);
         }
-        let response = request.send().await.map_err(|_| upstream_error())?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if response.status() == StatusCode::TOO_MANY_REQUESTS || response.status().is_server_error()
-        {
-            if attempt + 1 == MAX_RETRIES {
-                return Err(upstream_error());
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                if attempt + 1 == MAX_RETRIES {
+                    return Ok(FetchOutcome::TransientError);
+                }
+                sleep(retry_delay(None, attempt, state.base_retry_delay)).await;
+                continue;
             }
-            let delay = retry_delay(&response).await;
-            sleep(delay).await;
+        };
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(FetchOutcome::NotFound);
+        }
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Ok(FetchOutcome::AuthError);
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            if attempt + 1 == MAX_RETRIES {
+                return Ok(FetchOutcome::TransientError);
+            }
+            sleep(retry_delay(
+                Some(&response),
+                attempt,
+                state.base_retry_delay,
+            ))
+            .await;
             continue;
         }
-        if !response.status().is_success() {
-            return Err(upstream_error());
+        if !status.is_success() {
+            return Ok(FetchOutcome::TransientError);
         }
-        let bytes = read_response_body(response).await?;
+        let bytes = match read_response_body(response).await {
+            Ok(bytes) => bytes,
+            Err(_) if attempt + 1 < MAX_RETRIES => {
+                sleep(retry_delay(None, attempt, state.base_retry_delay)).await;
+                continue;
+            }
+            Err(_) => return Ok(FetchOutcome::TransientError),
+        };
         return serde_json::from_slice(&bytes)
-            .map(Some)
+            .map(FetchOutcome::Found)
             .map_err(|_| invalid_output());
     }
-    Err(upstream_error())
+    Ok(FetchOutcome::TransientError)
 }
 
 async fn read_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, PluginRpcError> {
@@ -232,14 +370,22 @@ async fn read_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-async fn retry_delay(response: &reqwest::Response) -> Duration {
-    response
-        .headers()
-        .get("retry-after")
+fn retry_delay(
+    response: Option<&reqwest::Response>,
+    attempt: usize,
+    base_delay: Duration,
+) -> Duration {
+    if let Some(seconds) = response
+        .and_then(|resp| resp.headers().get("retry-after"))
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|seconds| Duration::from_secs(seconds.min(10)))
-        .unwrap_or(Duration::from_secs(1))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(seconds.min(10));
+    }
+    let multiplier = 1_u32.checked_shl(attempt.min(3) as u32).unwrap_or(8);
+    base_delay
+        .saturating_mul(multiplier)
+        .min(Duration::from_secs(10))
 }
 
 fn markers_for_episode(
@@ -248,12 +394,14 @@ fn markers_for_episode(
     config: &PluginConfig,
 ) -> Vec<ChapterDetectRpcMarker> {
     let mut markers = Vec::new();
+    let mut intro_end_ms = None;
     if config.enable_intro {
         if let Some((start, end)) = response
             .intro
             .iter()
             .find_map(|segment| intro_range(segment, episode.duration_ticks))
         {
+            intro_end_ms = Some(end);
             markers.push(marker(
                 episode,
                 ChapterDetectMarkerType::IntroStart,
@@ -272,7 +420,8 @@ fn markers_for_episode(
         if let Some(start) = response
             .credits
             .iter()
-            .find_map(|segment| credits_start(segment, episode.duration_ticks))
+            .filter_map(|segment| credits_start(segment, episode.duration_ticks))
+            .find(|start| intro_end_ms.is_none_or(|end| *start >= end))
         {
             markers.push(marker(
                 episode,
@@ -313,24 +462,23 @@ fn credits_start(segment: &SegmentTimestamp, duration_ticks: Option<i64>) -> Opt
     segment.start_ms.map(|start| start.clamp(0, maximum))
 }
 
+fn providers_for(episode: &ChapterLookupRpcEpisode) -> Vec<LookupProvider<'_>> {
+    let mut providers = Vec::with_capacity(3);
+    if let Some(id) = episode.tmdb_id.filter(|id| *id > 0) {
+        providers.push(LookupProvider::Tmdb(id));
+    }
+    if let Some(id) = episode.tvdb_id.filter(|id| *id > 0) {
+        providers.push(LookupProvider::Tvdb(id));
+    }
+    if let Some(id) = episode.imdb_id.as_deref().filter(|id| !id.is_empty()) {
+        providers.push(LookupProvider::Imdb(id));
+    }
+    providers
+}
+
+#[cfg(test)]
 fn provider_for(episode: &ChapterLookupRpcEpisode) -> Option<LookupProvider<'_>> {
-    episode
-        .tmdb_id
-        .filter(|id| *id > 0)
-        .map(LookupProvider::Tmdb)
-        .or_else(|| {
-            episode
-                .tvdb_id
-                .filter(|id| *id > 0)
-                .map(LookupProvider::Tvdb)
-        })
-        .or_else(|| {
-            episode
-                .imdb_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .map(LookupProvider::Imdb)
-        })
+    providers_for(episode).into_iter().next()
 }
 
 fn duration_ms(duration_ticks: Option<i64>) -> Option<i64> {
@@ -360,7 +508,7 @@ fn validate_request(request: &ChapterLookupRpcRequest) -> Result<(), PluginRpcEr
             || !(0..=1000).contains(&episode.season_number)
             || !(0..=10000).contains(&episode.episode_number)
             || !valid_imdb
-            || provider_for(episode).is_none()
+            || providers_for(episode).is_empty()
             || episode
                 .duration_ticks
                 .is_some_and(|duration| !(1..=3_600_000_000_000).contains(&duration))
@@ -395,17 +543,26 @@ async fn read_config() -> io::Result<PluginConfig> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
 }
 
-#[derive(Default)]
 struct RequestRateLimiter {
+    min_interval: Duration,
     last_request: Option<tokio::time::Instant>,
 }
 
 impl RequestRateLimiter {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_request: None,
+        }
+    }
+
     async fn wait(&mut self) {
-        if let Some(last_request) = self.last_request {
+        if !self.min_interval.is_zero()
+            && let Some(last_request) = self.last_request
+        {
             let elapsed = last_request.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                sleep(MIN_REQUEST_INTERVAL - elapsed).await;
+            if elapsed < self.min_interval {
+                sleep(self.min_interval - elapsed).await;
             }
         }
         self.last_request = Some(tokio::time::Instant::now());
@@ -516,5 +673,93 @@ mod tests {
     fn duration_is_sent_in_milliseconds() {
         assert_eq!(duration_ms(Some(1_800_000_000)), Some(180_000));
         assert_eq!(duration_ms(None), None);
+    }
+
+    #[test]
+    fn skips_overlapping_credits_before_intro_end() {
+        let value = episode();
+        let response = MediaResponse {
+            intro: vec![SegmentTimestamp {
+                start_ms: Some(10_000),
+                end_ms: Some(90_000),
+            }],
+            credits: vec![
+                SegmentTimestamp {
+                    start_ms: Some(60_000),
+                    end_ms: None,
+                },
+                SegmentTimestamp {
+                    start_ms: Some(165_000),
+                    end_ms: None,
+                },
+            ],
+        };
+        let markers = markers_for_episode(&value, &response, &PluginConfig::default());
+        assert_eq!(markers.len(), 3);
+        assert_eq!(markers[2].start_position_ticks, 1_650_000_000);
+    }
+
+    #[tokio::test]
+    async fn falls_back_across_provider_ids_and_preserves_batch_on_isolated_failure() {
+        use axum::{Router, extract::Query, routing::get};
+
+        let app = Router::new().route(
+            "/v3/media",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                if params.get("episode").map(String::as_str) == Some("1") {
+                    if params.contains_key("tmdb_id") {
+                        return (StatusCode::NOT_FOUND, String::new());
+                    }
+                    if params.get("tvdb_id").map(String::as_str) == Some("456") {
+                        return (
+                            StatusCode::OK,
+                            json!({
+                                "intro": [{"start_ms": 5000, "end_ms": 85000}],
+                                "credits": [{"start_ms": 170000}]
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+                if params.get("episode").map(String::as_str) == Some("2") {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+                }
+                (StatusCode::NOT_FOUND, String::new())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut ep1 = episode();
+        ep1.key = "ep-1".to_owned();
+        ep1.episode_number = 1;
+        let mut ep2 = episode();
+        ep2.key = "ep-2".to_owned();
+        ep2.episode_number = 2;
+
+        let mut state = RuntimeState {
+            client: None,
+            rate_limiter: RequestRateLimiter::new(Duration::ZERO),
+            api_base: format!("http://{addr}/v3/media"),
+            base_retry_delay: Duration::from_millis(5),
+        };
+        let result_val = lookup(
+            serde_json::to_value(ChapterLookupRpcRequest {
+                episodes: vec![ep1, ep2],
+            })
+            .expect("request json"),
+            &mut state,
+        )
+        .await
+        .expect("isolated failure should preserve ep-1 results");
+        let result: ChapterLookupRpcResult =
+            serde_json::from_value(result_val).expect("valid lookup result");
+        assert_eq!(result.markers.len(), 3);
+        assert!(result.markers.iter().all(|m| m.key == "ep-1"));
+        assert_eq!(result.markers[0].start_position_ticks, 50_000_000);
+        server.abort();
     }
 }
