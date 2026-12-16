@@ -72,7 +72,7 @@
       "name": "Emby 迁移助手",
       "description": "从 Emby 迁移用户资料、媒体状态、播放位置、次数、最近播放时间和收藏；仅支持 Emby 到 Lux。",
       "category": "MIGRATION",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -83,14 +83,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.emby-migration/org.lux.emby-migration-0.1.5-linux-aarch64.zip",
-          "sha256": "f663cff375d6b39c9c5f06b89147c386d7bffb040672e027aded325c32a3a13c"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.emby-migration/org.lux.emby-migration-0.1.6-linux-aarch64.zip",
+          "sha256": "e7fda1b2bb5838170eb69da8b7276ae04196acc4f9b7e2bd4cbe359ba3b855b2"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.emby-migration/org.lux.emby-migration-0.1.5-linux-x86_64.zip",
-          "sha256": "b18db7b90428f5a818b54bf1cb607ffc0bee631d81a66a03384d60445c309e5a"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.emby-migration/org.lux.emby-migration-0.1.6-linux-x86_64.zip",
+          "sha256": "7f44335e3bc9f12f9baadc5643f8fce257b0095741db805f988bf868507e2f30"
         }
       ]
     },
@@ -315,7 +315,7 @@
       "name": "strm媒体信息提取",
       "description": "使用 ffprobe 提取媒体信息，并使用 ffmpeg 补全 STRM 缩略图。",
       "category": "MEDIA",
-      "version": "0.2.11",
+      "version": "0.2.12",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -328,14 +328,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.strm-media-info/org.lux.strm-media-info-0.2.11-linux-aarch64.zip",
-          "sha256": "97b9159459f69db7030f610bf43f0421c23dcf0786f064a6e5399b32e418b662"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.strm-media-info/org.lux.strm-media-info-0.2.12-linux-aarch64.zip",
+          "sha256": "061a8330209a6336124bf1d308c13d0a5bd61c2913e6421b6fa64834800e5807"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.strm-media-info/org.lux.strm-media-info-0.2.11-linux-x86_64.zip",
-          "sha256": "69aff474a9993c86772e7aae09a6c924489abf28fc675a1522e3973e1e4dba87"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.strm-media-info/org.lux.strm-media-info-0.2.12-linux-x86_64.zip",
+          "sha256": "2110f6fe685c359c2a26f679affbf235955bb539276d30bc7ceb90ba8ad04d5d"
         }
       ]
     },
