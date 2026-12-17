@@ -283,39 +283,192 @@ fn build_payload(event: &Value, format: PayloadFormat) -> Result<Value, &'static
     Ok(Value::Object(payload))
 }
 
+/// Template placeholders that carry free-form notification text and may safely be truncated on
+/// UTF-8 character boundaries when percent-encoding would push a rendered URL past `MAX_URL_LENGTH`.
+/// Ordered from highest preservation priority (`title`) to lowest (`body`).
+const LONG_TEXT_TEMPLATE_KEYS: &[&str] = &["title", "overview", "content", "body"];
+
 fn render_url_template(template: &str, readable: &Value) -> Result<String, &'static str> {
     let object = readable.as_object().ok_or("invalid_event")?;
     let mut rendered = template.to_owned();
+
+    // 1. Replace all fixed / short fields first so only free-form long text placeholders remain.
     for (key, value) in object {
-        let value = value
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string());
+        if LONG_TEXT_TEMPLATE_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let raw = value_to_template_string(value);
         for placeholder in [format!("{{{{{key}}}}}"), format!("{{{key}}}")] {
             if rendered.contains(&placeholder) {
-                let encoded = if value == "." || value == ".." {
-                    value.replace('.', "%2E")
-                } else {
-                    percent_encode(&value)
-                };
+                let encoded = encode_template_value(&raw);
                 rendered = rendered.replace(&placeholder, &encoded);
             }
         }
     }
+
+    // 2. Collect active long-text fields present in the template.
+    let mut active_long: Vec<(&str, String, Vec<String>, usize)> = Vec::new();
+    for &key in LONG_TEXT_TEMPLATE_KEYS {
+        let Some(value) = object.get(key) else {
+            continue;
+        };
+        let placeholders: Vec<String> = [format!("{{{{{key}}}}}"), format!("{{{key}}}")]
+            .into_iter()
+            .filter(|placeholder| rendered.contains(placeholder.as_str()))
+            .collect();
+        if placeholders.is_empty() {
+            continue;
+        }
+        let occurrences: usize = placeholders
+            .iter()
+            .map(|placeholder| rendered.matches(placeholder.as_str()).count())
+            .sum();
+        active_long.push((
+            key,
+            value_to_template_string(value),
+            placeholders,
+            occurrences,
+        ));
+    }
+
+    if !active_long.is_empty() {
+        let placeholder_bytes: usize = active_long
+            .iter()
+            .flat_map(|(_, _, placeholders, _)| placeholders.iter())
+            .map(|placeholder| rendered.matches(placeholder.as_str()).count() * placeholder.len())
+            .sum();
+        let static_len = rendered.len().saturating_sub(placeholder_bytes);
+        if static_len > MAX_URL_LENGTH {
+            return Err("invalid_destination_url");
+        }
+        let mut remaining_budget = MAX_URL_LENGTH - static_len;
+
+        // Fast path: if every long-text value fits verbatim, substitute without truncation.
+        let encoded_values: Vec<String> = active_long
+            .iter()
+            .map(|(_, raw, _, _)| encode_template_value(raw))
+            .collect();
+        let total_encoded_bytes: usize = active_long
+            .iter()
+            .zip(&encoded_values)
+            .map(|((_, _, _, occurrences), encoded)| occurrences.saturating_mul(encoded.len()))
+            .sum();
+
+        if total_encoded_bytes <= remaining_budget {
+            for ((_, _, placeholders, _), encoded) in active_long.iter().zip(&encoded_values) {
+                for placeholder in placeholders {
+                    rendered = rendered.replace(placeholder.as_str(), encoded);
+                }
+            }
+        } else {
+            let active_count = active_long.len();
+            for (index, ((_, raw, placeholders, occurrences), full_encoded)) in
+                active_long.iter().zip(&encoded_values).enumerate()
+            {
+                let remaining_fields = active_count - index;
+                let max_for_field = if remaining_fields == 1 {
+                    remaining_budget
+                } else {
+                    // Protect earlier high-priority fields (e.g. `title`) while reserving at least
+                    // half of the remaining budget for subsequent long fields (e.g. `body`).
+                    let fair_share = remaining_budget / 2;
+                    let needed = occurrences.saturating_mul(full_encoded.len());
+                    needed.min(fair_share)
+                };
+                let per_occurrence = max_for_field / (*occurrences).max(1);
+                let encoded = if full_encoded.len() <= per_occurrence {
+                    full_encoded.clone()
+                } else {
+                    encode_template_value_truncated(raw, per_occurrence)
+                };
+                remaining_budget =
+                    remaining_budget.saturating_sub(occurrences.saturating_mul(encoded.len()));
+                for placeholder in placeholders {
+                    rendered = rendered.replace(placeholder.as_str(), &encoded);
+                }
+            }
+        }
+    }
+
     if rendered.len() > MAX_URL_LENGTH {
         return Err("invalid_destination_url");
     }
     Ok(rendered)
 }
 
-fn percent_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(*byte as char);
+fn value_to_template_string(value: &Value) -> String {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn encode_template_value(value: &str) -> String {
+    if value == "." || value == ".." {
+        value.replace('.', "%2E")
+    } else {
+        percent_encode(value)
+    }
+}
+
+fn encode_template_value_truncated(value: &str, max_encoded_bytes: usize) -> String {
+    if value == "." || value == ".." {
+        let encoded = value.replace('.', "%2E");
+        return if encoded.len() <= max_encoded_bytes {
+            encoded
         } else {
-            encoded.push_str(&format!("%{byte:02X}"));
+            String::new()
+        };
+    }
+    let full = percent_encode(value);
+    if full.len() <= max_encoded_bytes {
+        return full;
+    }
+    const UNICODE_ELLIPSIS: &str = "%E2%80%A6";
+    const ASCII_ELLIPSIS: &str = "...";
+    let ellipsis = if max_encoded_bytes >= UNICODE_ELLIPSIS.len() {
+        UNICODE_ELLIPSIS
+    } else if max_encoded_bytes >= ASCII_ELLIPSIS.len() {
+        ASCII_ELLIPSIS
+    } else {
+        ""
+    };
+    let prefix_budget = max_encoded_bytes.saturating_sub(ellipsis.len());
+    let mut encoded = String::with_capacity(max_encoded_bytes);
+    for ch in value.chars() {
+        let mut buf = [0_u8; 4];
+        let ch_bytes = ch.encode_utf8(&mut buf).as_bytes();
+        let ch_encoded_len: usize = ch_bytes
+            .iter()
+            .map(|byte| if is_unreserved_url_byte(*byte) { 1 } else { 3 })
+            .sum();
+        if encoded.len().saturating_add(ch_encoded_len) > prefix_budget {
+            break;
         }
+        for &byte in ch_bytes {
+            push_percent_encoded_byte(&mut encoded, byte);
+        }
+    }
+    encoded.push_str(ellipsis);
+    encoded
+}
+
+fn is_unreserved_url_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+fn push_percent_encoded_byte(output: &mut String, byte: u8) {
+    if is_unreserved_url_byte(byte) {
+        output.push(byte as char);
+    } else {
+        output.push_str(&format!("%{byte:02X}"));
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        push_percent_encoded_byte(&mut encoded, byte);
     }
     encoded
 }
@@ -638,6 +791,55 @@ mod tests {
         )
         .expect("rendered");
         assert_eq!(rendered, "https://example.com/items/%2E%2E");
+    }
+
+    #[test]
+    fn url_template_truncates_long_chinese_body_on_utf8_boundaries_within_budget() {
+        let long_body = "播放停止：示例剧集第一季第十二集进度完整描述。".repeat(30);
+        assert!(long_body.chars().count() > 500);
+        let rendered = render_url_template(
+            "https://push.example.com/send?title={title}&body={body}",
+            &json!({
+                "title": "alice 停止播放 示例剧集",
+                "body": long_body
+            }),
+        )
+        .expect("long Chinese body should be truncated safely instead of failing");
+        assert!(
+            rendered.len() <= MAX_URL_LENGTH,
+            "rendered URL length {} exceeded {}",
+            rendered.len(),
+            MAX_URL_LENGTH
+        );
+        assert!(
+            rendered.contains(&format!(
+                "title={}",
+                percent_encode("alice 停止播放 示例剧集")
+            )),
+            "short title should remain intact"
+        );
+        assert!(
+            rendered.ends_with("%E2%80%A6"),
+            "truncated body should end with percent-encoded ellipsis"
+        );
+        // Must remain a valid HTTP URL with valid UTF-8 percent-decoded query values.
+        let parsed = Url::parse(&rendered).expect("rendered URL must parse cleanly");
+        let body_param = parsed
+            .query_pairs()
+            .find_map(|(k, v)| (k == "body").then(|| v.into_owned()))
+            .expect("body query param");
+        assert!(body_param.ends_with('…'));
+        assert!(body_param.starts_with("播放停止："));
+
+        // A static URL template that already exceeds MAX_URL_LENGTH is still rejected.
+        let oversized_static = format!(
+            "https://push.example.com/{}?body={{body}}",
+            "a".repeat(2050)
+        );
+        assert_eq!(
+            render_url_template(&oversized_static, &json!({"body": "hi"})),
+            Err("invalid_destination_url")
+        );
     }
 
     #[test]

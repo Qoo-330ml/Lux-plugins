@@ -659,3 +659,84 @@ async fn match_falls_back_to_movie_search_when_match_returns_empty()
     assert_eq!(result.episode_id.as_deref(), Some("501"));
     plugin.finish().await
 }
+
+#[tokio::test]
+async fn fetch_handles_concurrent_requests_without_head_of_line_blocking()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+
+    let app = Router::new()
+        .route(
+            "/api/v2/comment/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/xml")],
+                    XML_HELLO,
+                )
+            }),
+        )
+        .route(
+            "/api/v2/comment/fast",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/xml")],
+                    XML_HELLO,
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let directory = tempfile::tempdir()?;
+    let config_dir = directory.path().join("config");
+    tokio::fs::create_dir_all(config_dir.join("plugin-config")).await?;
+    tokio::fs::write(
+        config_dir.join("plugin-config/org.lux.danmaku.json"),
+        serde_json::to_vec(&json!({
+            "providerBaseUrl": format!("http://127.0.0.1:{}", address.port())
+        }))?,
+    )
+    .await?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lux-plugin-danmaku"))
+        .env("LUX_CONFIG_DIR", &config_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("plugin stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("plugin stdout unavailable")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    send_request(
+        &mut stdin,
+        &PluginRequest::new("req-slow", "danmaku.fetch", json!({"episodeId": "slow"})),
+    )
+    .await?;
+    send_request(
+        &mut stdin,
+        &PluginRequest::new("req-fast", "danmaku.fetch", json!({"episodeId": "fast"})),
+    )
+    .await?;
+    send_request(
+        &mut stdin,
+        &PluginRequest::new("req-shutdown", "plugin.shutdown", json!({})),
+    )
+    .await?;
+
+    let first = read_response(&mut lines).await?;
+    let second = read_response(&mut lines).await?;
+    let third = read_response(&mut lines).await?;
+    assert_eq!(first.id, "req-fast", "fast request must overtake slow one");
+    assert_eq!(second.id, "req-slow");
+    assert_eq!(third.id, "req-shutdown");
+    assert!(first.error.is_none());
+    assert!(second.error.is_none());
+    assert!(third.error.is_none());
+    assert!(child.wait().await?.success());
+    server.abort();
+    Ok(())
+}

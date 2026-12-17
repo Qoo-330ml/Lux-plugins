@@ -25,8 +25,13 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_MEDIA_MILLISECONDS: i64 = 3_600_000_000;
 const MAX_CONFIG_BYTES: usize = 32 * 1024;
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(350);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_RETRIES: usize = 3;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RETRIES: usize = 2;
+/// Overall wall-clock budget per `chapters.lookup` RPC, strictly below the host's 60s timeout so
+/// slow upstreams return a structured result/error instead of killing the persistent process.
+const MAX_RPC_BUDGET: Duration = Duration::from_secs(45);
+const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 const MAX_CONSECUTIVE_UPSTREAM_FAILURES: usize = 3;
 const LONG_RATE_LIMIT_THRESHOLD_SECS: u64 = 30;
 const MIN_RATE_LIMIT_COOLDOWN_SECS: u64 = 60;
@@ -79,7 +84,9 @@ impl RuntimeState {
         }
         let client = client_builder_from_env()
             .map_err(|_| upstream_error())?
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("lux-theintrodb-chapter-source/0.2")
             .build()
             .map_err(|_| upstream_error())?;
@@ -113,6 +120,8 @@ struct PluginConfig {
     enable_intro: bool,
     #[serde(default = "default_true")]
     enable_credits: bool,
+    #[serde(default)]
+    fallback_provider_ids: bool,
 }
 
 impl Default for PluginConfig {
@@ -121,6 +130,7 @@ impl Default for PluginConfig {
             api_key: None,
             enable_intro: true,
             enable_credits: true,
+            fallback_provider_ids: false,
         }
     }
 }
@@ -154,11 +164,48 @@ enum LookupProvider<'a> {
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(stdin);
     let mut output = stdout;
     let mut state = RuntimeState::default();
-    while let Some(line) = lines.next_line().await? {
-        let (should_shutdown, response) = match serde_json::from_str::<PluginRequest>(&line) {
+    let mut line_buf = Vec::with_capacity(4096);
+    loop {
+        let bytes_read =
+            match read_bounded_line(&mut reader, &mut line_buf, MAX_REQUEST_LINE_BYTES).await {
+                Ok(0) => break,
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    let response = PluginResponse {
+                        id: "invalid-request".to_owned(),
+                        result: None,
+                        error: Some(invalid_request()),
+                    };
+                    let mut serialized = serde_json::to_vec(&response)?;
+                    serialized.push(b'\n');
+                    output.write_all(&serialized).await?;
+                    output.flush().await?;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+        if bytes_read == 0 {
+            break;
+        }
+        let line = match std::str::from_utf8(&line_buf) {
+            Ok(text) => text.trim_end_matches(['\r', '\n']),
+            Err(_) => {
+                let response = PluginResponse {
+                    id: "invalid-request".to_owned(),
+                    result: None,
+                    error: Some(invalid_request()),
+                };
+                let mut serialized = serde_json::to_vec(&response)?;
+                serialized.push(b'\n');
+                output.write_all(&serialized).await?;
+                output.flush().await?;
+                continue;
+            }
+        };
+        let (should_shutdown, response) = match serde_json::from_str::<PluginRequest>(line) {
             Ok(request) => {
                 let should_shutdown = request.method == "plugin.shutdown";
                 (should_shutdown, handle_request(request, &mut state).await)
@@ -181,6 +228,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
     Ok(())
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    output: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    output.clear();
+    let mut total = 0usize;
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consume = newline.map_or(available.len(), |pos| pos + 1);
+        total = total.saturating_add(consume);
+        if total > max_bytes {
+            exceeded = true;
+        } else {
+            output.extend_from_slice(&available[..consume]);
+        }
+        reader.consume(consume);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if exceeded {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request line exceeded maximum length",
+        ));
+    }
+    Ok(total)
 }
 
 async fn handle_request(request: PluginRequest, state: &mut RuntimeState) -> PluginResponse {
@@ -212,28 +294,60 @@ async fn handle_method(
             "capabilities": [CHAPTER_LOOKUP_CAPABILITY],
             "supportedItemTypes": ["Episode"]
         })),
-        "plugin.health" => Ok(json!({"available": true, "configured": true})),
+        "plugin.health" => Ok(json!({
+            "status": "ok",
+            "available": true,
+            "configured": true
+        })),
         CHAPTER_LOOKUP_METHOD => lookup(params, state).await,
         "plugin.shutdown" => Ok(json!({"accepted": true})),
-        _ => Err(invalid_request()),
+        _ => Err(unsupported_method()),
     }
 }
 
 async fn lookup(params: Value, state: &mut RuntimeState) -> Result<Value, PluginRpcError> {
+    let config = read_config().await.map_err(|_| config_error())?;
+    lookup_with_config(params, &config, state).await
+}
+
+async fn lookup_with_config(
+    params: Value,
+    config: &PluginConfig,
+    state: &mut RuntimeState,
+) -> Result<Value, PluginRpcError> {
     let request: ChapterLookupRpcRequest =
         serde_json::from_value(params).map_err(|_| invalid_lookup_request())?;
     validate_request(&request)?;
     if let Some(remaining_secs) = state.remaining_rate_limit_secs() {
         return Err(rate_limited_error(remaining_secs));
     }
-    let config = read_config().await.map_err(|_| config_error())?;
     let client = state.client()?;
     let mut markers = Vec::new();
     let mut succeeded_episodes = 0_usize;
     let mut consecutive_failures = 0_usize;
+    let deadline = tokio::time::Instant::now() + MAX_RPC_BUDGET;
 
     for episode in request.episodes {
-        match lookup_episode(&client, &config, state, &episode).await? {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            if succeeded_episodes == 0 {
+                return Err(upstream_error());
+            }
+            break;
+        }
+        let outcome =
+            match tokio::time::timeout(remaining, lookup_episode(&client, config, state, &episode))
+                .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    if succeeded_episodes == 0 {
+                        return Err(upstream_error());
+                    }
+                    break;
+                }
+            };
+        match outcome {
             EpisodeLookupResult::Markers(episode_markers) => {
                 succeeded_episodes += 1;
                 consecutive_failures = 0;
@@ -269,21 +383,28 @@ async fn lookup_episode(
     state: &mut RuntimeState,
     episode: &ChapterLookupRpcEpisode,
 ) -> Result<EpisodeLookupResult, PluginRpcError> {
-    let providers = providers_for(episode);
-    if providers.is_empty() {
+    let all_providers = providers_for(episode);
+    if all_providers.is_empty() {
         return Err(invalid_lookup_request());
     }
+    let providers = if config.fallback_provider_ids {
+        all_providers.as_slice()
+    } else {
+        &all_providers[..1]
+    };
     let mut saw_not_found = false;
     let mut saw_transient_failure = false;
 
-    for provider in providers {
+    for &provider in providers {
         match fetch_media_for_provider(client, config, state, episode, provider).await? {
             FetchOutcome::Found(response) => {
                 let episode_markers = markers_for_episode(episode, &response, config);
                 if !episode_markers.is_empty() {
                     return Ok(EpisodeLookupResult::Markers(episode_markers));
                 }
-                saw_not_found = true;
+                // Upstream already matched this episode and confirmed there are no markers;
+                // querying secondary external IDs only burns quota.
+                return Ok(EpisodeLookupResult::NotFound);
             }
             FetchOutcome::NotFound => {
                 saw_not_found = true;
@@ -653,6 +774,13 @@ fn invalid_request() -> PluginRpcError {
     }
 }
 
+fn unsupported_method() -> PluginRpcError {
+    PluginRpcError {
+        code: "PLUGIN_UNSUPPORTED_METHOD".to_owned(),
+        message: "unsupported plugin method".to_owned(),
+    }
+}
+
 fn invalid_lookup_request() -> PluginRpcError {
     PluginRpcError {
         code: "CHAPTER_LOOKUP_INVALID_REQUEST".to_owned(),
@@ -831,11 +959,16 @@ mod tests {
             base_retry_delay: Duration::from_millis(5),
             rate_limited_until: None,
         };
-        let result_val = lookup(
+        let fallback_config = PluginConfig {
+            fallback_provider_ids: true,
+            ..PluginConfig::default()
+        };
+        let result_val = lookup_with_config(
             serde_json::to_value(ChapterLookupRpcRequest {
-                episodes: vec![ep1, ep2],
+                episodes: vec![ep1.clone(), ep2.clone()],
             })
             .expect("request json"),
+            &fallback_config,
             &mut state,
         )
         .await
@@ -845,6 +978,22 @@ mod tests {
         assert_eq!(result.markers.len(), 3);
         assert!(result.markers.iter().all(|m| m.key == "ep-1"));
         assert_eq!(result.markers[0].start_position_ticks, 50_000_000);
+
+        // Default config queries only the primary provider ID (tmdb_id) on 404 to prevent
+        // 2-3x quota burn and 429 rate-limit exhaustion.
+        let default_val = lookup_with_config(
+            serde_json::to_value(ChapterLookupRpcRequest {
+                episodes: vec![ep1],
+            })
+            .expect("request json"),
+            &PluginConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect("primary-id 404 should return empty markers without fallback queries");
+        let default_result: ChapterLookupRpcResult =
+            serde_json::from_value(default_val).expect("valid default lookup result");
+        assert!(default_result.markers.is_empty());
         server.abort();
     }
 

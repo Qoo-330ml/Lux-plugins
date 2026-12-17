@@ -20,7 +20,8 @@
     {"key": "schedule", "label": "执行计划", "type": "text", "required": true, "defaultValue": "0 5 * * *"},
     {"key": "apiKey", "label": "TheIntroDB API Key", "type": "password", "required": false, "sensitive": true, "description": "可选。公开接口通常可直接查询；如服务端要求配额认证，可在此填写。"},
     {"key": "enableIntro", "label": "写入片头章节", "type": "toggle", "defaultValue": true},
-    {"key": "enableCredits", "label": "写入片尾章节", "type": "toggle", "defaultValue": true}
+    {"key": "enableCredits", "label": "写入片尾章节", "type": "toggle", "defaultValue": true},
+    {"key": "fallbackProviderIds", "label": "启用备用外部 ID 回退查询", "type": "toggle", "defaultValue": false, "description": "默认仅按最高优先级外部 ID（TMDb > TVDb > IMDb）查询，避免 404 时重复查询触发 TheIntroDB 429 限流。"}
   ],
   "permissions": {"network": ["api.theintrodb.org"], "filesystem": []},
   "files": []

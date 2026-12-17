@@ -1,4 +1,13 @@
-use std::{fmt, path::PathBuf, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    io,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use luxd::application::{
@@ -16,20 +25,29 @@ use reqwest::{Client, StatusCode, Url};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
-    time::sleep,
+    sync::Mutex,
+    time::{sleep, timeout},
 };
 
 const PLUGIN_ID: &str = "org.lux.danmaku";
 const PLUGIN_NAME: &str = "弹幕匹配";
-const MAX_RPC_XML_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum raw XML bytes carried in one RPC response. Base64 expands 2.5 MiB to ~3.33 MiB,
+/// keeping the complete JSON response line strictly below the host's 4 MiB transport frame cap.
+const MAX_RPC_XML_BYTES: usize = 2_560 * 1024;
 /// Budget for one serialized search answer, kept below the host's 4 MiB plugin response line.
-const MAX_SEARCH_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
+const MAX_SEARCH_RESPONSE_BYTES: usize = 2_560 * 1024;
 /// The only provider label this plugin serves; it is echoed on search candidates.
 const PROVIDER_LABEL: &str = "dandanplay";
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_PROVIDER_ATTEMPTS: usize = 3;
+const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PROVIDER_ATTEMPTS: usize = 2;
+/// Overall wall-clock budget per RPC, strictly below the host's 60s default danmaku call timeout
+/// so slow upstreams return a structured `PROVIDER_UNAVAILABLE` error instead of getting killed.
+const MAX_RPC_BUDGET: Duration = Duration::from_secs(45);
 const MAX_RETRY_AFTER_SECS: u64 = 5;
+const MAX_INFLIGHT_REQUESTS: usize = 16;
+const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct ProviderCache {
@@ -43,19 +61,22 @@ struct CachedProvider {
 }
 
 impl ProviderCache {
-    async fn get_or_build(&mut self) -> Result<DanmakuProviderClient, DanmakuProviderError> {
+    async fn get_or_build(
+        cache: &Arc<Mutex<Self>>,
+    ) -> Result<DanmakuProviderClient, DanmakuProviderError> {
         let provider_url = provider_url()
             .await
             .ok_or(DanmakuProviderError::InvalidRequest)?;
         let proxy_url = std::env::var("LUX_PROXY_URL").ok();
-        if let Some(cached) = self.cached.as_ref()
+        let mut guard = cache.lock().await;
+        if let Some(cached) = guard.cached.as_ref()
             && cached.provider_url == provider_url
             && cached.proxy_url == proxy_url
         {
             return Ok(cached.client.clone());
         }
         let client = DanmakuProviderClient::new(&provider_url, proxy_url.as_deref())?;
-        self.cached = Some(CachedProvider {
+        guard.cached = Some(CachedProvider {
             provider_url,
             proxy_url,
             client: client.clone(),
@@ -86,6 +107,7 @@ impl DanmakuProviderClient {
         let builder = luxd::network::client_builder_from_env_or(proxy_url)
             .map_err(|_| DanmakuProviderError::InvalidProxy)?;
         let client = builder
+            .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
             .timeout(PROVIDER_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -379,7 +401,7 @@ fn retry_delay(response: Option<&reqwest::Response>, attempt: usize) -> Duration
 
 fn normalize_danmaku_payload(body: Vec<u8>) -> Result<Vec<u8>, DanmakuProviderError> {
     if validate_danmaku_xml(&body).is_ok() {
-        return Ok(body);
+        return enforce_rpc_xml_budget(body, MAX_RPC_XML_BYTES);
     }
     let trimmed = body
         .iter()
@@ -387,7 +409,7 @@ fn normalize_danmaku_payload(body: Vec<u8>) -> Result<Vec<u8>, DanmakuProviderEr
         .map(|index| &body[index..])
         .unwrap_or_default();
     if trimmed.starts_with(b"{")
-        && let Some(xml) = convert_dandanplay_json_to_xml(trimmed)
+        && let Some(xml) = convert_dandanplay_json_to_xml(trimmed, MAX_RPC_XML_BYTES)?
         && validate_danmaku_xml(&xml).is_ok()
     {
         return Ok(xml);
@@ -395,11 +417,60 @@ fn normalize_danmaku_payload(body: Vec<u8>) -> Result<Vec<u8>, DanmakuProviderEr
     Err(DanmakuProviderError::InvalidXml)
 }
 
-fn convert_dandanplay_json_to_xml(bytes: &[u8]) -> Option<Vec<u8>> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    let comments = value.get("comments")?.as_array()?;
+fn enforce_rpc_xml_budget(xml: Vec<u8>, max_bytes: usize) -> Result<Vec<u8>, DanmakuProviderError> {
+    if xml.len() <= max_bytes {
+        return Ok(xml);
+    }
+    if let Some(trimmed) = trim_danmaku_xml_to_budget(&xml, max_bytes)
+        && validate_danmaku_xml(&trimmed).is_ok()
+    {
+        return Ok(trimmed);
+    }
+    Err(DanmakuProviderError::ResponseTooLarge)
+}
+
+/// Safely trims trailing `<d ...>...</d>` nodes from an oversized Bilibili XML document so the
+/// result stays within `max_bytes` while remaining valid XML. Returns `None` if no complete `<d>`
+/// node fits (for example a single malformed or multi-megabyte comment node).
+fn trim_danmaku_xml_to_budget(xml: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    const CLOSING_ROOT: &str = "</i>";
+    const CLOSING_COMMENT: &str = "</d>";
+    let text = std::str::from_utf8(xml).ok()?;
+    let budget = max_bytes.checked_sub(CLOSING_ROOT.len())?;
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &text[..end];
+    let last_close = prefix.rfind(CLOSING_COMMENT)?;
+    let cut_end = last_close + CLOSING_COMMENT.len();
+    let kept = &text[..cut_end];
+    if !kept.contains("<d ") && !kept.contains("<d>") {
+        return None;
+    }
+    let mut out = String::with_capacity(cut_end + CLOSING_ROOT.len());
+    out.push_str(kept);
+    out.push_str(CLOSING_ROOT);
+    let bytes = out.into_bytes();
+    (bytes.len() <= max_bytes).then_some(bytes)
+}
+
+fn convert_dandanplay_json_to_xml(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, DanmakuProviderError> {
+    const CLOSING_ROOT: &str = "</i>";
+    let value: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    let Some(comments) = value.get("comments").and_then(Value::as_array) else {
+        return Ok(None);
+    };
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><i>");
+    let mut entry = String::new();
     let mut written = 0_usize;
+    let mut truncated_by_budget = false;
     for comment in comments {
         let Some(raw_p) = comment.get("p").and_then(Value::as_str).map(str::trim) else {
             continue;
@@ -411,21 +482,33 @@ fn convert_dandanplay_json_to_xml(bytes: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         let normalized_p = normalize_dandanplay_p_attribute(raw_p);
-        xml.push_str("<d p=\"");
-        push_xml_escaped(&mut xml, &normalized_p);
-        xml.push_str("\">");
-        push_xml_escaped(&mut xml, raw_m);
-        xml.push_str("</d>");
-        written += 1;
-        if xml.len() > MAX_PROVIDER_RESPONSE_BYTES {
-            return None;
+        entry.clear();
+        entry.push_str("<d p=\"");
+        push_xml_escaped(&mut entry, &normalized_p);
+        entry.push_str("\">");
+        push_xml_escaped(&mut entry, raw_m);
+        entry.push_str("</d>");
+        if xml
+            .len()
+            .saturating_add(entry.len())
+            .saturating_add(CLOSING_ROOT.len())
+            > max_bytes
+        {
+            truncated_by_budget = true;
+            break;
         }
+        xml.push_str(&entry);
+        written += 1;
     }
     if written == 0 {
-        return None;
+        return if truncated_by_budget {
+            Err(DanmakuProviderError::ResponseTooLarge)
+        } else {
+            Ok(None)
+        };
     }
-    xml.push_str("</i>");
-    Some(xml.into_bytes())
+    xml.push_str(CLOSING_ROOT);
+    Ok(Some(xml.into_bytes()))
 }
 
 fn normalize_dandanplay_p_attribute(raw: &str) -> String {
@@ -723,34 +806,152 @@ impl std::error::Error for DanmakuProviderError {}
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(stdin);
     let mut output = BufWriter::new(stdout);
-    let mut cache = ProviderCache::default();
+    let cache = Arc::new(Mutex::new(ProviderCache::default()));
+    let mut inflight: Vec<Pin<Box<dyn Future<Output = PluginResponse> + Send>>> = Vec::new();
+    let mut line_buf = Vec::with_capacity(4096);
 
-    while let Some(line) = lines.next_line().await? {
-        let request: PluginRequest = match serde_json::from_str(&line) {
-            Ok(request) => request,
-            Err(error) => {
-                let response = PluginResponse {
-                    id: String::new(),
-                    result: None,
-                    error: Some(PluginRpcError {
-                        code: "PLUGIN_INVALID_REQUEST".to_owned(),
-                        message: format!("invalid request: {error}"),
-                    }),
-                };
+    loop {
+        if inflight.len() >= MAX_INFLIGHT_REQUESTS {
+            let response = poll_next_ready(&mut inflight).await;
+            write_response(&mut output, response).await?;
+            continue;
+        }
+
+        tokio::select! {
+            response = poll_next_ready(&mut inflight), if !inflight.is_empty() => {
                 write_response(&mut output, response).await?;
-                continue;
             }
-        };
-        let should_shutdown = request.method == "plugin.shutdown";
-        let response = handle_request(&request, &mut cache).await;
-        write_response(&mut output, response).await?;
-        if should_shutdown {
-            break;
+            read_result = read_bounded_line(&mut reader, &mut line_buf, MAX_REQUEST_LINE_BYTES) => {
+                match read_result {
+                    Ok(0) => {
+                        while !inflight.is_empty() {
+                            let response = poll_next_ready(&mut inflight).await;
+                            write_response(&mut output, response).await?;
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        let line = match std::str::from_utf8(&line_buf) {
+                            Ok(text) => text.trim_end_matches(['\r', '\n']),
+                            Err(_) => {
+                                let response = PluginResponse {
+                                    id: String::new(),
+                                    result: None,
+                                    error: Some(PluginRpcError {
+                                        code: "PLUGIN_INVALID_REQUEST".to_owned(),
+                                        message: "request line is not valid UTF-8".to_owned(),
+                                    }),
+                                };
+                                write_response(&mut output, response).await?;
+                                continue;
+                            }
+                        };
+                        let request: PluginRequest = match serde_json::from_str(line) {
+                            Ok(request) => request,
+                            Err(error) => {
+                                let response = PluginResponse {
+                                    id: String::new(),
+                                    result: None,
+                                    error: Some(PluginRpcError {
+                                        code: "PLUGIN_INVALID_REQUEST".to_owned(),
+                                        message: format!("invalid request: {error}"),
+                                    }),
+                                };
+                                write_response(&mut output, response).await?;
+                                continue;
+                            }
+                        };
+                        if request.method == "plugin.shutdown" {
+                            while !inflight.is_empty() {
+                                let response = poll_next_ready(&mut inflight).await;
+                                write_response(&mut output, response).await?;
+                            }
+                            let response = result(&request, json!({"accepted": true}));
+                            write_response(&mut output, response).await?;
+                            break;
+                        }
+                        if matches!(
+                            request.method.as_str(),
+                            DANMAKU_MATCH_METHOD | DANMAKU_SEARCH_METHOD | DANMAKU_FETCH_METHOD
+                        ) {
+                            let cache = Arc::clone(&cache);
+                            inflight.push(Box::pin(async move {
+                                handle_request(request, cache).await
+                            }));
+                        } else {
+                            let response = handle_request(request, Arc::clone(&cache)).await;
+                            write_response(&mut output, response).await?;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        let response = PluginResponse {
+                            id: String::new(),
+                            result: None,
+                            error: Some(PluginRpcError {
+                                code: "PLUGIN_INVALID_REQUEST".to_owned(),
+                                message: "plugin request line exceeds maximum length".to_owned(),
+                            }),
+                        };
+                        write_response(&mut output, response).await?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
     }
     Ok(())
+}
+
+async fn poll_next_ready(
+    inflight: &mut Vec<Pin<Box<dyn Future<Output = PluginResponse> + Send>>>,
+) -> PluginResponse {
+    std::future::poll_fn(|cx: &mut Context<'_>| {
+        for index in 0..inflight.len() {
+            if let Poll::Ready(response) = inflight[index].as_mut().poll(cx) {
+                drop(inflight.swap_remove(index));
+                return Poll::Ready(response);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    output: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    output.clear();
+    let mut total = 0usize;
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consume = newline.map_or(available.len(), |pos| pos + 1);
+        total = total.saturating_add(consume);
+        if total > max_bytes {
+            exceeded = true;
+        } else {
+            output.extend_from_slice(&available[..consume]);
+        }
+        reader.consume(consume);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if exceeded {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request line exceeded maximum length",
+        ));
+    }
+    Ok(total)
 }
 
 async fn write_response(
@@ -767,10 +968,13 @@ async fn write_response(
     output.flush().await
 }
 
-async fn handle_request(request: &PluginRequest, cache: &mut ProviderCache) -> PluginResponse {
+async fn handle_request(
+    request: PluginRequest,
+    cache: Arc<Mutex<ProviderCache>>,
+) -> PluginResponse {
     match request.method.as_str() {
         "plugin.hello" => result(
-            request,
+            &request,
             json!({
                 "id": PLUGIN_ID,
                 "name": PLUGIN_NAME,
@@ -782,20 +986,26 @@ async fn handle_request(request: &PluginRequest, cache: &mut ProviderCache) -> P
         "plugin.health" => {
             let configured = provider_url().await.is_some();
             result(
-                request,
-                json!({"available": configured, "configured": configured}),
+                &request,
+                json!({
+                    "status": if configured { "ok" } else { "degraded" },
+                    "available": configured,
+                    "configured": configured
+                }),
             )
         }
         DANMAKU_MATCH_METHOD => {
             match serde_json::from_value::<DanmakuMatchRpcRequest>(request.params.clone()) {
-                Ok(params) => match match_danmaku(params, cache).await {
-                    Ok(value) => result(request, value),
-                    Err(error) => {
-                        error_response(request, provider_error_code(&error), &error_message(&error))
-                    }
+                Ok(params) => match run_with_rpc_budget(match_danmaku(params, &cache)).await {
+                    Ok(value) => result(&request, value),
+                    Err(error) => error_response(
+                        &request,
+                        provider_error_code(&error),
+                        &error_message(&error),
+                    ),
                 },
                 Err(_) => error_response(
-                    request,
+                    &request,
                     "PLUGIN_INVALID_REQUEST",
                     "danmaku match request is invalid",
                 ),
@@ -806,14 +1016,16 @@ async fn handle_request(request: &PluginRequest, cache: &mut ProviderCache) -> P
                 .ok()
                 .and_then(|params| params.validate().ok())
             {
-                Some(params) => match search_danmaku(params, cache).await {
-                    Ok(value) => result(request, value),
-                    Err(error) => {
-                        error_response(request, provider_error_code(&error), &error_message(&error))
-                    }
+                Some(params) => match run_with_rpc_budget(search_danmaku(params, &cache)).await {
+                    Ok(value) => result(&request, value),
+                    Err(error) => error_response(
+                        &request,
+                        provider_error_code(&error),
+                        &error_message(&error),
+                    ),
                 },
                 None => error_response(
-                    request,
+                    &request,
                     "PLUGIN_INVALID_REQUEST",
                     "danmaku search request is invalid",
                 ),
@@ -829,33 +1041,45 @@ async fn handle_request(request: &PluginRequest, cache: &mut ProviderCache) -> P
                         .as_deref()
                         .is_none_or(|provider| provider == PROVIDER_LABEL)
                 }) {
-                Some(params) => match fetch_danmaku(params, cache).await {
-                    Ok(value) => result(request, value),
-                    Err(error) => {
-                        error_response(request, provider_error_code(&error), &error_message(&error))
-                    }
+                Some(params) => match run_with_rpc_budget(fetch_danmaku(params, &cache)).await {
+                    Ok(value) => result(&request, value),
+                    Err(error) => error_response(
+                        &request,
+                        provider_error_code(&error),
+                        &error_message(&error),
+                    ),
                 },
                 None => error_response(
-                    request,
+                    &request,
                     "PLUGIN_INVALID_REQUEST",
                     "danmaku fetch request is invalid",
                 ),
             }
         }
-        "plugin.shutdown" => result(request, json!({"accepted": true})),
+        "plugin.shutdown" => result(&request, json!({"accepted": true})),
         _ => error_response(
-            request,
+            &request,
             "PLUGIN_UNSUPPORTED_METHOD",
             "unsupported plugin method",
         ),
     }
 }
 
+async fn run_with_rpc_budget<F>(future: F) -> Result<Value, DanmakuProviderError>
+where
+    F: Future<Output = Result<Value, DanmakuProviderError>>,
+{
+    match timeout(MAX_RPC_BUDGET, future).await {
+        Ok(result) => result,
+        Err(_) => Err(DanmakuProviderError::Unavailable),
+    }
+}
+
 async fn match_danmaku(
     request: DanmakuMatchRpcRequest,
-    cache: &mut ProviderCache,
+    cache: &Arc<Mutex<ProviderCache>>,
 ) -> Result<Value, DanmakuProviderError> {
-    let provider = cache.get_or_build().await?;
+    let provider = ProviderCache::get_or_build(cache).await?;
     let mut candidate_file_names = Vec::with_capacity(1 + request.alternate_file_names.len());
     candidate_file_names.push(request.file_name);
     candidate_file_names.extend(request.alternate_file_names);
@@ -891,9 +1115,7 @@ async fn match_danmaku(
         return serde_json::to_value(result).map_err(|_| DanmakuProviderError::InvalidResponse);
     };
     let xml = provider.fetch_episode_xml(&matched.episode_id).await?;
-    if xml.len() > MAX_RPC_XML_BYTES {
-        return Err(DanmakuProviderError::ResponseTooLarge);
-    }
+    let xml = enforce_rpc_xml_budget(xml, MAX_RPC_XML_BYTES)?;
     serde_json::to_value(DanmakuMatchRpcResult {
         status: DanmakuMatchStatus::Matched,
         provider: Some(PROVIDER_LABEL.to_owned()),
@@ -906,9 +1128,9 @@ async fn match_danmaku(
 
 async fn search_danmaku(
     request: DanmakuSearchRpcRequest,
-    cache: &mut ProviderCache,
+    cache: &Arc<Mutex<ProviderCache>>,
 ) -> Result<Value, DanmakuProviderError> {
-    let provider = cache.get_or_build().await?;
+    let provider = ProviderCache::get_or_build(cache).await?;
     let result = provider
         .search_episodes(&request.query, request.limit as usize)
         .await?;
@@ -917,13 +1139,11 @@ async fn search_danmaku(
 
 async fn fetch_danmaku(
     request: DanmakuFetchRpcRequest,
-    cache: &mut ProviderCache,
+    cache: &Arc<Mutex<ProviderCache>>,
 ) -> Result<Value, DanmakuProviderError> {
-    let provider = cache.get_or_build().await?;
+    let provider = ProviderCache::get_or_build(cache).await?;
     let xml = provider.fetch_episode_xml(&request.episode_id).await?;
-    if xml.len() > MAX_RPC_XML_BYTES {
-        return Err(DanmakuProviderError::ResponseTooLarge);
-    }
+    let xml = enforce_rpc_xml_budget(xml, MAX_RPC_XML_BYTES)?;
     serde_json::to_value(DanmakuFetchResult {
         xml_base64: BASE64.encode(xml),
     })
@@ -1095,5 +1315,31 @@ mod tests {
         assert!(text.contains(r#"p="12.5,1,25,16777215,0,0,1001,0""#));
         assert!(text.contains("hello &lt;world&gt; &amp; friends"));
         assert!(text.contains(">ok<"));
+    }
+
+    #[test]
+    fn enforces_2_5_mib_rpc_xml_budget_with_safe_comment_trimming() {
+        let mut big = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><i>");
+        let comment = "<d p=\"1,1,25,16777215,0,0,0,0\">hello danmaku comment</d>";
+        while big.len() <= MAX_RPC_XML_BYTES + 10_000 {
+            big.push_str(comment);
+        }
+        big.push_str("</i>");
+        let trimmed = enforce_rpc_xml_budget(big.into_bytes(), MAX_RPC_XML_BYTES)
+            .expect("oversized multi-comment XML should trim cleanly");
+        assert!(trimmed.len() <= MAX_RPC_XML_BYTES);
+        assert!(validate_danmaku_xml(&trimmed).is_ok());
+        // Base64 + JSON envelope stays strictly below the host's 4 MiB line cap.
+        let encoded_len = BASE64.encode(&trimmed).len();
+        assert!(encoded_len + 1024 < 4 * 1024 * 1024);
+
+        let single_giant = format!(
+            "<i><d p=\"1,1,25,16777215,0,0,0,0\">{}</d></i>",
+            "x".repeat(MAX_RPC_XML_BYTES + 1024)
+        );
+        assert_eq!(
+            enforce_rpc_xml_budget(single_giant.into_bytes(), MAX_RPC_XML_BYTES),
+            Err(DanmakuProviderError::ResponseTooLarge)
+        );
     }
 }
