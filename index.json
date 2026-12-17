@@ -8,7 +8,7 @@
       "name": "弹幕匹配",
       "description": "匹配本地视频并获取 Bilibili 标准弹幕 XML，支持手动搜索并选择分集。",
       "category": "MEDIA",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -21,14 +21,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.danmaku/org.lux.danmaku-0.1.6-linux-aarch64.zip",
-          "sha256": "7b4e721b6c731098aa46ab70d582012b0e3a7248c94c2f794a87afb3afb108ba"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.danmaku/org.lux.danmaku-0.1.7-linux-aarch64.zip",
+          "sha256": "df73e5cbe7a02a6e89f688fb98413d68b0389773185caa65c800f934cad39df2"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.danmaku/org.lux.danmaku-0.1.6-linux-x86_64.zip",
-          "sha256": "ccb7166581bd60d91ae0d7a710ed8c1bc60f530338dc6e60bdb59a4870f8f7d3"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.danmaku/org.lux.danmaku-0.1.7-linux-x86_64.zip",
+          "sha256": "4f203dd7ae3499e7f2f291a3f568bd2868a27e7027747573de1760d6da2d2d9c"
         }
       ]
     },
@@ -126,7 +126,7 @@
       "name": "IP归属地查询增强",
       "description": "通过 Hiofd 查询公网 IP 的归属地信息。",
       "category": "NETWORK",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -137,14 +137,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.ip-hiofd/org.lux.ip-hiofd-0.1.0-linux-aarch64.zip",
-          "sha256": "ecb4301aa13251c10525d7bbb7d128a960579256a9d1cab1da2b8bad424948dc"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.ip-hiofd/org.lux.ip-hiofd-0.1.1-linux-aarch64.zip",
+          "sha256": "903da5ade4ec82728e5dc60d45c3e31cff39dfd13ed97158410c858b2f4970cd"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.ip-hiofd/org.lux.ip-hiofd-0.1.0-linux-x86_64.zip",
-          "sha256": "7663009f5a66531604bcd478e9b617420621084d28e2278884121f01e97fcbeb"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.ip-hiofd/org.lux.ip-hiofd-0.1.1-linux-x86_64.zip",
+          "sha256": "c79fcd6a6aa47e12482c11e85fd1708ba6dabfb88f39dbb3889585d09b412e1d"
         }
       ]
     },
@@ -153,7 +153,7 @@
       "name": "统一登录背景",
       "description": "在必应每日图片、TMDb 日榜横幅与单张自定义图片之间选择 Lux 登录页背景。",
       "category": "UTILITY",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -164,14 +164,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.login-background/org.lux.login-background-0.1.1-linux-aarch64.zip",
-          "sha256": "35ae7fcf0b5eef98cbcc3d403bffb61a8199d060288064271f90ed45b7b96dea"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.login-background/org.lux.login-background-0.1.2-linux-aarch64.zip",
+          "sha256": "183e8868af302d23ff06187e98389dc7fa276bad8bb06b0929b1b5f6750e80d6"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.login-background/org.lux.login-background-0.1.1-linux-x86_64.zip",
-          "sha256": "320d22e0b367b0ef62c01d56b869bc0e3f929fe06df3482b6b0b180de6866945"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.login-background/org.lux.login-background-0.1.2-linux-x86_64.zip",
+          "sha256": "914df8cd864f02359cba6cfec79414031ae81764e35538502578b32f0c8ff571"
         }
       ]
     },
@@ -180,7 +180,7 @@
       "name": "Bark 推送",
       "description": "通过 Bark App 把 Lux 通知推送到 iPhone",
       "category": "NOTIFICATION",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -191,14 +191,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.bark/org.lux.notifier.bark-0.1.1-linux-aarch64.zip",
-          "sha256": "968e4cf47974906598d36b02725db23c355bad503363b0d331cf463d89b2f46c"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.bark/org.lux.notifier.bark-0.1.2-linux-aarch64.zip",
+          "sha256": "ee151d1b046bfea6b2ad2d9b255036078c9c6efb14cb8a006bdff5029dc605f0"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.bark/org.lux.notifier.bark-0.1.1-linux-x86_64.zip",
-          "sha256": "9e13626a3200a4714689c92a8697dfaad4fa172bb8b4a5a38f1ffefad9458f49"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.bark/org.lux.notifier.bark-0.1.2-linux-x86_64.zip",
+          "sha256": "502608c60f71e91347cdf9fceba926277da0c712a4127ca98627bcf424e9d36b"
         }
       ]
     },
@@ -207,7 +207,7 @@
       "name": "SMTP 邮件通知",
       "description": "通过 SMTP 服务器发送纯文本邮件通知",
       "category": "NOTIFICATION",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -218,14 +218,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.email/org.lux.notifier.email-0.1.1-linux-aarch64.zip",
-          "sha256": "e36d05e20cf61c2c9ba996a78bb0ab9a026da8c572fab468206d87c3e7f14fc1"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.email/org.lux.notifier.email-0.1.2-linux-aarch64.zip",
+          "sha256": "9ffe455418ec802acd0376b2fe2226dfef1d2f15810f5ce7f83b4aea4e7a60bb"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.email/org.lux.notifier.email-0.1.1-linux-x86_64.zip",
-          "sha256": "ce03ef6cfeb4082b9674f1b3953c92cbe9c136751e520c7a0d8e8b623ae89f40"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.email/org.lux.notifier.email-0.1.2-linux-x86_64.zip",
+          "sha256": "c14c4e5fa019e06876792a75fe23fcdd08138e7de103b4c1d91e4ae63542da1a"
         }
       ]
     },
@@ -234,7 +234,7 @@
       "name": "飞书 / Lark 通知",
       "description": "通过飞书或 Lark 自定义机器人 Webhook 发送 Lux 通知",
       "category": "NOTIFICATION",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -245,14 +245,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.feishu/org.lux.notifier.feishu-0.1.1-linux-aarch64.zip",
-          "sha256": "bc2ddb288d74273271cb3244c513c1d9b42ed11fef2662e9463ab7c9a9873b52"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.feishu/org.lux.notifier.feishu-0.1.2-linux-aarch64.zip",
+          "sha256": "0c49973c4e55a6ac879995a1d707cabae52f8ebfbc6f718709d173060b88528c"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.feishu/org.lux.notifier.feishu-0.1.1-linux-x86_64.zip",
-          "sha256": "6b50268248e45905a41e3550b80f15083cfa18ef2c05fc7e4d424ff83a856d9f"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.feishu/org.lux.notifier.feishu-0.1.2-linux-x86_64.zip",
+          "sha256": "bee4b7bc6257be6d2a9353aaa21339c2a256d2dc87870e6e47cc1da7a3c9cf13"
         }
       ]
     },
@@ -261,7 +261,7 @@
       "name": "企业微信应用通知",
       "description": "通过企业微信自建应用发送文本通知",
       "category": "NOTIFICATION",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -272,14 +272,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.wecom-app/org.lux.notifier.wecom-app-0.1.1-linux-aarch64.zip",
-          "sha256": "b27ecb8c1b77e7463f50eb17c340d85f025af174a83570fcebef87ff8d65faf2"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.wecom-app/org.lux.notifier.wecom-app-0.1.2-linux-aarch64.zip",
+          "sha256": "77b77c2bd3d0ca02ce7738293cd07d9c729b02f2c5ef212395adf058f8dfbcfa"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.wecom-app/org.lux.notifier.wecom-app-0.1.1-linux-x86_64.zip",
-          "sha256": "dec1520f94b4e1919e41f89fb268b455aa8d17c7d7fed7da1f99bebcec414a5a"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.wecom-app/org.lux.notifier.wecom-app-0.1.2-linux-x86_64.zip",
+          "sha256": "c6c98346605f24e08249e7d2f9864ead377488876ec1cf481a912c5bf2228938"
         }
       ]
     },
@@ -288,7 +288,7 @@
       "name": "ip138 IP归属地查询",
       "description": "通过 ipshudi.com 查询公网 IP 的归属地信息。",
       "category": "NETWORK",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -299,14 +299,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.qoo-ip138/org.lux.qoo-ip138-0.1.0-linux-aarch64.zip",
-          "sha256": "8d7fc2c6910cc74010da781d129c3d98f7f659845e2f9178c7ab2d3e2b3bba32"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.qoo-ip138/org.lux.qoo-ip138-0.1.1-linux-aarch64.zip",
+          "sha256": "9b85a2717c136d996847494771d185f269552018dd2f580dad4efb2c973af83b"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.qoo-ip138/org.lux.qoo-ip138-0.1.0-linux-x86_64.zip",
-          "sha256": "33adea2f205d0a0fc9e52cfc4dfa8bbdf9a79fe6af555253b831edd5110c3a1d"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.qoo-ip138/org.lux.qoo-ip138-0.1.1-linux-x86_64.zip",
+          "sha256": "733d68563488af649d4f7a8787d334e2f327e63d0aef2b2cd21deaf30cfad27c"
         }
       ]
     },
@@ -344,7 +344,7 @@
       "name": "TheIntroDB 片头片尾章节源",
       "description": "从 TheIntroDB 查询已标注的片头和片尾，并保存为 Lux 特殊章节；不读取视频、不运行 ffmpeg。",
       "category": "MEDIA",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -355,14 +355,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.theintrodb-chapter-source/org.lux.theintrodb-chapter-source-0.1.3-linux-aarch64.zip",
-          "sha256": "08619ec5f394b1d62eaea04bb4611025ff3ee3fc135f6a5248fe5ccdf8b943e0"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.theintrodb-chapter-source/org.lux.theintrodb-chapter-source-0.1.4-linux-aarch64.zip",
+          "sha256": "749d5455d944a46f57c59aebe3a8459b9b28f58a9a747652f58da97d6745b003"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.theintrodb-chapter-source/org.lux.theintrodb-chapter-source-0.1.3-linux-x86_64.zip",
-          "sha256": "19794ee004cb2e5d22a88b4ac728b90b01a460cab29b93ade4412712b65841b9"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.theintrodb-chapter-source/org.lux.theintrodb-chapter-source-0.1.4-linux-x86_64.zip",
+          "sha256": "9f0ee7a695adeec12481dc1bb4bfbb308718b5e699465f0dbafba7df2f477a1a"
         }
       ]
     },
@@ -437,7 +437,7 @@
       "name": "Webhook 通知器",
       "description": "将 Lux 核心生成的统一通知内容发送到 HTTP(S) Webhook。",
       "category": "NOTIFICATION",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -448,14 +448,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.webhook/org.lux.webhook-0.1.5-linux-aarch64.zip",
-          "sha256": "ca68943c9f444a3242b75bfc200f3aa09455eba7dcafcafe2a09a4364f53cd41"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.webhook/org.lux.webhook-0.1.6-linux-aarch64.zip",
+          "sha256": "66a6d368bce2c971840369a1068385799cfbdbfea10b0330dccfa60a92067be4"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.webhook/org.lux.webhook-0.1.5-linux-x86_64.zip",
-          "sha256": "47dcedbc1a5613673ffecd46dd51bde0f9328401a22d5f7af08cfdce7dae7985"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.webhook/org.lux.webhook-0.1.6-linux-x86_64.zip",
+          "sha256": "87b5e92c045ea64ee5b3dc8bfe3814a6110dcf2a4879635a307cc15442d03750"
         }
       ]
     }
