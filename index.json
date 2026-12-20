@@ -342,9 +342,9 @@
     {
       "id": "org.lux.theintrodb-chapter-source",
       "name": "在线片头片尾章节源（IntroDB + TheIntroDB）",
-      "description": "从 IntroDB 与 TheIntroDB 双在线数据源查询已标注的片头和片尾，按字段自动补齐合并并保存为 Lux 特殊章节；不读取视频、不运行 ffmpeg。",
+      "description": "从 IntroDB（支持每日开源离线包零限流查询）与 TheIntroDB v4 双数据源查询已标注的片头和片尾，按字段自动补齐合并并保存为 Lux 特殊章节；不读取视频、不运行 ffmpeg。",
       "category": "MEDIA",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
@@ -355,14 +355,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.theintrodb-chapter-source/org.lux.theintrodb-chapter-source-0.1.5-linux-aarch64.zip",
-          "sha256": "c1edc23bffdb76d235f35881b885c27812352a545b8ba5cb8a90976236ccd73e"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.theintrodb-chapter-source/org.lux.theintrodb-chapter-source-0.1.6-linux-aarch64.zip",
+          "sha256": "e8b9ca92a480951c0bd676d584235097d32a8e07b5a148fa1c2f04f73005aa78"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.theintrodb-chapter-source/org.lux.theintrodb-chapter-source-0.1.5-linux-x86_64.zip",
-          "sha256": "00af2789ac45c8745085db2fb8f2e89f322457ab2cb06bc6ca94d13ae5c441a2"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.theintrodb-chapter-source/org.lux.theintrodb-chapter-source-0.1.6-linux-x86_64.zip",
+          "sha256": "dcb6ea62c4c180bee81b99eb40351ae8eadbf229b4deed9182c42b37b550829d"
         }
       ]
     },
