@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "id": "org.lux.theintrodb-chapter-source",
   "name": "在线片头片尾章节源（IntroDB + TheIntroDB）",
-  "description": "从 IntroDB 与 TheIntroDB 双在线数据源查询已标注的片头和片尾，按字段自动补齐合并并保存为 Lux 特殊章节；不读取视频、不运行 ffmpeg。",
+  "description": "从 IntroDB（支持每日开源离线包零限流查询）与 TheIntroDB v4 双数据源查询已标注的片头和片尾，按字段自动补齐合并并保存为 Lux 特殊章节；不读取视频、不运行 ffmpeg。",
   "version": "__VERSION__",
   "apiVersion": 1,
   "runtime": {"kind": "process", "entrypoint": "__ENTRYPOINT__"},
@@ -18,14 +18,15 @@
     {"key": "creditsWindowSeconds", "label": "片尾窗口秒数", "type": "number", "required": true, "defaultValue": 180, "minimum": 15, "maximum": 600, "description": "为兼容章节任务配置保留，在线查询不使用此窗口。"},
     {"key": "matchThreshold", "label": "匹配阈值", "type": "number", "required": true, "defaultValue": 80, "minimum": 1, "maximum": 100, "description": "在线数据视为已确认结果，宿主仍保留统一结果校验。"},
     {"key": "schedule", "label": "执行计划", "type": "text", "required": true, "defaultValue": "0 5 * * *"},
-    {"key": "enableIntrodb", "label": "启用 IntroDB 数据源", "type": "toggle", "defaultValue": true, "description": "使用 IMDb ID 查询 api.introdb.app 的片头/片尾数据。"},
-    {"key": "enableTheintrodb", "label": "启用 TheIntroDB 数据源", "type": "toggle", "defaultValue": true, "description": "使用 TMDb/TVDb/IMDb ID 查询 api.theintrodb.org 的片头/片尾数据。"},
-    {"key": "sourceOrder", "label": "数据源优先顺序", "type": "select", "required": true, "defaultValue": "introdb_first", "options": [{"value": "introdb_first", "label": "优先 IntroDB（缺失由 TheIntroDB 补齐）"}, {"value": "theintrodb_first", "label": "优先 TheIntroDB（缺失由 IntroDB 补齐）"}], "description": "首源若已完整命中本次启用的片头/片尾标记则跳过次源，缺失字段自动由次源补齐。"},
-    {"key": "apiKey", "label": "TheIntroDB API Key", "type": "password", "required": false, "sensitive": true, "description": "可选。公开接口通常可直接查询；如服务端要求配额认证，可在此填写。"},
+    {"key": "enableIntrodb", "label": "启用 IntroDB 数据源", "type": "toggle", "defaultValue": true, "description": "使用 IMDb ID 查询 IntroDB 的片头/片尾数据（默认优先使用本地每日离线包，失败时自动回退到 api.introdb.app）。"},
+    {"key": "enableIntrodbOfflineDump", "label": "启用 IntroDB 每日离线数据包", "type": "toggle", "defaultValue": true, "description": "每天从 data.introdb.app 同步一次压缩离线数据包（约 1.7MB，带 SHA-256 校验）到内存与本地缓存，零配额、毫秒级命中 IntroDB 数据；同步失败时自动回退在线接口。"},
+    {"key": "enableTheintrodb", "label": "启用 TheIntroDB 数据源", "type": "toggle", "defaultValue": true, "description": "使用 TVDb/TMDb/IMDb ID 查询 api.theintrodb.org v4 接口的片头/片尾数据。"},
+    {"key": "sourceOrder", "label": "数据源优先顺序", "type": "select", "required": true, "defaultValue": "introdb_first", "options": [{"value": "introdb_first", "label": "优先 IntroDB（缺失由 TheIntroDB 补齐）"}, {"value": "theintrodb_first", "label": "优先 TheIntroDB（缺失由 IntroDB 补齐）"}], "description": "首源若已完整命中本次启用的片头/片尾标记（或已确认无片头/无片尾）则跳过次源，缺失字段自动由次源补齐。"},
+    {"key": "apiKey", "label": "TheIntroDB API Key", "type": "password", "required": false, "sensitive": true, "description": "可选。配置后 TheIntroDB v4 每日配额提升至 100,000 次且自动提高请求速率。"},
     {"key": "enableIntro", "label": "写入片头章节", "type": "toggle", "defaultValue": true},
     {"key": "enableCredits", "label": "写入片尾章节", "type": "toggle", "defaultValue": true},
-    {"key": "fallbackProviderIds", "label": "启用 TheIntroDB 备用外部 ID 回退查询", "type": "toggle", "defaultValue": false, "description": "默认仅按最高优先级外部 ID（TMDb > TVDb > IMDb）查询 TheIntroDB，避免 404 时重复查询触发 429 限流。"}
+    {"key": "fallbackProviderIds", "label": "启用 TheIntroDB 备用外部 ID 回退查询", "type": "toggle", "defaultValue": false, "description": "默认仅按最高优先级外部 ID（TVDb > TMDb > IMDb）查询 TheIntroDB v4，避免 404 时重复查询消耗配额。"}
   ],
-  "permissions": {"network": ["api.introdb.app", "api.theintrodb.org"], "filesystem": []},
+  "permissions": {"network": ["api.introdb.app", "data.introdb.app", "api.theintrodb.org"], "filesystem": []},
   "files": []
 }

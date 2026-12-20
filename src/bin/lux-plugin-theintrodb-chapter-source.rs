@@ -1,16 +1,25 @@
-use std::{collections::HashMap, env, io, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    io::{self, BufRead, Read},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
+use flate2::read::GzDecoder;
 use luxd::{
     application::plugin_protocol::{
         CHAPTER_LOOKUP_CAPABILITY, CHAPTER_LOOKUP_METHOD, ChapterDetectMarkerType,
-        ChapterDetectRpcMarker, ChapterLookupRpcEpisode, ChapterLookupRpcRequest,
-        ChapterLookupRpcResult, PluginRequest, PluginResponse, PluginRpcError,
+        ChapterDetectRpcMarker, ChapterLookupRpcEpisode, ChapterLookupRpcRequest, PluginRequest,
+        PluginResponse, PluginRpcError,
     },
     network::client_builder_from_env,
 };
 use reqwest::{Client, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     fs,
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -20,14 +29,22 @@ use tokio::{
 const PLUGIN_ID: &str = "org.lux.theintrodb-chapter-source";
 const PLUGIN_NAME: &str = "在线片头片尾章节源（IntroDB + TheIntroDB）";
 const INTRODB_API_BASE: &str = "https://api.introdb.app/segments";
-const THEINTRODB_API_BASE: &str = "https://api.theintrodb.org/v3/media";
+const INTRODB_EXPORT_BASE: &str = "https://data.introdb.app/latest";
+const THEINTRODB_API_BASE: &str = "https://api.theintrodb.org/v4/media";
 const MAX_EPISODES: usize = 64;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_EXPORT_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_EXPORT_GZIP_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EXPORT_CSV_BYTES: usize = 128 * 1024 * 1024;
 const MAX_MEDIA_MILLISECONDS: i64 = 3_600_000_000;
 const MIN_INTRO_DURATION_MS: i64 = 2_000;
 const MAX_CONFIG_BYTES: usize = 32 * 1024;
 const INTRODB_MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(150);
 const THEINTRODB_MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(350);
+const THEINTRODB_AUTH_MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(120);
+const INTRODB_EXPORT_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const INTRODB_EXPORT_FAILURE_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+const INTRODB_EXPORT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RETRIES: usize = 2;
@@ -41,6 +58,21 @@ const MIN_RATE_LIMIT_COOLDOWN_SECS: u64 = 60;
 const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 60 * 60;
 const MAX_RATE_LIMIT_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
 const TICKS_PER_MILLISECOND: i64 = 10_000;
+const INTRODB_EXPORT_MANIFEST_FILE: &str = "manifest.json";
+const INTRODB_EXPORT_SEGMENTS_FILE: &str = "segments.csv.gz";
+const INTRODB_EXPORT_SEGMENTLESS_FILE: &str = "segmentless.csv.gz";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LookupRpcResponse {
+    markers: Vec<ChapterDetectRpcMarker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failed_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unprocessed_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rate_limited_retry_after_seconds: Option<i64>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SourceKind {
@@ -79,7 +111,11 @@ impl SourceRuntime {
             self.rate_limited_until = None;
             return None;
         }
-        Some(until.saturating_duration_since(now).as_secs().max(1))
+        let remaining = until.saturating_duration_since(now);
+        let secs = remaining
+            .as_secs()
+            .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+        Some(secs.max(1))
     }
 
     fn mark_rate_limited(&mut self, retry_after_secs: Option<u64>) -> u64 {
@@ -94,6 +130,7 @@ impl SourceRuntime {
 struct RuntimeState {
     client: Option<Client>,
     introdb: SourceRuntime,
+    introdb_offline: IntroDbOfflineStore,
     theintrodb: SourceRuntime,
     base_retry_delay: Duration,
 }
@@ -103,6 +140,10 @@ impl Default for RuntimeState {
         Self {
             client: None,
             introdb: SourceRuntime::new(INTRODB_API_BASE, INTRODB_MIN_REQUEST_INTERVAL),
+            introdb_offline: IntroDbOfflineStore::new(
+                INTRODB_EXPORT_BASE,
+                default_offline_cache_dir(),
+            ),
             theintrodb: SourceRuntime::new(THEINTRODB_API_BASE, THEINTRODB_MIN_REQUEST_INTERVAL),
             base_retry_delay: Duration::from_secs(1),
         }
@@ -126,12 +167,585 @@ impl RuntimeState {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("lux-chapter-source/0.3")
+            .user_agent("lux-chapter-source/0.4")
             .build()
             .map_err(|_| upstream_error("failed to build HTTP client"))?;
         self.client = Some(client.clone());
         Ok(client)
     }
+}
+
+fn default_offline_cache_dir() -> Option<PathBuf> {
+    env::var_os("LUX_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|dir| PathBuf::from(dir).join("plugin-cache").join(PLUGIN_ID))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct IntroDbExportManifest {
+    schema_version: u32,
+    #[serde(default)]
+    files: HashMap<String, IntroDbExportFileMeta>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct IntroDbExportFileMeta {
+    sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RankedSegment {
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    confidence_bp: u32,
+    submission_count: u32,
+}
+
+impl RankedSegment {
+    fn better_than(self, other: Self) -> bool {
+        (self.confidence_bp, self.submission_count) > (other.confidence_bp, other.submission_count)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OfflineEpisodeEntry {
+    intro: Option<RankedSegment>,
+    credits: Option<RankedSegment>,
+    no_intro: bool,
+    no_credits: bool,
+}
+
+impl OfflineEpisodeEntry {
+    fn to_media_response(self) -> MediaResponse {
+        let mut response = MediaResponse {
+            intro: Vec::new(),
+            credits: Vec::new(),
+            no_intro: self.no_intro,
+            no_credits: self.no_credits,
+        };
+        if let Some(intro) = self.intro {
+            response.intro.push(SegmentTimestamp {
+                start_ms: intro.start_ms,
+                end_ms: intro.end_ms,
+            });
+        }
+        if let Some(credits) = self.credits {
+            response.credits.push(SegmentTimestamp {
+                start_ms: credits.start_ms,
+                end_ms: credits.end_ms,
+            });
+        }
+        response
+    }
+}
+
+#[derive(Default)]
+struct IntroDbOfflineIndex {
+    shows: HashMap<String, HashMap<(u16, u16), OfflineEpisodeEntry>>,
+}
+
+impl IntroDbOfflineIndex {
+    fn lookup(&self, imdb_id: &str, season: i64, episode: i64) -> Option<MediaResponse> {
+        let season = u16::try_from(season).ok()?;
+        let episode = u16::try_from(episode).ok()?;
+        self.shows
+            .get(imdb_id)?
+            .get(&(season, episode))
+            .map(|entry| entry.to_media_response())
+    }
+}
+
+struct IntroDbOfflineStore {
+    export_base: String,
+    cache_dir: Option<PathBuf>,
+    index: Option<Arc<IntroDbOfflineIndex>>,
+    manifest_signature: Option<(String, Option<String>)>,
+    last_checked: Option<tokio::time::Instant>,
+    next_retry: Option<tokio::time::Instant>,
+}
+
+impl IntroDbOfflineStore {
+    fn new(export_base: &str, cache_dir: Option<PathBuf>) -> Self {
+        Self {
+            export_base: export_base.trim_end_matches('/').to_owned(),
+            cache_dir,
+            index: None,
+            manifest_signature: None,
+            last_checked: None,
+            next_retry: None,
+        }
+    }
+
+    async fn ensure_index(
+        &mut self,
+        client: &Client,
+        budget: Duration,
+    ) -> Option<Arc<IntroDbOfflineIndex>> {
+        if self.index.is_some()
+            && self
+                .last_checked
+                .is_some_and(|checked| checked.elapsed() < INTRODB_EXPORT_REFRESH_INTERVAL)
+        {
+            return self.index.clone();
+        }
+        if self
+            .next_retry
+            .is_some_and(|retry_at| tokio::time::Instant::now() < retry_at)
+        {
+            return self.index.clone();
+        }
+
+        if self.index.is_none()
+            && let Some(cache_dir) = self.cache_dir.clone()
+            && let Some((index, signature, is_fresh)) = load_offline_cache(&cache_dir).await
+        {
+            self.index = Some(Arc::new(index));
+            self.manifest_signature = Some(signature);
+            if is_fresh {
+                self.last_checked = Some(tokio::time::Instant::now());
+                return self.index.clone();
+            }
+        }
+
+        if self.export_base.is_empty() || budget < Duration::from_secs(2) {
+            return self.index.clone();
+        }
+
+        let download_budget = budget.min(INTRODB_EXPORT_DOWNLOAD_TIMEOUT);
+        match self.refresh_from_remote(client, download_budget).await {
+            Ok(()) => {
+                self.last_checked = Some(tokio::time::Instant::now());
+                self.next_retry = None;
+            }
+            Err(()) => {
+                self.next_retry =
+                    Some(tokio::time::Instant::now() + INTRODB_EXPORT_FAILURE_COOLDOWN);
+            }
+        }
+        self.index.clone()
+    }
+
+    async fn refresh_from_remote(&mut self, client: &Client, budget: Duration) -> Result<(), ()> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let manifest_url = format!("{}/{INTRODB_EXPORT_MANIFEST_FILE}", self.export_base);
+        let manifest_bytes = fetch_export_bytes(
+            client,
+            &manifest_url,
+            MAX_EXPORT_MANIFEST_BYTES,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await?;
+        let manifest = parse_export_manifest(&manifest_bytes)?;
+        let (segments_sha, segmentless_sha) = manifest_signature(&manifest)?;
+        let signature = (segments_sha.clone(), segmentless_sha.clone());
+
+        if self.index.is_some() && self.manifest_signature.as_ref() == Some(&signature) {
+            if let Some(cache_dir) = self.cache_dir.as_deref() {
+                let _ = write_file_atomic(
+                    &cache_dir.join(INTRODB_EXPORT_MANIFEST_FILE),
+                    &manifest_bytes,
+                )
+                .await;
+            }
+            return Ok(());
+        }
+
+        let segments_url = format!("{}/{INTRODB_EXPORT_SEGMENTS_FILE}", self.export_base);
+        let segments_gz = fetch_export_bytes(
+            client,
+            &segments_url,
+            MAX_EXPORT_GZIP_BYTES,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await?;
+        if sha256_hex(&segments_gz) != segments_sha {
+            return Err(());
+        }
+
+        let segmentless_gz = if let Some(expected_sha) = segmentless_sha.as_deref() {
+            let segmentless_url = format!("{}/{INTRODB_EXPORT_SEGMENTLESS_FILE}", self.export_base);
+            let bytes = fetch_export_bytes(
+                client,
+                &segmentless_url,
+                MAX_EXPORT_GZIP_BYTES,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await?;
+            if sha256_hex(&bytes) != expected_sha {
+                return Err(());
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+
+        let segments_for_parse = segments_gz.clone();
+        let segmentless_for_parse = segmentless_gz.clone();
+        let index = tokio::task::spawn_blocking(move || {
+            parse_introdb_offline_index(&segments_for_parse, segmentless_for_parse.as_deref())
+        })
+        .await
+        .map_err(|_| ())??;
+
+        if let Some(cache_dir) = self.cache_dir.as_deref() {
+            let _ = persist_offline_cache(
+                cache_dir,
+                &manifest_bytes,
+                &segments_gz,
+                segmentless_gz.as_deref(),
+            )
+            .await;
+        }
+
+        self.index = Some(Arc::new(index));
+        self.manifest_signature = Some(signature);
+        Ok(())
+    }
+}
+
+async fn fetch_export_bytes(
+    client: &Client,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, ()> {
+    if timeout.is_zero() {
+        return Err(());
+    }
+    let parsed = Url::parse(url).map_err(|_| ())?;
+    let response = client
+        .get(parsed)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if !response.status().is_success() {
+        return Err(());
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(());
+    }
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn parse_export_manifest(bytes: &[u8]) -> Result<IntroDbExportManifest, ()> {
+    let manifest: IntroDbExportManifest = serde_json::from_slice(bytes).map_err(|_| ())?;
+    if manifest.schema_version != 1 {
+        return Err(());
+    }
+    Ok(manifest)
+}
+
+fn manifest_signature(manifest: &IntroDbExportManifest) -> Result<(String, Option<String>), ()> {
+    let segments = manifest
+        .files
+        .get(INTRODB_EXPORT_SEGMENTS_FILE)
+        .ok_or(())?
+        .sha256
+        .trim()
+        .to_ascii_lowercase();
+    if segments.len() != 64 || !segments.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    let segmentless = manifest
+        .files
+        .get(INTRODB_EXPORT_SEGMENTLESS_FILE)
+        .map(|meta| meta.sha256.trim().to_ascii_lowercase())
+        .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok((segments, segmentless))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+async fn load_offline_cache(
+    cache_dir: &Path,
+) -> Option<(IntroDbOfflineIndex, (String, Option<String>), bool)> {
+    let manifest_path = cache_dir.join(INTRODB_EXPORT_MANIFEST_FILE);
+    let manifest_bytes = fs::read(&manifest_path).await.ok()?;
+    if manifest_bytes.len() > MAX_EXPORT_MANIFEST_BYTES {
+        return None;
+    }
+    let manifest = parse_export_manifest(&manifest_bytes).ok()?;
+    let signature = manifest_signature(&manifest).ok()?;
+    let segments_gz = fs::read(cache_dir.join(INTRODB_EXPORT_SEGMENTS_FILE))
+        .await
+        .ok()?;
+    if segments_gz.len() > MAX_EXPORT_GZIP_BYTES || sha256_hex(&segments_gz) != signature.0 {
+        return None;
+    }
+    let segmentless_gz = match signature.1.as_deref() {
+        Some(expected_sha) => {
+            let bytes = fs::read(cache_dir.join(INTRODB_EXPORT_SEGMENTLESS_FILE))
+                .await
+                .ok()?;
+            if bytes.len() > MAX_EXPORT_GZIP_BYTES || sha256_hex(&bytes) != expected_sha {
+                return None;
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
+    let is_fresh = fs::metadata(&manifest_path)
+        .await
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age < INTRODB_EXPORT_REFRESH_INTERVAL);
+    let index = tokio::task::spawn_blocking(move || {
+        parse_introdb_offline_index(&segments_gz, segmentless_gz.as_deref())
+    })
+    .await
+    .ok()?
+    .ok()?;
+    Some((index, signature, is_fresh))
+}
+
+async fn persist_offline_cache(
+    cache_dir: &Path,
+    manifest_bytes: &[u8],
+    segments_gz: &[u8],
+    segmentless_gz: Option<&[u8]>,
+) -> io::Result<()> {
+    fs::create_dir_all(cache_dir).await?;
+    write_file_atomic(&cache_dir.join(INTRODB_EXPORT_SEGMENTS_FILE), segments_gz).await?;
+    if let Some(bytes) = segmentless_gz {
+        write_file_atomic(&cache_dir.join(INTRODB_EXPORT_SEGMENTLESS_FILE), bytes).await?;
+    }
+    write_file_atomic(
+        &cache_dir.join(INTRODB_EXPORT_MANIFEST_FILE),
+        manifest_bytes,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cache"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes).await?;
+    fs::rename(&tmp_path, path).await?;
+    Ok(())
+}
+
+fn parse_introdb_offline_index(
+    segments_gz: &[u8],
+    segmentless_gz: Option<&[u8]>,
+) -> Result<IntroDbOfflineIndex, ()> {
+    let mut index = IntroDbOfflineIndex::default();
+    parse_segments_csv_gz(segments_gz, &mut index)?;
+    if let Some(bytes) = segmentless_gz {
+        parse_segmentless_csv_gz(bytes, &mut index)?;
+    }
+    Ok(index)
+}
+
+fn parse_segments_csv_gz(gz_bytes: &[u8], index: &mut IntroDbOfflineIndex) -> Result<(), ()> {
+    let decoder = GzDecoder::new(gz_bytes);
+    let limited = decoder.take(MAX_EXPORT_CSV_BYTES as u64 + 1);
+    let mut reader = io::BufReader::new(limited);
+    let mut header_line = String::new();
+    if reader.read_line(&mut header_line).map_err(|_| ())? == 0 {
+        return Err(());
+    }
+    let headers: HashMap<&str, usize> = header_line
+        .trim_end_matches(['\r', '\n'])
+        .split(',')
+        .enumerate()
+        .map(|(idx, col)| (col.trim().trim_matches('"'), idx))
+        .collect();
+    let idx_imdb = *headers.get("imdb_id").ok_or(())?;
+    let idx_is_movie = *headers.get("is_movie").ok_or(())?;
+    let idx_season = *headers.get("season").ok_or(())?;
+    let idx_episode = *headers.get("episode").ok_or(())?;
+    let idx_segment = *headers.get("segment").ok_or(())?;
+    let idx_start_ms = *headers.get("start_ms").ok_or(())?;
+    let idx_end_ms = *headers.get("end_ms").ok_or(())?;
+    let idx_confidence = headers.get("confidence").copied();
+    let idx_submissions = headers.get("submission_count").copied();
+
+    let mut line = String::new();
+    let mut total_bytes = header_line.len();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).map_err(|_| ())?;
+        if read == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(read);
+        if total_bytes > MAX_EXPORT_CSV_BYTES {
+            return Err(());
+        }
+        let cols: Vec<&str> = line
+            .trim_end_matches(['\r', '\n'])
+            .split(',')
+            .map(|col| col.trim().trim_matches('"'))
+            .collect();
+        let Some(&is_movie) = cols.get(idx_is_movie) else {
+            continue;
+        };
+        if !matches!(is_movie, "f" | "false" | "0" | "F" | "FALSE") {
+            continue;
+        }
+        let Some(&imdb_id) = cols.get(idx_imdb) else {
+            continue;
+        };
+        if !imdb_id.starts_with("tt") {
+            continue;
+        }
+        let Ok(season) = cols.get(idx_season).copied().unwrap_or("").parse::<u16>() else {
+            continue;
+        };
+        let Ok(episode) = cols.get(idx_episode).copied().unwrap_or("").parse::<u16>() else {
+            continue;
+        };
+        let segment_kind = cols.get(idx_segment).copied().unwrap_or("");
+        let is_intro = match segment_kind {
+            "intro" => true,
+            "outro" | "credits" => false,
+            _ => continue,
+        };
+        let start_ms = cols
+            .get(idx_start_ms)
+            .copied()
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.parse::<i64>().ok());
+        let end_ms = cols
+            .get(idx_end_ms)
+            .copied()
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.parse::<i64>().ok());
+        if start_ms.is_none() && end_ms.is_none() {
+            continue;
+        }
+        let confidence_bp = idx_confidence
+            .and_then(|idx| cols.get(idx).copied())
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.0, 1.0) * 10_000.0).round() as u32)
+            .unwrap_or(0);
+        let submission_count = idx_submissions
+            .and_then(|idx| cols.get(idx).copied())
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let candidate = RankedSegment {
+            start_ms,
+            end_ms,
+            confidence_bp,
+            submission_count,
+        };
+
+        let entry = index
+            .shows
+            .entry(imdb_id.to_owned())
+            .or_default()
+            .entry((season, episode))
+            .or_default();
+        let slot = if is_intro {
+            &mut entry.intro
+        } else {
+            &mut entry.credits
+        };
+        if slot.is_none_or(|existing| candidate.better_than(existing)) {
+            *slot = Some(candidate);
+        }
+    }
+    Ok(())
+}
+
+fn parse_segmentless_csv_gz(gz_bytes: &[u8], index: &mut IntroDbOfflineIndex) -> Result<(), ()> {
+    let decoder = GzDecoder::new(gz_bytes);
+    let limited = decoder.take(MAX_EXPORT_CSV_BYTES as u64 + 1);
+    let mut reader = io::BufReader::new(limited);
+    let mut header_line = String::new();
+    if reader.read_line(&mut header_line).map_err(|_| ())? == 0 {
+        return Ok(());
+    }
+    let headers: HashMap<&str, usize> = header_line
+        .trim_end_matches(['\r', '\n'])
+        .split(',')
+        .enumerate()
+        .map(|(idx, col)| (col.trim().trim_matches('"'), idx))
+        .collect();
+    let idx_imdb = *headers.get("imdb_id").ok_or(())?;
+    let idx_is_movie = *headers.get("is_movie").ok_or(())?;
+    let idx_season = *headers.get("season").ok_or(())?;
+    let idx_episode = *headers.get("episode").ok_or(())?;
+    let idx_segment = *headers.get("segment").ok_or(())?;
+
+    let mut line = String::new();
+    let mut total_bytes = header_line.len();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).map_err(|_| ())?;
+        if read == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(read);
+        if total_bytes > MAX_EXPORT_CSV_BYTES {
+            return Err(());
+        }
+        let cols: Vec<&str> = line
+            .trim_end_matches(['\r', '\n'])
+            .split(',')
+            .map(|col| col.trim().trim_matches('"'))
+            .collect();
+        let Some(&is_movie) = cols.get(idx_is_movie) else {
+            continue;
+        };
+        if !matches!(is_movie, "f" | "false" | "0" | "F" | "FALSE") {
+            continue;
+        }
+        let Some(&imdb_id) = cols.get(idx_imdb) else {
+            continue;
+        };
+        if !imdb_id.starts_with("tt") {
+            continue;
+        }
+        let Ok(season) = cols.get(idx_season).copied().unwrap_or("").parse::<u16>() else {
+            continue;
+        };
+        let Ok(episode) = cols.get(idx_episode).copied().unwrap_or("").parse::<u16>() else {
+            continue;
+        };
+        let segment_kind = cols.get(idx_segment).copied().unwrap_or("");
+        let entry = index
+            .shows
+            .entry(imdb_id.to_owned())
+            .or_default()
+            .entry((season, episode))
+            .or_default();
+        match segment_kind {
+            "intro" => entry.no_intro = true,
+            "outro" | "credits" => entry.no_credits = true,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 enum FetchOutcome {
@@ -172,6 +786,8 @@ struct PluginConfig {
     #[serde(default = "default_true")]
     enable_introdb: bool,
     #[serde(default = "default_true")]
+    enable_introdb_offline_dump: bool,
+    #[serde(default = "default_true")]
     enable_theintrodb: bool,
     #[serde(default)]
     source_order: SourceOrder,
@@ -185,6 +801,7 @@ impl Default for PluginConfig {
             enable_credits: true,
             fallback_provider_ids: false,
             enable_introdb: true,
+            enable_introdb_offline_dump: true,
             enable_theintrodb: true,
             source_order: SourceOrder::IntrodbFirst,
         }
@@ -224,6 +841,8 @@ fn default_true() -> bool {
 struct MediaResponse {
     intro: Vec<SegmentTimestamp>,
     credits: Vec<SegmentTimestamp>,
+    no_intro: bool,
+    no_credits: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -400,43 +1019,64 @@ async fn lookup_with_config(
 
     let enabled_sources = config.ordered_sources();
     if enabled_sources.is_empty() || (!config.enable_intro && !config.enable_credits) {
-        return serde_json::to_value(ChapterLookupRpcResult {
-            markers: Vec::new(),
-        })
-        .map_err(|_| invalid_output());
-    }
-
-    // Fail fast only when every enabled source is currently rate-limited.
-    if let Some(min_cooldown) = all_sources_rate_limited_secs(&enabled_sources, state) {
-        return Err(rate_limited_error(min_cooldown));
+        return serde_json::to_value(LookupRpcResponse::default()).map_err(|_| invalid_output());
     }
 
     let client = state.client()?;
+    let deadline = tokio::time::Instant::now() + MAX_RPC_BUDGET;
+
+    let introdb_offline = if config.enable_introdb && config.enable_introdb_offline_dump {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        state.introdb_offline.ensure_index(&client, remaining).await
+    } else {
+        None
+    };
+    let introdb_offline_ready = introdb_offline.is_some();
+
+    // Fail fast only when every enabled source is currently rate-limited.
+    if let Some(min_cooldown) =
+        all_sources_rate_limited_secs(&enabled_sources, state, introdb_offline_ready)
+    {
+        return Err(rate_limited_error(min_cooldown));
+    }
+
     let mut markers = Vec::new();
+    let mut failed_keys = Vec::new();
+    let mut unprocessed_keys = Vec::new();
+    let mut rate_limited_retry_after_seconds: Option<i64> = None;
     let mut succeeded_episodes = 0_usize;
     let mut consecutive_failures = 0_usize;
     let mut min_rate_limit_secs: Option<u64> = None;
-    let deadline = tokio::time::Instant::now() + MAX_RPC_BUDGET;
 
-    for episode in request.episodes {
+    for (index, episode) in request.episodes.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            if succeeded_episodes == 0 {
+            if succeeded_episodes == 0 && failed_keys.is_empty() && unprocessed_keys.is_empty() {
                 return Err(upstream_error("chapter lookup batch timed out"));
             }
+            unprocessed_keys.extend(request.episodes[index..].iter().map(|ep| ep.key.clone()));
             break;
         }
         let outcome = match tokio::time::timeout(
             remaining,
-            lookup_episode(&client, config, &enabled_sources, state, &episode),
+            lookup_episode(
+                &client,
+                config,
+                &enabled_sources,
+                state,
+                introdb_offline.as_deref(),
+                episode,
+            ),
         )
         .await
         {
             Ok(result) => result?,
             Err(_) => {
-                if succeeded_episodes == 0 {
+                if succeeded_episodes == 0 && failed_keys.is_empty() && unprocessed_keys.is_empty()
+                {
                     return Err(upstream_error("chapter lookup episode timed out"));
                 }
+                unprocessed_keys.extend(request.episodes[index..].iter().map(|ep| ep.key.clone()));
                 break;
             }
         };
@@ -451,23 +1091,37 @@ async fn lookup_with_config(
                 consecutive_failures = 0;
             }
             EpisodeLookupResult::RateLimited(retry_after_secs) => {
+                unprocessed_keys.push(episode.key.clone());
                 min_rate_limit_secs = Some(
                     min_rate_limit_secs
                         .map_or(retry_after_secs, |current| current.min(retry_after_secs)),
                 );
-                if all_sources_rate_limited_secs(&enabled_sources, state).is_some() {
-                    if succeeded_episodes == 0 {
-                        return Err(rate_limited_error(
-                            min_rate_limit_secs.unwrap_or(retry_after_secs),
-                        ));
+                if let Some(all_cooldown) =
+                    all_sources_rate_limited_secs(&enabled_sources, state, introdb_offline_ready)
+                {
+                    if succeeded_episodes == 0 && failed_keys.is_empty() {
+                        return Err(rate_limited_error(all_cooldown));
                     }
+                    rate_limited_retry_after_seconds =
+                        Some(all_cooldown.min(i64::MAX as u64) as i64);
+                    unprocessed_keys.extend(
+                        request.episodes[index + 1..]
+                            .iter()
+                            .map(|ep| ep.key.clone()),
+                    );
                     break;
                 }
             }
             EpisodeLookupResult::TransientFailure => {
+                failed_keys.push(episode.key.clone());
                 consecutive_failures += 1;
                 if consecutive_failures >= MAX_CONSECUTIVE_UPSTREAM_FAILURES {
-                    if succeeded_episodes > 0 {
+                    if succeeded_episodes > 0 || !unprocessed_keys.is_empty() {
+                        unprocessed_keys.extend(
+                            request.episodes[index + 1..]
+                                .iter()
+                                .map(|ep| ep.key.clone()),
+                        );
                         break;
                     }
                     return Err(upstream_error("chapter lookup failed consecutively"));
@@ -475,18 +1129,31 @@ async fn lookup_with_config(
             }
         }
     }
-    if succeeded_episodes == 0 {
+    if succeeded_episodes == 0 && unprocessed_keys.is_empty() {
         if let Some(retry_after_secs) = min_rate_limit_secs {
             return Err(rate_limited_error(retry_after_secs));
         }
         return Err(upstream_error("chapter lookup upstream request failed"));
     }
-    serde_json::to_value(ChapterLookupRpcResult { markers }).map_err(|_| invalid_output())
+    serde_json::to_value(LookupRpcResponse {
+        markers,
+        failed_keys,
+        unprocessed_keys,
+        rate_limited_retry_after_seconds,
+    })
+    .map_err(|_| invalid_output())
 }
 
-fn all_sources_rate_limited_secs(sources: &[SourceKind], state: &mut RuntimeState) -> Option<u64> {
+fn all_sources_rate_limited_secs(
+    sources: &[SourceKind],
+    state: &mut RuntimeState,
+    introdb_offline_ready: bool,
+) -> Option<u64> {
     let mut min_remaining: Option<u64> = None;
     for &source in sources {
+        if source == SourceKind::IntroDb && introdb_offline_ready {
+            return None;
+        }
         let remaining = state.source_mut(source).remaining_rate_limit_secs()?;
         min_remaining = Some(min_remaining.map_or(remaining, |current| current.min(remaining)));
     }
@@ -504,12 +1171,16 @@ enum EpisodeLookupResult {
 struct EpisodeSegments {
     intro: Option<(i64, i64)>,
     credits_start_ms: Option<i64>,
+    intro_confirmed_absent: bool,
+    credits_confirmed_absent: bool,
 }
 
 impl EpisodeSegments {
     fn is_complete(&self, config: &PluginConfig) -> bool {
-        (!config.enable_intro || self.intro.is_some())
-            && (!config.enable_credits || self.credits_start_ms.is_some())
+        (!config.enable_intro || self.intro.is_some() || self.intro_confirmed_absent)
+            && (!config.enable_credits
+                || self.credits_start_ms.is_some()
+                || self.credits_confirmed_absent)
     }
 
     fn merge(
@@ -523,6 +1194,9 @@ impl EpisodeSegments {
                 .intro
                 .iter()
                 .find_map(|segment| intro_range(segment, episode.duration_ticks));
+            if self.intro.is_none() && response.no_intro {
+                self.intro_confirmed_absent = true;
+            }
         }
         if config.enable_credits && self.credits_start_ms.is_none() {
             let intro_end_ms = self.intro.map(|(_, end)| end);
@@ -531,6 +1205,9 @@ impl EpisodeSegments {
                 .iter()
                 .filter_map(|segment| credits_start(segment, episode.duration_ticks))
                 .find(|start| intro_end_ms.is_none_or(|end| *start >= end));
+            if self.credits_start_ms.is_none() && response.no_credits {
+                self.credits_confirmed_absent = true;
+            }
         }
     }
 
@@ -570,6 +1247,7 @@ async fn lookup_episode(
     config: &PluginConfig,
     enabled_sources: &[SourceKind],
     state: &mut RuntimeState,
+    introdb_offline: Option<&IntroDbOfflineIndex>,
     episode: &ChapterLookupRpcEpisode,
 ) -> Result<EpisodeLookupResult, PluginRpcError> {
     if providers_for(episode).is_empty() {
@@ -587,22 +1265,37 @@ async fn lookup_episode(
         if merged.is_complete(config) {
             break;
         }
-        if let Some(remaining) = state.source_mut(source).remaining_rate_limit_secs() {
-            if source_has_provider(source, episode) {
-                min_rate_limit_secs =
-                    Some(min_rate_limit_secs.map_or(remaining, |current| current.min(remaining)));
-            }
-            continue;
-        }
         let outcome = match source {
             SourceKind::IntroDb => {
                 let Some(imdb_id) = episode.imdb_id.as_deref().filter(|id| !id.is_empty()) else {
                     continue;
                 };
-                attempted_any_source = true;
-                fetch_from_introdb(client, state, episode, imdb_id).await?
+                if let Some(offline) = introdb_offline {
+                    attempted_any_source = true;
+                    match offline.lookup(imdb_id, episode.season_number, episode.episode_number) {
+                        Some(response) => FetchOutcome::Found(response),
+                        None => FetchOutcome::NotFound,
+                    }
+                } else {
+                    if let Some(remaining) = state.source_mut(source).remaining_rate_limit_secs() {
+                        min_rate_limit_secs = Some(
+                            min_rate_limit_secs.map_or(remaining, |current| current.min(remaining)),
+                        );
+                        continue;
+                    }
+                    attempted_any_source = true;
+                    fetch_from_introdb(client, state, episode, imdb_id).await?
+                }
             }
             SourceKind::TheIntroDb => {
+                if let Some(remaining) = state.source_mut(source).remaining_rate_limit_secs() {
+                    if source_has_provider(source, episode) {
+                        min_rate_limit_secs = Some(
+                            min_rate_limit_secs.map_or(remaining, |current| current.min(remaining)),
+                        );
+                    }
+                    continue;
+                }
                 attempted_any_source = true;
                 fetch_from_theintrodb(client, config, state, episode).await?
             }
@@ -637,11 +1330,12 @@ async fn lookup_episode(
         }
     }
 
+    let complete = merged.is_complete(config);
     let markers = merged.into_markers(episode);
     if !markers.is_empty() {
         return Ok(EpisodeLookupResult::Markers(markers));
     }
-    if saw_success || saw_not_found {
+    if complete {
         return Ok(EpisodeLookupResult::NotFound);
     }
     if let Some(retry_after_secs) = min_rate_limit_secs {
@@ -650,7 +1344,7 @@ async fn lookup_episode(
     if saw_transient_failure {
         return Ok(EpisodeLookupResult::TransientFailure);
     }
-    if !attempted_any_source {
+    if saw_success || saw_not_found || !attempted_any_source {
         return Ok(EpisodeLookupResult::NotFound);
     }
     Ok(EpisodeLookupResult::NotFound)
@@ -754,8 +1448,14 @@ async fn execute_json_fetch(
     bearer_token: Option<&str>,
 ) -> Result<FetchOutcome, PluginRpcError> {
     let base_retry_delay = state.base_retry_delay;
+    let interval_override = (source == SourceKind::TheIntroDb && bearer_token.is_some())
+        .then_some(THEINTRODB_AUTH_MIN_REQUEST_INTERVAL);
     for attempt in 0..MAX_RETRIES {
-        state.source_mut(source).rate_limiter.wait().await;
+        state
+            .source_mut(source)
+            .rate_limiter
+            .wait_with_override(interval_override)
+            .await;
         let mut request = client.get(url.clone()).header("Accept", "application/json");
         if let Some(token) = bearer_token {
             request = request.bearer_auth(token);
@@ -771,7 +1471,10 @@ async fn execute_json_fetch(
             }
         };
         let status = response.status();
-        if status == StatusCode::NOT_FOUND || status == StatusCode::NO_CONTENT {
+        if status == StatusCode::NOT_FOUND
+            || status == StatusCode::NO_CONTENT
+            || status == StatusCode::UNPROCESSABLE_ENTITY
+        {
             return Ok(FetchOutcome::NotFound);
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -784,6 +1487,9 @@ async fn execute_json_fetch(
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<RateLimitBody>(&bytes).ok())
                 .unwrap_or_default();
+            if body.code.as_deref() == Some("specific_media_usage_limit_exceeded") {
+                return Ok(FetchOutcome::TransientError);
+            }
             let retry_after_secs = body.retry_after_seconds.or(header_secs);
             let is_quota_exhausted = body.code.as_deref() == Some("usage_limit_exceeded")
                 || retry_after_secs.is_some_and(|seconds| seconds > LONG_RATE_LIMIT_THRESHOLD_SECS);
@@ -833,10 +1539,26 @@ async fn execute_json_fetch(
 /// - Object keys: `{"intro": {...} | [...], "credits": {...} | [...], "outro": {...} | [...]}`
 /// - Segment arrays: `{"segments": [...]}`, `{"items": [...]}`, `{"Items": [...]}`
 /// - Top-level single range: `{"start_ms": ..., "end_ms": ...}` (or `start_sec` / `start`)
+/// - IntroDB confirmed-absent flags: `{"no_intro": true, "no_outro": true}`
 fn parse_media_response(bytes: &[u8]) -> Option<MediaResponse> {
     let raw: Value = serde_json::from_slice(bytes).ok()?;
     let obj = raw.as_object()?;
-    let mut response = MediaResponse::default();
+    let mut response = MediaResponse {
+        intro: Vec::new(),
+        credits: Vec::new(),
+        no_intro: obj
+            .get("no_intro")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        no_credits: obj
+            .get("no_outro")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || obj
+                .get("no_credits")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+    };
 
     // Format A: top-level range (IntroDB single-intro payloads)
     let top_type = obj
@@ -1050,11 +1772,11 @@ fn credits_start(segment: &SegmentTimestamp, duration_ticks: Option<i64>) -> Opt
 
 fn providers_for(episode: &ChapterLookupRpcEpisode) -> Vec<LookupProvider<'_>> {
     let mut providers = Vec::with_capacity(3);
-    if let Some(id) = episode.tmdb_id.filter(|id| *id > 0) {
-        providers.push(LookupProvider::Tmdb(id));
-    }
     if let Some(id) = episode.tvdb_id.filter(|id| *id > 0) {
         providers.push(LookupProvider::Tvdb(id));
+    }
+    if let Some(id) = episode.tmdb_id.filter(|id| *id > 0) {
+        providers.push(LookupProvider::Tmdb(id));
     }
     if let Some(id) = episode.imdb_id.as_deref().filter(|id| !id.is_empty()) {
         providers.push(LookupProvider::Imdb(id));
@@ -1151,13 +1873,18 @@ impl RequestRateLimiter {
         }
     }
 
-    async fn wait(&mut self) {
-        if !self.min_interval.is_zero()
+    async fn wait_with_override(&mut self, override_interval: Option<Duration>) {
+        let interval = if self.min_interval.is_zero() {
+            Duration::ZERO
+        } else {
+            override_interval.map_or(self.min_interval, |value| value.min(self.min_interval))
+        };
+        if !interval.is_zero()
             && let Some(last_request) = self.last_request
         {
             let elapsed = last_request.elapsed();
-            if elapsed < self.min_interval {
-                sleep(self.min_interval - elapsed).await;
+            if elapsed < interval {
+                sleep(interval - elapsed).await;
             }
         }
         self.last_request = Some(tokio::time::Instant::now());
@@ -1217,12 +1944,14 @@ fn rate_limited_error(retry_after_secs: u64) -> PluginRpcError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
     use axum::{Router, extract::Query, routing::get};
+    use flate2::{Compression, write::GzEncoder};
 
     use super::*;
 
@@ -1242,18 +1971,25 @@ mod tests {
         RuntimeState {
             client: None,
             introdb: SourceRuntime::new(&introdb_base, Duration::ZERO),
+            introdb_offline: IntroDbOfflineStore::new("", None),
             theintrodb: SourceRuntime::new(&theintrodb_base, Duration::ZERO),
             base_retry_delay: Duration::from_millis(5),
         }
     }
 
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw).expect("write gzip");
+        encoder.finish().expect("finish gzip")
+    }
+
     #[test]
-    fn provider_lookup_prefers_tmdb_then_tvdb_then_imdb() {
+    fn provider_lookup_prefers_tvdb_then_tmdb_then_imdb() {
         let mut value = episode();
-        assert_eq!(provider_for(&value), Some(LookupProvider::Tmdb(123)));
-        value.tmdb_id = None;
         assert_eq!(provider_for(&value), Some(LookupProvider::Tvdb(456)));
         value.tvdb_id = None;
+        assert_eq!(provider_for(&value), Some(LookupProvider::Tmdb(123)));
+        value.tmdb_id = None;
         assert_eq!(
             provider_for(&value),
             Some(LookupProvider::Imdb("tt1234567"))
@@ -1272,6 +2008,7 @@ mod tests {
                 start_ms: Some(165_000),
                 end_ms: None,
             }],
+            ..MediaResponse::default()
         };
         let markers = markers_for_episode(&value, &response, &PluginConfig::default());
         assert_eq!(markers.len(), 3);
@@ -1292,6 +2029,7 @@ mod tests {
                 start_ms: None,
                 end_ms: Some(1_700_000),
             }],
+            ..MediaResponse::default()
         };
         assert!(markers_for_episode(&value, &response, &PluginConfig::default()).is_empty());
     }
@@ -1299,7 +2037,7 @@ mod tests {
     #[test]
     fn parses_introdb_and_theintrodb_payload_formats() {
         let top_level = parse_media_response(
-            br#"{"imdb_id":"tt5332206","season":2,"episode":1,"start_ms":0,"end_ms":43089}"#,
+            br#"{"imdb_id":"tt5332206","season":2,"episode":1,"start_ms":0,"end_ms":43089,"no_outro":true}"#,
         )
         .expect("top-level format");
         assert_eq!(
@@ -1309,6 +2047,8 @@ mod tests {
                 end_ms: Some(43089)
             }]
         );
+        assert!(!top_level.no_intro);
+        assert!(top_level.no_credits);
 
         let keyed_objects = parse_media_response(
             br#"{"intro":{"start_sec":5.0,"end_sec":85.5},"outro":{"start_sec":165.0,"end_sec":180.0}}"#,
@@ -1362,6 +2102,7 @@ mod tests {
                     end_ms: None,
                 },
             ],
+            ..MediaResponse::default()
         };
         let markers = markers_for_episode(&value, &response, &PluginConfig::default());
         assert_eq!(markers.len(), 3);
@@ -1398,13 +2139,22 @@ mod tests {
                                 StatusCode::OK,
                                 json!({"start_ms": 10000, "end_ms": 50000}).to_string(),
                             ),
+                            // Ep 4: IntroDB returns intro + no_outro=true -> complete, skip TheIntroDB.
+                            Some("4") => (
+                                StatusCode::OK,
+                                json!({
+                                    "intro": {"start_ms": 5000, "end_ms": 45000},
+                                    "no_outro": true
+                                })
+                                .to_string(),
+                            ),
                             _ => (StatusCode::NOT_FOUND, String::new()),
                         }
                     }
                 }),
             )
             .route(
-                "/v3/media",
+                "/v4/media",
                 get(move |Query(params): Query<HashMap<String, String>>| {
                     let hits = Arc::clone(&todb_hits_route);
                     async move {
@@ -1445,34 +2195,43 @@ mod tests {
         ep2.key = "ep-2".to_owned();
         ep2.episode_number = 2;
 
-        // Ep 3 has no IMDb ID -> IntroDB is skipped cleanly and TheIntroDB resolves via TMDb ID.
+        // Ep 3 has no IMDb ID -> IntroDB is skipped cleanly and TheIntroDB resolves via TVDb ID.
         let mut ep3 = episode();
         ep3.key = "ep-3".to_owned();
         ep3.episode_number = 3;
         ep3.imdb_id = None;
 
+        // Ep 4 has intro + no_outro=true from IntroDB -> must NOT call TheIntroDB.
+        let mut ep4 = episode();
+        ep4.key = "ep-4".to_owned();
+        ep4.episode_number = 4;
+
         let mut state = test_state(
             format!("http://{addr}/segments"),
-            format!("http://{addr}/v3/media"),
+            format!("http://{addr}/v4/media"),
         );
+        let cfg = PluginConfig {
+            enable_introdb_offline_dump: false,
+            ..PluginConfig::default()
+        };
 
         let val = lookup_with_config(
             serde_json::to_value(ChapterLookupRpcRequest {
-                episodes: vec![ep1, ep2, ep3],
+                episodes: vec![ep1, ep2, ep3, ep4],
             })
             .expect("request json"),
-            &PluginConfig::default(),
+            &cfg,
             &mut state,
         )
         .await
         .expect("dual-source lookup should succeed");
-        let result: ChapterLookupRpcResult =
-            serde_json::from_value(val).expect("valid lookup result");
+        let result: LookupRpcResponse = serde_json::from_value(val).expect("valid lookup result");
 
-        // Ep1: 3 markers from IntroDB; Ep2: intro from IntroDB (10s-50s) + credits from TheIntroDB (170s); Ep3: 2 markers from TheIntroDB.
-        assert_eq!(introdb_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(introdb_hits.load(Ordering::SeqCst), 3);
         assert_eq!(todb_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(result.markers.len(), 8);
+        assert_eq!(result.markers.len(), 10);
+        assert!(result.failed_keys.is_empty());
+        assert!(result.unprocessed_keys.is_empty());
 
         let ep2_markers: Vec<_> = result.markers.iter().filter(|m| m.key == "ep-2").collect();
         assert_eq!(ep2_markers.len(), 3);
@@ -1488,15 +2247,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn falls_back_across_provider_ids_and_preserves_batch_on_isolated_failure() {
+    async fn falls_back_across_provider_ids_and_reports_failed_keys_on_isolated_failure() {
         let app = Router::new().route(
-            "/v3/media",
+            "/v4/media",
             get(|Query(params): Query<HashMap<String, String>>| async move {
                 if params.get("episode").map(String::as_str) == Some("1") {
-                    if params.contains_key("tmdb_id") {
+                    if params.contains_key("tvdb_id") {
                         return (StatusCode::NOT_FOUND, String::new());
                     }
-                    if params.get("tvdb_id").map(String::as_str) == Some("456") {
+                    if params.get("tmdb_id").map(String::as_str) == Some("123") {
                         return (
                             StatusCode::OK,
                             json!({
@@ -1528,7 +2287,7 @@ mod tests {
 
         let mut state = test_state(
             format!("http://{addr}/segments"),
-            format!("http://{addr}/v3/media"),
+            format!("http://{addr}/v4/media"),
         );
         let fallback_config = PluginConfig {
             enable_introdb: false,
@@ -1545,11 +2304,13 @@ mod tests {
         )
         .await
         .expect("isolated failure should preserve ep-1 results");
-        let result: ChapterLookupRpcResult =
+        let result: LookupRpcResponse =
             serde_json::from_value(result_val).expect("valid lookup result");
         assert_eq!(result.markers.len(), 3);
         assert!(result.markers.iter().all(|m| m.key == "ep-1"));
         assert_eq!(result.markers[0].start_position_ticks, 50_000_000);
+        assert_eq!(result.failed_keys, vec!["ep-2".to_owned()]);
+        assert!(result.unprocessed_keys.is_empty());
 
         let default_todb_only = PluginConfig {
             enable_introdb: false,
@@ -1565,29 +2326,273 @@ mod tests {
         )
         .await
         .expect("primary-id 404 should return empty markers without fallback queries");
-        let default_result: ChapterLookupRpcResult =
+        let default_result: LookupRpcResponse =
             serde_json::from_value(default_val).expect("valid default lookup result");
         assert!(default_result.markers.is_empty());
+        assert!(default_result.failed_keys.is_empty());
         server.abort();
     }
 
     #[tokio::test]
-    async fn theintrodb_rate_limit_does_not_block_introdb() {
+    async fn specific_media_rate_limit_does_not_cooldown_whole_source() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_route = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v4/media",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let hits = Arc::clone(&hits_route);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if params.get("episode").map(String::as_str) == Some("1") {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            json!({
+                                "code": "specific_media_usage_limit_exceeded",
+                                "retry_after_seconds": 3600
+                            })
+                            .to_string(),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        json!({"intro": [{"start_ms": 0, "end_ms": 50000}]}).to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut ep1 = episode();
+        ep1.key = "ep-1".to_owned();
+        ep1.episode_number = 1;
+        let mut ep2 = episode();
+        ep2.key = "ep-2".to_owned();
+        ep2.episode_number = 2;
+
+        let mut state = test_state(
+            format!("http://{addr}/segments"),
+            format!("http://{addr}/v4/media"),
+        );
+        let cfg = PluginConfig {
+            enable_introdb: false,
+            ..PluginConfig::default()
+        };
+        let val = lookup_with_config(
+            serde_json::to_value(ChapterLookupRpcRequest {
+                episodes: vec![ep1, ep2],
+            })
+            .expect("request json"),
+            &cfg,
+            &mut state,
+        )
+        .await
+        .expect("per-media limit must not abort batch");
+        let result: LookupRpcResponse = serde_json::from_value(val).expect("valid result");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(result.failed_keys, vec!["ep-1".to_owned()]);
+        assert_eq!(result.markers.len(), 2);
+        assert!(result.rate_limited_retry_after_seconds.is_none());
+        assert!(state.theintrodb.remaining_rate_limit_secs().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn introdb_offline_export_serves_segments_segmentless_and_caches_to_disk() {
+        let export_hits = Arc::new(AtomicUsize::new(0));
+        let online_introdb_hits = Arc::new(AtomicUsize::new(0));
+        let todb_hits = Arc::new(AtomicUsize::new(0));
+
+        let segments_csv = "\
+imdb_id,is_movie,season,episode,segment,start_ms,end_ms,confidence,submission_count,updated_at
+tt1234567,f,1,1,intro,5000,45000,0.8,2,2026-01-01T00:00:00Z
+tt1234567,f,1,1,intro,6000,46000,0.95,5,2026-01-02T00:00:00Z
+tt1234567,f,1,1,outro,165000,180000,0.9,3,2026-01-02T00:00:00Z
+tt1234567,f,1,2,intro,0,40000,1.0,4,2026-01-02T00:00:00Z
+tt9999999,t,0,0,intro,0,90000,1.0,1,2026-01-02T00:00:00Z
+";
+        let segmentless_csv = "\
+imdb_id,is_movie,season,episode,segment,updated_at
+tt1234567,f,1,2,outro,2026-01-02T00:00:00Z
+";
+        let segments_gz = Arc::new(gzip_bytes(segments_csv.as_bytes()));
+        let segmentless_gz = Arc::new(gzip_bytes(segmentless_csv.as_bytes()));
+        let manifest_json = Arc::new(
+            json!({
+                "schema_version": 1,
+                "generated_at": "2026-01-03T00:00:00Z",
+                "files": {
+                    "segments.csv.gz": {
+                        "sha256": sha256_hex(&segments_gz),
+                        "bytes": segments_gz.len()
+                    },
+                    "segmentless.csv.gz": {
+                        "sha256": sha256_hex(&segmentless_gz),
+                        "bytes": segmentless_gz.len()
+                    }
+                }
+            })
+            .to_string(),
+        );
+
+        let export_hits_m = Arc::clone(&export_hits);
+        let manifest_route = Arc::clone(&manifest_json);
+        let segments_route = Arc::clone(&segments_gz);
+        let segmentless_route = Arc::clone(&segmentless_gz);
+        let online_hits_route = Arc::clone(&online_introdb_hits);
+        let todb_hits_route = Arc::clone(&todb_hits);
+
+        let app = Router::new()
+            .route(
+                "/export/manifest.json",
+                get(move || {
+                    let hits = Arc::clone(&export_hits_m);
+                    let body = Arc::clone(&manifest_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, (*body).clone())
+                    }
+                }),
+            )
+            .route(
+                "/export/segments.csv.gz",
+                get(move || {
+                    let body = Arc::clone(&segments_route);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }),
+            )
+            .route(
+                "/export/segmentless.csv.gz",
+                get(move || {
+                    let body = Arc::clone(&segmentless_route);
+                    async move { (StatusCode::OK, (*body).clone()) }
+                }),
+            )
+            .route(
+                "/segments",
+                get(move || {
+                    let hits = Arc::clone(&online_hits_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::NOT_FOUND, String::new())
+                    }
+                }),
+            )
+            .route(
+                "/v4/media",
+                get(move || {
+                    let hits = Arc::clone(&todb_hits_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::NOT_FOUND, String::new())
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let mut state = RuntimeState {
+            client: None,
+            introdb: SourceRuntime::new(&format!("http://{addr}/segments"), Duration::ZERO),
+            introdb_offline: IntroDbOfflineStore::new(
+                &format!("http://{addr}/export"),
+                Some(cache_dir.path().to_path_buf()),
+            ),
+            theintrodb: SourceRuntime::new(&format!("http://{addr}/v4/media"), Duration::ZERO),
+            base_retry_delay: Duration::from_millis(5),
+        };
+
+        let mut ep1 = episode();
+        ep1.key = "ep-1".to_owned();
+        ep1.episode_number = 1;
+        let mut ep2 = episode();
+        ep2.key = "ep-2".to_owned();
+        ep2.episode_number = 2;
+
+        let val = lookup_with_config(
+            serde_json::to_value(ChapterLookupRpcRequest {
+                episodes: vec![ep1.clone(), ep2.clone()],
+            })
+            .expect("request json"),
+            &PluginConfig::default(),
+            &mut state,
+        )
+        .await
+        .expect("offline export lookup should succeed");
+        let result: LookupRpcResponse = serde_json::from_value(val).expect("valid result");
+
+        // Higher-confidence row (6000..46000) won for ep1, plus outro 165000.
+        // Ep2 had intro (0..40000) AND segmentless outro -> TheIntroDB must not be called!
+        assert_eq!(export_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(online_introdb_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(todb_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(result.markers.len(), 5);
+        let ep1_markers: Vec<_> = result.markers.iter().filter(|m| m.key == "ep-1").collect();
+        assert_eq!(ep1_markers[0].start_position_ticks, 60_000_000);
+        assert_eq!(ep1_markers[1].start_position_ticks, 460_000_000);
+        assert_eq!(ep1_markers[2].start_position_ticks, 1_650_000_000);
+
+        // Fresh RuntimeState pointing at the same disk cache must load from disk with 0 network calls.
+        let mut restarted_state = RuntimeState {
+            client: None,
+            introdb: SourceRuntime::new(&format!("http://{addr}/segments"), Duration::ZERO),
+            introdb_offline: IntroDbOfflineStore::new(
+                &format!("http://{addr}/export"),
+                Some(cache_dir.path().to_path_buf()),
+            ),
+            theintrodb: SourceRuntime::new(&format!("http://{addr}/v4/media"), Duration::ZERO),
+            base_retry_delay: Duration::from_millis(5),
+        };
+        let second_val = lookup_with_config(
+            serde_json::to_value(ChapterLookupRpcRequest {
+                episodes: vec![ep1, ep2],
+            })
+            .expect("request json"),
+            &PluginConfig::default(),
+            &mut restarted_state,
+        )
+        .await
+        .expect("restarted disk cache lookup should succeed");
+        let second_result: LookupRpcResponse =
+            serde_json::from_value(second_val).expect("valid second result");
+        assert_eq!(second_result.markers.len(), 5);
+        assert_eq!(
+            export_hits.load(Ordering::SeqCst),
+            1,
+            "fresh disk cache should avoid re-fetching manifest"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn theintrodb_rate_limit_does_not_block_introdb_and_leaves_misses_unprocessed() {
         let todb_hits = Arc::new(AtomicUsize::new(0));
         let todb_hits_route = Arc::clone(&todb_hits);
 
         let app = Router::new()
             .route(
                 "/segments",
-                get(|| async {
-                    (
-                        StatusCode::OK,
-                        json!({"start_ms": 0, "end_ms": 45000}).to_string(),
-                    )
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    if params.get("episode").map(String::as_str) == Some("1") {
+                        (
+                            StatusCode::OK,
+                            json!({"start_ms": 0, "end_ms": 45000}).to_string(),
+                        )
+                    } else {
+                        (StatusCode::NOT_FOUND, String::new())
+                    }
                 }),
             )
             .route(
-                "/v3/media",
+                "/v4/media",
                 get(move || {
                     let hits = Arc::clone(&todb_hits_route);
                     async move {
@@ -1618,11 +2623,12 @@ mod tests {
 
         let mut state = test_state(
             format!("http://{addr}/segments"),
-            format!("http://{addr}/v3/media"),
+            format!("http://{addr}/v4/media"),
         );
 
         let cfg = PluginConfig {
             source_order: SourceOrder::TheintrodbFirst,
+            enable_introdb_offline_dump: false,
             ..PluginConfig::default()
         };
         let val = lookup_with_config(
@@ -1635,14 +2641,87 @@ mod tests {
         )
         .await
         .expect("IntroDB should keep serving even when TheIntroDB is rate-limited");
-        let result: ChapterLookupRpcResult =
-            serde_json::from_value(val).expect("valid lookup result");
+        let result: LookupRpcResponse = serde_json::from_value(val).expect("valid lookup result");
 
         assert_eq!(todb_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(result.markers.len(), 4);
+        assert_eq!(result.markers.len(), 2);
+        assert_eq!(result.unprocessed_keys, vec!["ep-2".to_owned()]);
+        assert!(result.rate_limited_retry_after_seconds.is_none());
         assert!(state.theintrodb.remaining_rate_limit_secs().is_some());
         assert!(state.introdb.remaining_rate_limit_secs().is_none());
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mid_batch_rate_limit_preserves_succeeded_and_marks_remaining_unprocessed() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_route = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v4/media",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let hits = Arc::clone(&hits_route);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if params.get("episode").map(String::as_str) == Some("1") {
+                        return (
+                            StatusCode::OK,
+                            json!({"intro": [{"start_ms": 0, "end_ms": 40000}]}).to_string(),
+                        );
+                    }
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        json!({
+                            "code": "usage_limit_exceeded",
+                            "retry_after_seconds": 3600
+                        })
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut ep1 = episode();
+        ep1.key = "ep-1".to_owned();
+        ep1.episode_number = 1;
+        let mut ep2 = episode();
+        ep2.key = "ep-2".to_owned();
+        ep2.episode_number = 2;
+        let mut ep3 = episode();
+        ep3.key = "ep-3".to_owned();
+        ep3.episode_number = 3;
+
+        let mut state = test_state(
+            format!("http://{addr}/segments"),
+            format!("http://{addr}/v4/media"),
+        );
+        let todb_only = PluginConfig {
+            enable_introdb: false,
+            ..PluginConfig::default()
+        };
+        let val = lookup_with_config(
+            serde_json::to_value(ChapterLookupRpcRequest {
+                episodes: vec![ep1, ep2, ep3],
+            })
+            .expect("request json"),
+            &todb_only,
+            &mut state,
+        )
+        .await
+        .expect("partial batch before rate limit should return structured outcome");
+        let result: LookupRpcResponse = serde_json::from_value(val).expect("valid partial result");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(result.markers.len(), 2);
+        assert_eq!(
+            result.unprocessed_keys,
+            vec!["ep-2".to_owned(), "ep-3".to_owned()]
+        );
+        assert!(result.rate_limited_retry_after_seconds.is_some());
         server.abort();
     }
 
@@ -1652,7 +2731,7 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_for_route = Arc::clone(&hits);
         let app = Router::new().route(
-            "/v3/media",
+            "/v4/media",
             get(move || {
                 let hits = Arc::clone(&hits_for_route);
                 async move {
@@ -1685,7 +2764,7 @@ mod tests {
 
         let mut state = test_state(
             format!("http://{addr}/segments"),
-            format!("http://{addr}/v3/media"),
+            format!("http://{addr}/v4/media"),
         );
         let todb_only = PluginConfig {
             enable_introdb: false,
@@ -1721,6 +2800,84 @@ mod tests {
         .expect_err("subsequent batch during cooldown must fail fast without network call");
         assert_eq!(second_err.code, "CHAPTER_LOOKUP_RATE_LIMITED");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn offline_export_failure_falls_back_to_online_introdb_and_respects_retry_cooldown() {
+        let export_hits = Arc::new(AtomicUsize::new(0));
+        let online_hits = Arc::new(AtomicUsize::new(0));
+        let export_hits_route = Arc::clone(&export_hits);
+        let online_hits_route = Arc::clone(&online_hits);
+
+        let app = Router::new()
+            .route(
+                "/export/manifest.json",
+                get(move || {
+                    let hits = Arc::clone(&export_hits_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::SERVICE_UNAVAILABLE, String::new())
+                    }
+                }),
+            )
+            .route(
+                "/segments",
+                get(move || {
+                    let hits = Arc::clone(&online_hits_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            json!({
+                                "intro": {"start_ms": 0, "end_ms": 42000},
+                                "no_outro": true
+                            })
+                            .to_string(),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut state = RuntimeState {
+            client: None,
+            introdb: SourceRuntime::new(&format!("http://{addr}/segments"), Duration::ZERO),
+            introdb_offline: IntroDbOfflineStore::new(&format!("http://{addr}/export"), None),
+            theintrodb: SourceRuntime::new(&format!("http://{addr}/v4/media"), Duration::ZERO),
+            base_retry_delay: Duration::from_millis(5),
+        };
+        let ep1 = episode();
+        let cfg = PluginConfig {
+            enable_theintrodb: false,
+            ..PluginConfig::default()
+        };
+
+        for _ in 0..2 {
+            let val = lookup_with_config(
+                serde_json::to_value(ChapterLookupRpcRequest {
+                    episodes: vec![ep1.clone()],
+                })
+                .expect("request json"),
+                &cfg,
+                &mut state,
+            )
+            .await
+            .expect("online fallback should succeed");
+            let result: LookupRpcResponse = serde_json::from_value(val).expect("valid result");
+            assert_eq!(result.markers.len(), 2);
+        }
+
+        assert_eq!(
+            export_hits.load(Ordering::SeqCst),
+            1,
+            "failed export fetch must enter cooldown instead of retrying every batch"
+        );
+        assert_eq!(online_hits.load(Ordering::SeqCst), 2);
         server.abort();
     }
 }
