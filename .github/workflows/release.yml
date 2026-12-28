@@ -9,6 +9,7 @@ on:
       - "src/**"
       - "manifests/**"
       - "plugins.json"
+      - "hexgate/**"
       - "scripts/**"
       - ".github/workflows/release.yml"
   pull_request:
@@ -19,6 +20,7 @@ on:
       - "src/**"
       - "manifests/**"
       - "plugins.json"
+      - "hexgate/**"
       - "scripts/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
@@ -27,6 +29,11 @@ on:
         description: Compare this revision's plugins.json to select versions to publish (defaults to the previous commit)
         required: false
         type: string
+      force_hexgate_all:
+        description: Force rebuild and publish all Hexgate vfs.v1 plugins
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -72,7 +79,7 @@ jobs:
           echo "removed_plugin_ids=$(jq -c '.removedPluginIds' "$RUNNER_TEMP/release-plan.json")" >> "$GITHUB_OUTPUT"
           echo "has_work=$(jq -r '.hasWork' "$RUNNER_TEMP/release-plan.json")" >> "$GITHUB_OUTPUT"
       - name: Test version selection, index merge, deterministic packages, and immutable assets
-        run: python3 -m unittest discover -s tests -p 'test_release_pipeline_policy.py'
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
 
   build:
     name: Build ${{ matrix.arch }} plugin packages
@@ -176,3 +183,166 @@ jobs:
           git add index.json
           git diff --cached --quiet || git commit -m "chore: update plugin catalog for per-plugin releases"
           git push origin HEAD:main
+
+  plan-hexgate:
+    name: Select Hexgate vfs.v1 plugin versions to publish
+    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      plugin_ids: ${{ steps.plan.outputs.plugin_ids }}
+      removed_plugin_ids: ${{ steps.plan.outputs.removed_plugin_ids }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+    steps:
+      - name: Check out repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compare Hexgate plugin IDs and versions
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          FORCE_ALL: ${{ inputs.force_hexgate_all }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            base_ref="${INPUT_BASE_REF:-${HEAD_SHA}^}"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            base_ref="$PR_BASE_SHA"
+          else
+            base_ref="$EVENT_BEFORE"
+          fi
+          extra_args=()
+          if [ "$FORCE_ALL" = "true" ]; then
+            extra_args+=(--force-all)
+          fi
+          python3 scripts/hexgate_release_plan.py \
+            --base-ref "$base_ref" \
+            "${extra_args[@]}" \
+            --output "$RUNNER_TEMP/hexgate-release-plan.json"
+          echo "plugin_ids=$(jq -c '.releasePluginIds' "$RUNNER_TEMP/hexgate-release-plan.json")" >> "$GITHUB_OUTPUT"
+          echo "removed_plugin_ids=$(jq -c '.removedPluginIds' "$RUNNER_TEMP/hexgate-release-plan.json")" >> "$GITHUB_OUTPUT"
+          echo "has_work=$(jq -r '.hasWork' "$RUNNER_TEMP/hexgate-release-plan.json")" >> "$GITHUB_OUTPUT"
+
+  build-hexgate:
+    name: Build Hexgate ${{ matrix.arch }} vfs.v1 plugins
+    needs: plan-hexgate
+    if: needs.plan-hexgate.outputs.plugin_ids != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out plugin sources
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Cache Hexgate Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "hexgate -> target"
+          key: hexgate-${{ matrix.arch }}
+      - name: Build Hexgate vfs.v1 plugin binaries
+        run: |
+          cargo build \
+            --manifest-path hexgate/Cargo.toml \
+            --release \
+            --locked \
+            --target "${{ matrix.target }}" \
+            --bins
+      - name: Package selected Hexgate plugins
+        env:
+          RELEASE_PLUGIN_IDS: ${{ needs.plan-hexgate.outputs.plugin_ids }}
+        run: |
+          python3 scripts/build-hexgate-packages.py \
+            --target "${{ matrix.target }}" \
+            --os linux \
+            --arch "${{ matrix.arch }}" \
+            --plugin-ids-json "$RELEASE_PLUGIN_IDS" \
+            --output dist-hexgate
+      - name: Upload Hexgate plugin packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: hexgate-packages-${{ matrix.arch }}
+          path: |
+            dist-hexgate/*.tar.gz
+            dist-hexgate/*.meta.json
+          if-no-files-found: error
+
+  release-hexgate:
+    name: Publish Hexgate vfs.v1 plugins and update registry
+    needs: [plan-hexgate, build-hexgate, release]
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      needs.plan-hexgate.result == 'success' &&
+      needs.plan-hexgate.outputs.has_work == 'true' &&
+      (needs.build-hexgate.result == 'success' || needs.build-hexgate.result == 'skipped') &&
+      (needs.release.result == 'success' || needs.release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Prepare Hexgate package directory
+        run: mkdir -p hexgate-artifacts
+      - name: Download linux/amd64 Hexgate packages
+        if: needs.plan-hexgate.outputs.plugin_ids != '[]'
+        uses: actions/download-artifact@v4
+        with:
+          name: hexgate-packages-amd64
+          path: hexgate-artifacts/amd64
+      - name: Download linux/arm64 Hexgate packages
+        if: needs.plan-hexgate.outputs.plugin_ids != '[]'
+        uses: actions/download-artifact@v4
+        with:
+          name: hexgate-packages-arm64
+          path: hexgate-artifacts/arm64
+      - name: Publish immutable Hexgate plugin archives
+        if: needs.plan-hexgate.outputs.plugin_ids != '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_TARGET: ${{ github.sha }}
+        run: |
+          python3 scripts/publish-hexgate-releases.py \
+            --artifacts hexgate-artifacts \
+            --repository "$RELEASE_REPOSITORY" \
+            --target "$RELEASE_TARGET" \
+            --hexgate-dir hexgate
+      - name: Update Hexgate per-plugin manifests and registry
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          REMOVED_PLUGIN_IDS: ${{ needs.plan-hexgate.outputs.removed_plugin_ids }}
+        run: |
+          python3 scripts/generate-hexgate-registry.py \
+            --artifacts hexgate-artifacts \
+            --repository "$RELEASE_REPOSITORY" \
+            --remove-plugin-ids-json "$REMOVED_PLUGIN_IDS" \
+            --hexgate-dir hexgate
+      - name: Commit Hexgate manifests and registry
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add hexgate/registry.json hexgate/*/manifest.json
+          git diff --cached --quiet || (
+            git commit -m "chore(hexgate): update vfs.v1 plugin registry and manifests" &&
+            git pull --rebase origin main &&
+            git push origin HEAD:main
+          )

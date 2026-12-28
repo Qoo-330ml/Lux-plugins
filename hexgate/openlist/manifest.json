@@ -1,0 +1,14 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "openlist",
+  "category": "storage",
+  "display_name": "OpenList / AList",
+  "description": "OpenList / AList 聚合存储驱动（支持原生 Token 登录、自动续签与直链 302 播放）",
+  "version": "0.1.0",
+  "api_version": "vfs.v1",
+  "binary": "hexgate-driver-openlist",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {}
+}

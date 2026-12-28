@@ -1,0 +1,19 @@
+[package]
+name = "hexgate-plugin-downloaders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dashmap.workspace = true
+hexgate-core.workspace = true
+hexgate-sources.workspace = true
+hexgate-vfs-sdk = { path = "../sdk", features = ["sources"] }
+serde_json.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "hexgate-downloader-transmission"
+path = "src/bin/hexgate-downloader-transmission.rs"

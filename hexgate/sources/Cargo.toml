@@ -1,0 +1,31 @@
+[package]
+name = "hexgate-plugin-sources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dashmap.workspace = true
+hexgate-core.workspace = true
+hexgate-sources.workspace = true
+hexgate-vfs-sdk = { path = "../sdk", features = ["sources"] }
+serde_json.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "hexgate-source-pansou"
+path = "src/bin/hexgate-source-pansou.rs"
+
+[[bin]]
+name = "hexgate-source-dian115"
+path = "src/bin/hexgate-source-dian115.rs"
+
+[[bin]]
+name = "hexgate-source-anime"
+path = "src/bin/hexgate-source-anime.rs"
+
+[[bin]]
+name = "hexgate-source-pt"
+path = "src/bin/hexgate-source-pt.rs"

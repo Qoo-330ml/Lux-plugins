@@ -1,0 +1,151 @@
+{
+  "schema": "hexgate.registry.v1",
+  "name": "Lux Official Hexgate Plugins",
+  "description": "Official pure-Rust vfs.v1 plugins for Hexgate-merged Lux (lux-hexgate edition).",
+  "updated_at": "2026-12-28T03:15:17Z",
+  "plugins": [
+    {
+      "id": "webdav",
+      "category": "storage",
+      "display_name": "WebDAV",
+      "description": "标准 WebDAV 存储驱动（支持 PROPFIND / Basic 认证与代理流式播放）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/webdav/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "openlist",
+      "category": "storage",
+      "display_name": "OpenList / AList",
+      "description": "OpenList / AList 聚合存储驱动（支持原生 Token 登录、自动续签与直链 302 播放）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/openlist/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "alipan",
+      "category": "storage",
+      "display_name": "阿里云盘",
+      "description": "阿里云盘 OAuth 驱动（支持扫码登录、Refresh Token 自动续签、备份盘/资源库切换与 302 直链）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/alipan/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "123pan",
+      "category": "storage",
+      "display_name": "123 云盘",
+      "description": "123 云盘开放平台驱动（支持 OAuth2 令牌自动续签、离线下载与 302 直链播放）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/123pan/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "cloud189",
+      "category": "storage",
+      "display_name": "天翼云盘",
+      "description": "天翼云盘原生驱动（支持扫码登录、自动续期与 302 直链播放）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/cloud189/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "guangyapan",
+      "category": "storage",
+      "display_name": "光鸭云盘",
+      "description": "光鸭云盘官方 OpenAPI 驱动（支持设备码扫码授权、文件管理、离线下载与 302 直链播放）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/guangyapan/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "pansou",
+      "category": "source",
+      "display_name": "PanSou 多网盘聚合源",
+      "description": "PanSou 聚合网盘搜索源（支持 115 / 夸克 / 阿里 / 天翼等云盘筛选与被动 Feed）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/pansou/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "dian115",
+      "category": "source",
+      "display_name": "颠影（MADREEL）115 影视库",
+      "description": "点115 / MADREEL 协议源（多账号池、Turnstile、积分预算护栏、大包/公开合集与 11 项标准动作）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/dian115/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "anime",
+      "category": "source",
+      "display_name": "动漫 / 公开 BT 源",
+      "description": "蜜柑计划 / Nyaa / 动漫花园番剧 RSS 订阅与磁力检索",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/anime/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "pt",
+      "category": "source",
+      "display_name": "声明式 PT 站点引擎",
+      "description": "内置 28 个中文 PT 站点 + NexusPHP / M-Team API / Torznab / 自定义适配包",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/pt/manifest.json",
+      "platforms": []
+    },
+    {
+      "id": "transmission",
+      "category": "downloader",
+      "display_name": "Transmission 下载器",
+      "description": "Transmission JSON-RPC 客户端（全任务控制、限速、种子上传与路径自动探测）",
+      "latest_version": "0.1.0",
+      "api_version": "vfs.v1",
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/transmission/manifest.json",
+      "platforms": []
+    }
+  ]
+}

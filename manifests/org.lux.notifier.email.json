@@ -11,6 +11,10 @@
   },
   "type": "notification",
   "category": "NOTIFICATION",
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
   "capabilities": [
     "notification.send"
   ],

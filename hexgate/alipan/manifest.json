@@ -1,0 +1,14 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "alipan",
+  "category": "storage",
+  "display_name": "阿里云盘",
+  "description": "阿里云盘 OAuth 驱动（支持扫码登录、Refresh Token 自动续签、备份盘/资源库切换与 302 直链）",
+  "version": "0.1.0",
+  "api_version": "vfs.v1",
+  "binary": "hexgate-driver-alipan",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {}
+}

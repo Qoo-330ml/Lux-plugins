@@ -11,7 +11,13 @@
   },
   "type": "notification",
   "category": "NOTIFICATION",
-  "capabilities": ["notification.send"],
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
+  "capabilities": [
+    "notification.send"
+  ],
   "configFields": [
     {
       "key": "secret",
@@ -28,8 +34,14 @@
       "required": false,
       "defaultValue": "feishu",
       "options": [
-        {"value": "feishu", "label": "飞书（open.feishu.cn）"},
-        {"value": "lark", "label": "Lark（open.larksuite.com）"}
+        {
+          "value": "feishu",
+          "label": "飞书（open.feishu.cn）"
+        },
+        {
+          "value": "lark",
+          "label": "Lark（open.larksuite.com）"
+        }
       ],
       "description": "选择机器人所属集群，决定默认 API 基址。"
     },
@@ -47,14 +59,22 @@
       "required": false,
       "defaultValue": "post",
       "options": [
-        {"value": "post", "label": "富文本 post"},
-        {"value": "text", "label": "纯文本 text"}
+        {
+          "value": "post",
+          "label": "富文本 post"
+        },
+        {
+          "value": "text",
+          "label": "纯文本 text"
+        }
       ],
       "description": "post 使用飞书富文本消息，text 使用纯文本消息；通知正文始终原样来自 Lux 核心。"
     }
   ],
   "permissions": {
-    "network": ["*"],
+    "network": [
+      "*"
+    ],
     "filesystem": []
   },
   "files": []

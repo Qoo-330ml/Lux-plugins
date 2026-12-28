@@ -35,8 +35,10 @@ def main() -> None:
             "formatVersion": 1,
             "name": "Lux Plugins",
             "description": "Lux 官方插件目录",
+            "hexgateRegistry": "hexgate/registry.json",
         }
         grouped = {}
+    result.setdefault("hexgateRegistry", "hexgate/registry.json")
     for plugin_id in removed_ids:
         grouped.pop(plugin_id, None)
 
@@ -56,6 +58,7 @@ def main() -> None:
             "runtime": manifest["runtime"]["kind"],
             "providerKey": manifest.get("providerKey"),
             "aliases": manifest.get("aliases", []),
+            "compatibleEditions": manifest.get("compatibleEditions", ["lux", "lux-hexgate"]),
             "capabilities": manifest.get("capabilities", []),
             "packages": [],
         }

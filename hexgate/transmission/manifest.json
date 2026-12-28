@@ -1,0 +1,14 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "transmission",
+  "category": "downloader",
+  "display_name": "Transmission 下载器",
+  "description": "Transmission JSON-RPC 客户端（全任务控制、限速、种子上传与路径自动探测）",
+  "version": "0.1.0",
+  "api_version": "vfs.v1",
+  "binary": "hexgate-downloader-transmission",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {}
+}

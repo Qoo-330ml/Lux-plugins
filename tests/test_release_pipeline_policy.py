@@ -300,8 +300,51 @@ class ReleasePipelinePolicyTests(unittest.TestCase):
                 [["release", "view", "--repo", "Qoo-330ml/Lux-plugins", "org.example.alpha"]],
             )
 
+    def test_manifests_and_index_declare_compatible_editions_and_hexgate_registry(self):
+        standard_only = {"org.lux.intro-outro-detector", "org.lux.strm-media-info"}
+        valid_editions = {"lux", "lux-hexgate"}
+        index = json.loads((ROOT / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index.get("hexgateRegistry"), "hexgate/registry.json")
+        index_by_id = {entry["id"]: entry for entry in index["plugins"]}
 
-def write_package(path: Path, plugin_id: str, version: str) -> None:
+        for manifest_path in sorted((ROOT / "manifests").glob("*.json")):
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            plugin_id = manifest["id"]
+            editions = manifest.get("compatibleEditions")
+            self.assertIsInstance(editions, list, manifest_path.name)
+            self.assertTrue(editions and set(editions).issubset(valid_editions), manifest_path.name)
+            expected = ["lux"] if plugin_id in standard_only else ["lux", "lux-hexgate"]
+            self.assertEqual(editions, expected, plugin_id)
+            self.assertIn(plugin_id, index_by_id)
+            self.assertEqual(index_by_id[plugin_id].get("compatibleEditions"), expected, plugin_id)
+
+    def test_generate_index_propagates_compatible_editions_and_hexgate_registry(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary = Path(temporary_directory)
+            artifacts = temporary / "artifacts"
+            package = artifacts / "x86_64" / "org.example.standard-1.0.0-linux-x86_64.zip"
+            write_package(package, "org.example.standard", "1.0.0", compatible_editions=["lux"])
+            output = temporary / "index.json"
+
+            subprocess.run([
+                sys.executable,
+                str(ROOT / "scripts/generate-index.py"),
+                "--artifacts", str(artifacts),
+                "--repository", "Qoo-330ml/Lux-plugins",
+                "--output", str(output),
+            ], check=True)
+
+            generated = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(generated.get("hexgateRegistry"), "hexgate/registry.json")
+            self.assertEqual(generated["plugins"][0].get("compatibleEditions"), ["lux"])
+
+
+def write_package(
+    path: Path,
+    plugin_id: str,
+    version: str,
+    compatible_editions: list[str] | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     manifest = {
         "id": plugin_id,
@@ -312,6 +355,8 @@ def write_package(path: Path, plugin_id: str, version: str) -> None:
         "runtime": {"kind": "process"},
         "capabilities": [],
     }
+    if compatible_editions is not None:
+        manifest["compatibleEditions"] = compatible_editions
     with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr("manifest.json", json.dumps(manifest))
 

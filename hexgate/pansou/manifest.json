@@ -1,0 +1,14 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "pansou",
+  "category": "source",
+  "display_name": "PanSou 多网盘聚合源",
+  "description": "PanSou 聚合网盘搜索源（支持 115 / 夸克 / 阿里 / 天翼等云盘筛选与被动 Feed）",
+  "version": "0.1.0",
+  "api_version": "vfs.v1",
+  "binary": "hexgate-source-pansou",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {}
+}

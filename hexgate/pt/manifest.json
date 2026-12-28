@@ -1,0 +1,14 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "pt",
+  "category": "source",
+  "display_name": "声明式 PT 站点引擎",
+  "description": "内置 28 个中文 PT 站点 + NexusPHP / M-Team API / Torznab / 自定义适配包",
+  "version": "0.1.0",
+  "api_version": "vfs.v1",
+  "binary": "hexgate-source-pt",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {}
+}

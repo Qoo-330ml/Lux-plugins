@@ -6,13 +6,35 @@
   "version": "__VERSION__",
   "apiVersion": 1,
   "providerKey": "douban",
-  "aliases": ["douban"],
-  "runtime": {"kind": "process", "entrypoint": "__ENTRYPOINT__"},
+  "aliases": [
+    "douban"
+  ],
+  "runtime": {
+    "kind": "process",
+    "entrypoint": "__ENTRYPOINT__"
+  },
   "type": "metadata",
   "category": "SCRAPER",
-  "supportedItemTypes": ["Movie", "Series", "Season"],
-  "capabilities": ["metadata.search", "metadata.get", "metadata.bundle", "metadata.images", "metadata.credits", "metadata.externalIds", "metadata.trailers"],
-  "configFields": [{
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
+  "supportedItemTypes": [
+    "Movie",
+    "Series",
+    "Season"
+  ],
+  "capabilities": [
+    "metadata.search",
+    "metadata.get",
+    "metadata.bundle",
+    "metadata.images",
+    "metadata.credits",
+    "metadata.externalIds",
+    "metadata.trailers"
+  ],
+  "configFields": [
+    {
       "key": "requestIntervalMs",
       "label": "请求间隔（毫秒）",
       "type": "number",
@@ -22,7 +44,8 @@
       "minimum": 0,
       "maximum": 60000,
       "description": "豆瓣请求之间的最小间隔，建议保留默认值。"
-    }],
+    }
+  ],
   "permissions": {
     "network": [
       "frodo.douban.com",
@@ -38,7 +61,9 @@
       "img8.doubanio.com",
       "img9.doubanio.com"
     ],
-    "filesystem": ["plugin-cache"]
+    "filesystem": [
+      "plugin-cache"
+    ]
   },
   "files": []
 }

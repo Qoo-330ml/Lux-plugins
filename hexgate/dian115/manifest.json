@@ -1,0 +1,14 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "dian115",
+  "category": "source",
+  "display_name": "颠影（MADREEL）115 影视库",
+  "description": "点115 / MADREEL 协议源（多账号池、Turnstile、积分预算护栏、大包/公开合集与 11 项标准动作）",
+  "version": "0.1.0",
+  "api_version": "vfs.v1",
+  "binary": "hexgate-source-dian115",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {}
+}

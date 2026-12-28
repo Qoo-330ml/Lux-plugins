@@ -1,0 +1,14 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "anime",
+  "category": "source",
+  "display_name": "动漫 / 公开 BT 源",
+  "description": "蜜柑计划 / Nyaa / 动漫花园番剧 RSS 订阅与磁力检索",
+  "version": "0.1.0",
+  "api_version": "vfs.v1",
+  "binary": "hexgate-source-anime",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {}
+}

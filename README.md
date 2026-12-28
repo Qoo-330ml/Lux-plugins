@@ -27,6 +27,36 @@ Release 并刷新 `index.json`。
 `docs/` 记录各插件来源与许可证审查等实现细节。单个插件的具体边界、配置项和限制以该插件的
 manifest 与源码为准。
 
+## 适用版本区分（普通 Lux vs Hexgate 融合版）
+
+每个插件均通过 `compatibleEditions` 字段声明适用版本（缺失时默认视为通用，向后兼容旧版 Lux）：
+
+| 标记 | 含义 | 对应插件 |
+| --- | --- | --- |
+| `["lux", "lux-hexgate"]` | **通用插件**（普通版与 Hexgate 融合版均可用） | 14 个 `org.lux.*` 刮削/弹幕/通知/迁移/工具插件 |
+| `["lux"]` | **仅普通 Lux**（依赖宿主 FFmpeg / ffprobe） | `org.lux.intro-outro-detector`、外置 `org.lux.strm-media-info`（融合版已内置纯 Rust 版） |
+| `["lux-hexgate"]` | **仅 Hexgate 融合版 Lux**（`vfs.v1` 独立 UDS 插件） | `hexgate/` 下全部 11 个非核心云盘驱动 / 资源源 / 下载器插件 |
+
+## Hexgate 融合版外置插件（`hexgate/`）
+
+Hexgate 融合版 Lux 默认内置 3 个核心能力（`115`、`tg`、`qbittorrent`），其余 11 个非核心驱动、资源源和下载器以纯 Rust `vfs.v1` 独立插件进程形式发布在本仓库 `hexgate/` 目录，并由 `index.json` 的 `hexgateRegistry: "hexgate/registry.json"` 联动索引：
+
+- **云盘存储驱动（6）**：`webdav`、`openlist`、`alipan`、`123pan`、`cloud189`、`guangyapan`
+- **资源搜索源（4）**：`pansou`、`dian115`、`anime`、`pt`
+- **下载器（1）**：`transmission`
+
+目录布局与发布规则：
+
+```text
+hexgate/
+  Cargo.toml              独立的 Rust workspace（sdk / drivers / sources / downloaders）
+  plugins.json            11 个 Hexgate 插件的发布清单与版本号
+  registry.json           生成的 Hexgate 插件注册表（由 CI 自动更新）
+  <id>/manifest.json      每个插件的平台产物（linux/amd64、linux/arm64）与 SHA-256 清单
+```
+
+发布工作流在 `hexgate/plugins.json` 新增插件或提升版本号时自动触发，按 `hexgate.<id>` tag 发布确定性 `.tar.gz` 资产（同样遵循不可变资产保护）并刷新 `hexgate/registry.json` 与各插件 `manifest.json`。
+
 ## 安装
 
 在 Lux 管理界面打开插件商店安装即可。Lux 会校验 ZIP 与 manifest，再解压到 `/config/plugins`，

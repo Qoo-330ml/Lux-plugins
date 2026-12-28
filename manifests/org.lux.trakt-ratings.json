@@ -11,6 +11,10 @@
   },
   "type": "metadata",
   "category": "SCRAPER",
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
   "providerKey": "trakt",
   "aliases": [
     "trakt"

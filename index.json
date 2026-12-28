@@ -2,6 +2,7 @@
   "formatVersion": 1,
   "name": "Lux Plugins",
   "description": "Lux 官方插件目录",
+  "hexgateRegistry": "hexgate/registry.json",
   "plugins": [
     {
       "id": "org.lux.danmaku",
@@ -12,6 +13,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "danmaku.match",
         "danmaku.search",
@@ -42,6 +47,10 @@
       "providerKey": "douban",
       "aliases": [
         "douban"
+      ],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
       ],
       "capabilities": [
         "metadata.search",
@@ -76,6 +85,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "migration.emby"
       ],
@@ -103,6 +116,9 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux"
+      ],
       "capabilities": [
         "chapters.detect"
       ],
@@ -130,6 +146,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "ip.location"
       ],
@@ -157,6 +177,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "login_background.get"
       ],
@@ -184,6 +208,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "notification.send"
       ],
@@ -211,6 +239,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "notification.send"
       ],
@@ -238,6 +270,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "notification.send"
       ],
@@ -265,6 +301,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "notification.send"
       ],
@@ -292,6 +332,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "ip.location"
       ],
@@ -319,6 +363,9 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux"
+      ],
       "capabilities": [
         "media.probe",
         "emby.route",
@@ -348,6 +395,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "chapters.lookup"
       ],
@@ -376,6 +427,10 @@
       "providerKey": "tmdb",
       "aliases": [
         "tmdb"
+      ],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
       ],
       "capabilities": [
         "metadata.search",
@@ -412,6 +467,10 @@
       "aliases": [
         "trakt"
       ],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "ratings.lookup",
         "ratings.search",
@@ -441,6 +500,10 @@
       "runtime": "process",
       "providerKey": null,
       "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
       "capabilities": [
         "notification.send"
       ],

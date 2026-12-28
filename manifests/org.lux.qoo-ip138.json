@@ -5,12 +5,26 @@
   "description": "通过 ipshudi.com 查询公网 IP 的归属地信息。",
   "version": "__VERSION__",
   "apiVersion": 1,
-  "runtime": {"kind": "process", "entrypoint": "__ENTRYPOINT__"},
+  "runtime": {
+    "kind": "process",
+    "entrypoint": "__ENTRYPOINT__"
+  },
   "type": "ip_location",
   "category": "NETWORK",
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
   "supportedItemTypes": [],
-  "capabilities": ["ip.location"],
+  "capabilities": [
+    "ip.location"
+  ],
   "configFields": [],
-  "permissions": {"network": ["www.ipshudi.com"], "filesystem": []},
+  "permissions": {
+    "network": [
+      "www.ipshudi.com"
+    ],
+    "filesystem": []
+  },
   "files": []
 }

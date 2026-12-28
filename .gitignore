@@ -1,5 +1,9 @@
 /target/
+/hexgate/target/
 /dist/
+/dist-hexgate/
+/hexgate-artifacts/
+/.tmp/
 __pycache__/
 .DS_Store
 

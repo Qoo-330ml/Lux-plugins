@@ -1,0 +1,14 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "webdav",
+  "category": "storage",
+  "display_name": "WebDAV",
+  "description": "标准 WebDAV 存储驱动（支持 PROPFIND / Basic 认证与代理流式播放）",
+  "version": "0.1.0",
+  "api_version": "vfs.v1",
+  "binary": "hexgate-driver-webdav",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {}
+}

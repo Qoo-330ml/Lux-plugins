@@ -5,16 +5,58 @@
   "description": "从 Emby 迁移用户资料、媒体状态、播放位置、次数、最近播放时间和收藏；仅支持 Emby 到 Lux。",
   "version": "__VERSION__",
   "apiVersion": 1,
-  "runtime": {"kind": "process", "entrypoint": "__ENTRYPOINT__"},
+  "runtime": {
+    "kind": "process",
+    "entrypoint": "__ENTRYPOINT__"
+  },
   "type": "data_migration",
   "category": "MIGRATION",
-  "supportedItemTypes": ["Movie", "Series", "Season", "Episode", "Person"],
-  "capabilities": ["migration.emby"],
-  "configFields": [
-    {"key": "baseUrl", "label": "Emby 地址", "type": "text", "required": true, "sensitive": false, "description": "填写 Emby Server 的 HTTP(S) 基础地址，不要附带 API 路径、查询参数或凭据。"},
-    {"key": "apiKey", "label": "Emby API Key", "type": "password", "required": true, "sensitive": true, "description": "只保存在 Lux 插件配置中，用于读取 Emby 数据。"},
-    {"key": "allowPrivateNetwork", "label": "允许连接局域网地址", "type": "toggle", "required": false, "sensitive": false, "defaultValue": false, "description": "Emby 位于局域网或私有网络时开启。"}
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
   ],
-  "permissions": {"network": ["user-configured-emby"], "filesystem": []},
+  "supportedItemTypes": [
+    "Movie",
+    "Series",
+    "Season",
+    "Episode",
+    "Person"
+  ],
+  "capabilities": [
+    "migration.emby"
+  ],
+  "configFields": [
+    {
+      "key": "baseUrl",
+      "label": "Emby 地址",
+      "type": "text",
+      "required": true,
+      "sensitive": false,
+      "description": "填写 Emby Server 的 HTTP(S) 基础地址，不要附带 API 路径、查询参数或凭据。"
+    },
+    {
+      "key": "apiKey",
+      "label": "Emby API Key",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "description": "只保存在 Lux 插件配置中，用于读取 Emby 数据。"
+    },
+    {
+      "key": "allowPrivateNetwork",
+      "label": "允许连接局域网地址",
+      "type": "toggle",
+      "required": false,
+      "sensitive": false,
+      "defaultValue": false,
+      "description": "Emby 位于局域网或私有网络时开启。"
+    }
+  ],
+  "permissions": {
+    "network": [
+      "user-configured-emby"
+    ],
+    "filesystem": []
+  },
   "files": []
 }
