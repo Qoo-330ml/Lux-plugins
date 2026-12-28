@@ -28,6 +28,14 @@ const FINGERPRINT_POINT_DURATION_TICKS: i64 = 1_238_095;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(unix)]
+    if let Some(uds_args) =
+        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(std::io::Error::other)?
+    {
+        luxd::plugin_sdk::serve_uds_rpc(uds_args, handle_request).await?;
+        return Ok(());
+    }
+
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();

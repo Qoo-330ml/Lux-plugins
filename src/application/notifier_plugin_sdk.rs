@@ -174,27 +174,116 @@ pub struct NotifierIdentity {
 /// ```
 pub async fn run_notifier<F, Fut>(handler: F) -> io::Result<()>
 where
-    F: FnMut(NotificationSendRpcRequest) -> Fut,
-    Fut: Future<Output = NotificationSendRpcResult>,
+    F: Fn(NotificationSendRpcRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = NotificationSendRpcResult> + Send + 'static,
 {
+    #[cfg(unix)]
+    if let Some(uds_args) =
+        crate::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
+    {
+        return run_notifier_uds(uds_args, None, handler).await;
+    }
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     run_notifier_session(stdin, stdout, handler).await
 }
 
-/// Runs the notification plugin loop over stdin/stdout with explicit plugin identity for
-/// `plugin.hello` diagnostics.
+/// Runs the notification plugin loop over UDS HTTP (`lux-uds.v1`, when `--socket` is passed) or
+/// stdin/stdout with explicit plugin identity for `plugin.hello` diagnostics.
 pub async fn run_notifier_with_identity<F, Fut>(
     identity: NotifierIdentity,
     handler: F,
 ) -> io::Result<()>
 where
-    F: FnMut(NotificationSendRpcRequest) -> Fut,
-    Fut: Future<Output = NotificationSendRpcResult>,
+    F: Fn(NotificationSendRpcRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = NotificationSendRpcResult> + Send + 'static,
 {
+    #[cfg(unix)]
+    if let Some(uds_args) =
+        crate::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
+    {
+        return run_notifier_uds(uds_args, Some(identity), handler).await;
+    }
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     run_notifier_session_with_identity(stdin, stdout, Some(identity), handler).await
+}
+
+#[cfg(unix)]
+async fn run_notifier_uds<F, Fut>(
+    args: crate::plugin_sdk::UdsCliArgs,
+    identity: Option<NotifierIdentity>,
+    handler: F,
+) -> io::Result<()>
+where
+    F: Fn(NotificationSendRpcRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = NotificationSendRpcResult> + Send + 'static,
+{
+    let handler = std::sync::Arc::new(handler);
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SENDS));
+    crate::plugin_sdk::serve_uds_rpc(args, move |request| {
+        let handler = std::sync::Arc::clone(&handler);
+        let permits = std::sync::Arc::clone(&permits);
+        async move {
+            match request.method.as_str() {
+                "plugin.hello" => PluginResponse {
+                    id: request.id,
+                    result: Some(hello_payload(identity)),
+                    error: None,
+                },
+                "plugin.health" => PluginResponse {
+                    id: request.id,
+                    result: Some(health_payload()),
+                    error: None,
+                },
+                "plugin.shutdown" => PluginResponse {
+                    id: request.id,
+                    result: Some(json!({ "accepted": true })),
+                    error: None,
+                },
+                NOTIFICATION_SEND_METHOD => {
+                    let Ok(params) =
+                        serde_json::from_value::<NotificationSendRpcRequest>(request.params)
+                    else {
+                        return error_response(
+                            &request.id,
+                            PLUGIN_INVALID_REQUEST,
+                            "notification send request is invalid".to_owned(),
+                        );
+                    };
+                    let _permit = match permits.acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            return error_response(
+                                &request.id,
+                                PLUGIN_INTERNAL_ERROR,
+                                "notifier concurrency limiter closed".to_owned(),
+                            );
+                        }
+                    };
+                    let result = (handler)(params).await;
+                    match serde_json::to_value(result) {
+                        Ok(result) => PluginResponse {
+                            id: request.id,
+                            result: Some(result),
+                            error: None,
+                        },
+                        Err(error) => error_response(
+                            &request.id,
+                            PLUGIN_INTERNAL_ERROR,
+                            format!("failed to encode notification result: {error}"),
+                        ),
+                    }
+                }
+                _ => error_response(
+                    &request.id,
+                    PLUGIN_UNSUPPORTED_METHOD,
+                    format!("unsupported plugin method: {}", request.method),
+                ),
+            }
+        }
+    })
+    .await
 }
 
 /// Runs the notification plugin loop over arbitrary streams.

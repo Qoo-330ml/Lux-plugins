@@ -1,10 +1,12 @@
+import hashlib
 import importlib.util
 import json
+import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = ROOT / "scripts"
@@ -73,14 +75,15 @@ class HexgateReleasePipelineTest(unittest.TestCase):
         self.assertEqual(inc["removedPluginIds"], ["legacy"])
         self.assertTrue(inc["hasWork"])
 
-    def test_deterministic_tar_gz_packaging_and_registry_generation(self):
+    def test_deterministic_unified_zip_packaging_registry_and_single_index_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bin_dir_amd64 = root / "bin-amd64"
             bin_dir_arm64 = root / "bin-arm64"
             bin_dir_amd64.mkdir()
             bin_dir_arm64.mkdir()
-            (bin_dir_amd64 / "hexgate-driver-webdav").write_bytes(b"\x7fELFfake-amd64-binary")
+            amd64_payload = b"\x7fELFfake-amd64-binary"
+            (bin_dir_amd64 / "hexgate-driver-webdav").write_bytes(amd64_payload)
             (bin_dir_arm64 / "hexgate-driver-webdav").write_bytes(b"\x7fELFfake-arm64-binary")
 
             catalog = [
@@ -90,7 +93,7 @@ class HexgateReleasePipelineTest(unittest.TestCase):
                     "display_name": "WebDAV",
                     "description": "WebDAV driver",
                     "binary": "hexgate-driver-webdav",
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "compatibleEditions": ["lux-hexgate"],
                 },
                 {
@@ -99,7 +102,7 @@ class HexgateReleasePipelineTest(unittest.TestCase):
                     "display_name": "Transmission",
                     "description": "Transmission client",
                     "binary": "hexgate-downloader-transmission",
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "compatibleEditions": ["lux-hexgate"],
                 },
             ]
@@ -113,15 +116,30 @@ class HexgateReleasePipelineTest(unittest.TestCase):
                 catalog, ["webdav"], bin_dir_amd64, "linux", "amd64", out2 / "amd64"
             )
             self.assertEqual(meta1[0]["sha256"], meta2[0]["sha256"])
+            self.assertEqual(meta1[0]["archive"], "org.hexgate.webdav-0.2.0-linux-x86_64.zip")
+            self.assertEqual(meta1[0]["protocol"], "lux-uds.v1")
+            self.assertEqual(meta1[0]["transport"], "uds-http")
 
-            # Verify archive member name and executable permission 0755
+            # Verify unified .zip structure: manifest.json (v2/api3/uds-http) + bin/<binary> (0755)
             archive_path = out1 / "amd64" / meta1[0]["archive"]
-            with tarfile.open(archive_path, "r:gz") as tar:
-                members = tar.getmembers()
-                self.assertEqual(len(members), 1)
-                self.assertEqual(members[0].name, "hexgate-driver-webdav")
-                self.assertEqual(members[0].mode, 0o755)
-                self.assertEqual(members[0].mtime, 0)
+            with ZipFile(archive_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertEqual(names, {"manifest.json", "bin/hexgate-driver-webdav"})
+                bin_info = zf.getinfo("bin/hexgate-driver-webdav")
+                self.assertEqual((bin_info.external_attr >> 16) & 0o777, 0o755)
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["formatVersion"], 2)
+                self.assertEqual(manifest["apiVersion"], 3)
+                self.assertEqual(manifest["id"], "org.hexgate.webdav")
+                self.assertEqual(manifest["aliases"], ["webdav"])
+                self.assertEqual(manifest["type"], "vfs_storage")
+                self.assertEqual(manifest["category"], "STORAGE")
+                self.assertEqual(manifest["runtime"]["transport"], "uds-http")
+                self.assertEqual(manifest["runtime"]["entrypoint"], "bin/hexgate-driver-webdav")
+                self.assertEqual(
+                    manifest["files"][0]["sha256"],
+                    hashlib.sha256(amd64_payload).hexdigest(),
+                )
 
             hexgate_build.package_hexgate_plugins(
                 catalog, ["webdav"], bin_dir_arm64, "linux", "arm64", out1 / "arm64"
@@ -136,10 +154,10 @@ class HexgateReleasePipelineTest(unittest.TestCase):
                     {
                         "schema": "hexgate.plugin.v1",
                         "id": "transmission",
-                        "version": "0.1.0",
+                        "version": "0.2.0",
                         "artifacts": {
                             "linux/amd64": {
-                                "url": "https://example.com/tr.tar.gz",
+                                "url": "https://example.com/org.hexgate.transmission-0.2.0-linux-x86_64.zip",
                                 "sha256": "deadbeef",
                                 "size": 42,
                                 "released_at": "2026-01-01T00:00:00Z",
@@ -164,6 +182,7 @@ class HexgateReleasePipelineTest(unittest.TestCase):
             webdav_entry = next(p for p in reg["plugins"] if p["id"] == "webdav")
             self.assertEqual(webdav_entry["compatibleEditions"], ["lux-hexgate"])
             self.assertEqual(webdav_entry["platforms"], ["linux/amd64", "linux/arm64"])
+            self.assertEqual(webdav_entry["transport"], "uds-http")
             self.assertEqual(
                 webdav_entry["manifest_url"],
                 "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/webdav/manifest.json",
@@ -172,6 +191,60 @@ class HexgateReleasePipelineTest(unittest.TestCase):
             # Transmission existing artifact was preserved
             tr_entry = next(p for p in reg["plugins"] if p["id"] == "transmission")
             self.assertEqual(tr_entry["platforms"], ["linux/amd64"])
+
+            # Verify merging hexgate registry into unified index.json
+            empty_artifacts = root / "empty"
+            empty_artifacts.mkdir()
+            existing_index = root / "existing-index.json"
+            existing_index.write_text(
+                json.dumps(
+                    {
+                        "formatVersion": 1,
+                        "name": "Lux Plugins",
+                        "plugins": [
+                            {
+                                "id": "org.lux.tmdb",
+                                "name": "TMDb",
+                                "category": "METADATA",
+                                "version": "0.1.15",
+                                "runtime": "process",
+                                "transport": "uds-http",
+                                "packages": [],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            unified_out = root / "index.json"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "generate-index.py"),
+                    "--artifacts",
+                    str(empty_artifacts),
+                    "--repository",
+                    "Qoo-330ml/Lux-plugins",
+                    "--existing",
+                    str(existing_index),
+                    "--hexgate-dir",
+                    str(hexgate_dir),
+                    "--output",
+                    str(unified_out),
+                ],
+                check=True,
+            )
+            unified = json.loads(unified_out.read_text(encoding="utf-8"))
+            by_id = {p["id"]: p for p in unified["plugins"]}
+            self.assertEqual(
+                set(by_id.keys()),
+                {"org.lux.tmdb", "org.hexgate.webdav", "org.hexgate.transmission"},
+            )
+            self.assertEqual(by_id["org.hexgate.webdav"]["type"], "vfs_storage")
+            self.assertEqual(by_id["org.hexgate.webdav"]["transport"], "uds-http")
+            self.assertEqual(by_id["org.hexgate.webdav"]["aliases"], ["webdav"])
+            self.assertEqual(len(by_id["org.hexgate.webdav"]["packages"]), 2)
+            self.assertEqual(by_id["org.hexgate.transmission"]["type"], "vfs_downloader")
 
             # Verify immutable publish guard
             existing_hashes = hexgate_publish.load_existing_manifest_hashes(hexgate_dir)

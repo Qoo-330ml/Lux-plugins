@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct PluginHealth {
     #[serde(default)]
     pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
     #[serde(default)]
     pub plugin_id: String,
     #[serde(default)]

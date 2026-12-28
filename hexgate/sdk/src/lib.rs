@@ -37,12 +37,18 @@ use uuid::Uuid;
 
 pub use types::*;
 
+/// Unified UDS HTTP protocol identifier shared across Lux and Hexgate plugins.
+pub const LUX_UDS_PROTOCOL: &str = "lux-uds.v1";
 /// Wire protocol version.
 pub const VFS_API_VERSION: &str = "vfs.v1";
 /// Environment variable injected by Hexgate's supervisor.
 pub const PLUGIN_MAGIC_ENV: &str = "HEXGATE_PLUGIN_MAGIC";
 /// Expected magic value for [`PLUGIN_MAGIC_ENV`].
 pub const PLUGIN_MAGIC_VALUE: &str = "hexgate.vfs.v1";
+/// Unified handshake environment variable injected by Lux/Hexgate supervisors.
+pub const LUX_PLUGIN_MAGIC_ENV: &str = "LUX_PLUGIN_MAGIC";
+/// Expected magic value for [`LUX_PLUGIN_MAGIC_ENV`].
+pub const LUX_PLUGIN_MAGIC_VALUE: &str = "lux.uds.v1";
 /// Edition tag declared by all Hexgate `vfs.v1` plugins.
 pub const HEXGATE_EDITION_TAG: &str = "lux-hexgate";
 
@@ -137,17 +143,24 @@ impl PluginCliArgs {
     }
 }
 
-/// Validates `HEXGATE_PLUGIN_MAGIC` unless `-allow-standalone` is set.
+/// Validates `HEXGATE_PLUGIN_MAGIC=hexgate.vfs.v1` or `LUX_PLUGIN_MAGIC=lux.uds.v1` unless
+/// `-allow-standalone` is set.
 pub fn validate_magic_env(allow_standalone: bool) -> std::result::Result<(), String> {
     if allow_standalone {
         return Ok(());
     }
-    match std::env::var(PLUGIN_MAGIC_ENV) {
-        Ok(val) if val.trim() == PLUGIN_MAGIC_VALUE => Ok(()),
-        _ => Err(format!(
-            "refusing to run outside Hexgate supervisor ({PLUGIN_MAGIC_ENV} != {PLUGIN_MAGIC_VALUE}); pass -allow-standalone for manual debugging"
-        )),
+    let hex_ok = std::env::var(PLUGIN_MAGIC_ENV)
+        .map(|val| val.trim() == PLUGIN_MAGIC_VALUE)
+        .unwrap_or(false);
+    let lux_ok = std::env::var(LUX_PLUGIN_MAGIC_ENV)
+        .map(|val| val.trim() == LUX_PLUGIN_MAGIC_VALUE)
+        .unwrap_or(false);
+    if hex_ok || lux_ok {
+        return Ok(());
     }
+    Err(format!(
+        "refusing to run outside supervisor ({PLUGIN_MAGIC_ENV}={PLUGIN_MAGIC_VALUE} or {LUX_PLUGIN_MAGIC_ENV}={LUX_PLUGIN_MAGIC_VALUE} required); pass -allow-standalone for manual debugging"
+    ))
 }
 
 /// Parses a `PUT /v1/instances/{id}` JSON payload into a [`PluginInstanceConfig`].
@@ -364,6 +377,7 @@ struct ServerState {
     backend: Arc<dyn PluginBackend>,
     boot_id: String,
     state_dir: PathBuf,
+    shutdown: Arc<tokio::sync::Notify>,
 }
 
 fn hex_error_to_response(err: HexError) -> Response {
@@ -406,18 +420,29 @@ fn unwrap_params(body: Value) -> Value {
     }
 }
 
-/// Builds the full `vfs.v1` Axum router for any [`PluginBackend`].
+/// Builds the full `vfs.v1` / `lux-uds.v1` Axum router for any [`PluginBackend`].
 pub fn build_router(backend: Arc<dyn PluginBackend>, state_dir: PathBuf) -> Router {
+    build_router_with_shutdown(backend, state_dir, Arc::new(tokio::sync::Notify::new()))
+}
+
+fn build_router_with_shutdown(
+    backend: Arc<dyn PluginBackend>,
+    state_dir: PathBuf,
+    shutdown: Arc<tokio::sync::Notify>,
+) -> Router {
     let state = ServerState {
         backend,
         boot_id: Uuid::new_v4().to_string(),
         state_dir,
+        shutdown,
     };
 
     let router = Router::new()
-        // System & plugin-level endpoints
+        // System & unified lux-uds.v1 lifecycle endpoints
         .route("/v1/health", get(handle_health))
         .route("/v1/manifest", get(handle_manifest))
+        .route("/v1/lifecycle/hello", post(handle_lifecycle_hello))
+        .route("/v1/lifecycle/shutdown", post(handle_lifecycle_shutdown))
         .route("/v1/form-options", post(handle_form_options))
         .route("/v1/ui-assets/{*asset}", get(handle_ui_asset))
         .route("/v1/auth/{flow}/start", post(handle_auth_start))
@@ -553,8 +578,10 @@ pub async fn serve_uds(
         let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    let router = build_router(backend, state_dir.to_path_buf());
-    let shutdown = shutdown_signal(watch_stdin);
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let router =
+        build_router_with_shutdown(backend, state_dir.to_path_buf(), Arc::clone(&shutdown_notify));
+    let shutdown = shutdown_signal(watch_stdin, shutdown_notify);
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await;
@@ -564,7 +591,7 @@ pub async fn serve_uds(
 }
 
 #[cfg(unix)]
-async fn shutdown_signal(watch_stdin: bool) {
+async fn shutdown_signal(watch_stdin: bool, notify: Arc<tokio::sync::Notify>) {
     let stdin_eof = async move {
         if !watch_stdin {
             std::future::pending::<()>().await;
@@ -594,6 +621,7 @@ async fn shutdown_signal(watch_stdin: bool) {
     };
 
     tokio::select! {
+        _ = notify.notified() => {}
         _ = stdin_eof => {}
         _ = ctrl_c => {}
         _ = sigterm => {}
@@ -607,11 +635,34 @@ async fn shutdown_signal(watch_stdin: bool) {
 async fn handle_health(State(st): State<ServerState>) -> Json<PluginHealth> {
     Json(PluginHealth {
         status: "ok".to_owned(),
+        protocol: LUX_UDS_PROTOCOL.to_owned(),
         plugin_id: st.backend.plugin_id().to_owned(),
         api_version: VFS_API_VERSION.to_owned(),
         boot_id: st.boot_id.clone(),
         instances: st.backend.instance_count(),
     })
+}
+
+async fn handle_lifecycle_hello(State(st): State<ServerState>) -> Json<Value> {
+    let manifest = st.backend.manifest();
+    Json(json!({
+        "result": {
+            "id": st.backend.plugin_id(),
+            "protocol": LUX_UDS_PROTOCOL,
+            "apiVersion": VFS_API_VERSION,
+            "bootId": st.boot_id,
+            "manifest": manifest,
+        }
+    }))
+}
+
+async fn handle_lifecycle_shutdown(State(st): State<ServerState>) -> Json<Value> {
+    st.shutdown.notify_waiters();
+    Json(json!({
+        "result": {
+            "accepted": true
+        }
+    }))
 }
 
 async fn handle_manifest(State(st): State<ServerState>) -> Json<Value> {
@@ -1627,8 +1678,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.status, "ok");
+        assert_eq!(health.protocol, "lux-uds.v1");
         assert_eq!(health.plugin_id, "dummy");
         assert_eq!(health.api_version, "vfs.v1");
+
+        let hello: Value = client
+            .post("http://localhost/v1/lifecycle/hello")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hello["result"]["protocol"], "lux-uds.v1");
+        assert_eq!(hello["result"]["id"], "dummy");
 
         let manifest: Value = client
             .get("http://localhost/v1/manifest")

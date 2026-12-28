@@ -89,11 +89,14 @@ def generate_hexgate_registry(
         manifest_doc = {
             "schema": "hexgate.plugin.v1",
             "id": plugin_id,
+            "unified_id": f"org.hexgate.{plugin_id}",
             "category": entry["category"],
             "display_name": entry["display_name"],
             "description": entry["description"],
             "version": version,
+            "protocol": "lux-uds.v1",
             "api_version": "vfs.v1",
+            "transport": "uds-http",
             "binary": entry["binary"],
             "compatibleEditions": compatible_editions,
             "artifacts": ordered_artifacts,
@@ -107,11 +110,14 @@ def generate_hexgate_registry(
         registry_plugins.append(
             {
                 "id": plugin_id,
+                "unified_id": f"org.hexgate.{plugin_id}",
                 "category": entry["category"],
                 "display_name": entry["display_name"],
                 "description": entry["description"],
                 "latest_version": version,
+                "protocol": "lux-uds.v1",
                 "api_version": "vfs.v1",
+                "transport": "uds-http",
                 "compatibleEditions": compatible_editions,
                 "manifest_url": (
                     f"https://raw.githubusercontent.com/{repository}/{branch}/"

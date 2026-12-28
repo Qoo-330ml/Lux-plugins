@@ -276,7 +276,7 @@ jobs:
         with:
           name: hexgate-packages-${{ matrix.arch }}
           path: |
-            dist-hexgate/*.tar.gz
+            dist-hexgate/*.zip
             dist-hexgate/*.meta.json
           if-no-files-found: error
 
@@ -326,7 +326,7 @@ jobs:
             --repository "$RELEASE_REPOSITORY" \
             --target "$RELEASE_TARGET" \
             --hexgate-dir hexgate
-      - name: Update Hexgate per-plugin manifests and registry
+      - name: Update Hexgate per-plugin manifests, registry, and unified index.json
         env:
           RELEASE_REPOSITORY: ${{ github.repository }}
           REMOVED_PLUGIN_IDS: ${{ needs.plan-hexgate.outputs.removed_plugin_ids }}
@@ -336,13 +336,20 @@ jobs:
             --repository "$RELEASE_REPOSITORY" \
             --remove-plugin-ids-json "$REMOVED_PLUGIN_IDS" \
             --hexgate-dir hexgate
-      - name: Commit Hexgate manifests and registry
+          mkdir -p empty-lux-artifacts
+          python3 scripts/generate-index.py \
+            --artifacts empty-lux-artifacts \
+            --repository "$RELEASE_REPOSITORY" \
+            --existing index.json \
+            --hexgate-dir hexgate \
+            --output index.json
+      - name: Commit Hexgate manifests, registry, and unified index
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add hexgate/registry.json hexgate/*/manifest.json
+          git add index.json hexgate/registry.json hexgate/*/manifest.json
           git diff --cached --quiet || (
-            git commit -m "chore(hexgate): update vfs.v1 plugin registry and manifests" &&
+            git commit -m "chore(hexgate): update unified lux-uds.v1 plugin registry and index" &&
             git pull --rebase origin main &&
             git push origin HEAD:main
           )

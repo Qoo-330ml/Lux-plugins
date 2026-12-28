@@ -804,11 +804,36 @@ impl std::error::Error for DanmakuProviderError {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let cache = Arc::new(Mutex::new(ProviderCache::default()));
+    #[cfg(unix)]
+    if let Some(uds_args) =
+        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
+    {
+        let cache = Arc::clone(&cache);
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_REQUESTS));
+        luxd::plugin_sdk::serve_uds_rpc(uds_args, move |request| {
+            let cache = Arc::clone(&cache);
+            let permits = Arc::clone(&permits);
+            async move {
+                let _permit = if matches!(
+                    request.method.as_str(),
+                    DANMAKU_MATCH_METHOD | DANMAKU_SEARCH_METHOD | DANMAKU_FETCH_METHOD
+                ) {
+                    permits.acquire_owned().await.ok()
+                } else {
+                    None
+                };
+                handle_request(request, cache).await
+            }
+        })
+        .await?;
+        return Ok(());
+    }
+
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut output = BufWriter::new(stdout);
-    let cache = Arc::new(Mutex::new(ProviderCache::default()));
     let mut inflight: Vec<Pin<Box<dyn Future<Output = PluginResponse> + Send>>> = Vec::new();
     let mut line_buf = Vec::with_capacity(4096);
 

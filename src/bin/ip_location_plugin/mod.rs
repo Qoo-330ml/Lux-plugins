@@ -175,6 +175,81 @@ where
     F: Fn(IpAddr) -> Fut + Copy + Send + Sync + 'static,
     Fut: Future<Output = Result<IpLocationRpcResult, PluginRpcError>> + Send + 'static,
 {
+    #[cfg(unix)]
+    if let Some(uds_args) =
+        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
+    {
+        let id_str = identity.id;
+        let name_str = identity.name;
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOOKUPS));
+        luxd::plugin_sdk::serve_uds_rpc(uds_args, move |request| {
+            let permits = Arc::clone(&permits);
+            async move {
+                match request.method.as_str() {
+                    "plugin.hello" => PluginResponse {
+                        id: request.id,
+                        result: Some(json!({
+                            "id": id_str,
+                            "name": name_str,
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "apiVersion": 1,
+                            "capabilities": [IP_LOCATION_CAPABILITY]
+                        })),
+                        error: None,
+                    },
+                    "plugin.health" => {
+                        let available = luxd::network::proxy_url_from_env().is_ok();
+                        PluginResponse {
+                            id: request.id,
+                            result: Some(json!({
+                                "status": if available { "ok" } else { "error" },
+                                "available": available,
+                                "configured": available
+                            })),
+                            error: None,
+                        }
+                    }
+                    "plugin.shutdown" => PluginResponse {
+                        id: request.id,
+                        result: Some(json!({"ok": true, "accepted": true})),
+                        error: None,
+                    },
+                    "ip.location" => {
+                        let _permit = match permits.acquire_owned().await {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                return error_response(
+                                    &request.id,
+                                    "PLUGIN_INTERNAL_ERROR",
+                                    "lookup concurrency limiter closed",
+                                );
+                            }
+                        };
+                        match lookup_cached(request.params, lookup_fn).await {
+                            Ok(result) => PluginResponse {
+                                id: request.id,
+                                result: Some(result),
+                                error: None,
+                            },
+                            Err(error) => PluginResponse {
+                                id: request.id,
+                                result: None,
+                                error: Some(error),
+                            },
+                        }
+                    }
+                    _ => error_response(
+                        &request.id,
+                        "PLUGIN_UNSUPPORTED_METHOD",
+                        "unsupported plugin method",
+                    ),
+                }
+            }
+        })
+        .await?;
+        return Ok(());
+    }
+
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut output = BufWriter::new(tokio::io::stdout());
     let mut line_buf = Vec::with_capacity(4096);

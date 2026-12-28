@@ -87,6 +87,25 @@ fn default_thumbnail_position_percent() -> i64 {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(unix)]
+    if let Some(uds_args) =
+        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(std::io::Error::other)?
+    {
+        let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        luxd::plugin_sdk::serve_uds_rpc(uds_args, move |request| {
+            let limiter = Arc::clone(&limiter);
+            async move {
+                if let Some((response, _)) = try_handle_lifecycle_request(&request).await {
+                    return response;
+                }
+                let _permit = limiter.acquire_owned().await.ok();
+                handle_request(request).await
+            }
+        })
+        .await?;
+        return Ok(());
+    }
+
     let reader = BufReader::new(tokio::io::stdin());
     let writer = Arc::new(Mutex::new(tokio::io::stdout()));
     serve_stdio(reader, writer).await

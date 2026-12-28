@@ -860,6 +860,22 @@ enum LookupProvider<'a> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(unix)]
+    if let Some(uds_args) =
+        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
+    {
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(RuntimeState::default()));
+        luxd::plugin_sdk::serve_uds_rpc(uds_args, move |request| {
+            let state = std::sync::Arc::clone(&state);
+            async move {
+                let mut guard = state.lock().await;
+                handle_request(request, &mut guard).await
+            }
+        })
+        .await?;
+        return Ok(());
+    }
+
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);

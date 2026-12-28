@@ -224,6 +224,45 @@ async fn write_response(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(unix)]
+    if let Some(uds_args) =
+        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(std::io::Error::other)?
+    {
+        let permits = Arc::new(Semaphore::new(MAX_RPC_CONCURRENCY));
+        luxd::plugin_sdk::serve_uds_rpc(uds_args, move |request| {
+            let permits = Arc::clone(&permits);
+            async move {
+                if request.method == "plugin.shutdown" {
+                    return PluginResponse {
+                        id: request.id,
+                        result: Some(json!({"accepted": true})),
+                        error: None,
+                    };
+                }
+                let _permit = if is_control_method(&request.method) {
+                    None
+                } else {
+                    permits.acquire_owned().await.ok()
+                };
+                let id = request.id;
+                match handle_method(&request.method, request.params).await {
+                    Ok(result) => PluginResponse {
+                        id,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(error) => PluginResponse {
+                        id,
+                        result: None,
+                        error: Some(error),
+                    },
+                }
+            }
+        })
+        .await?;
+        return Ok(());
+    }
+
     let stdin = tokio::io::stdin();
     let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
     let mut lines = BufReader::new(stdin).lines();

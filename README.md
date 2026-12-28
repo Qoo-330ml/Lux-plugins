@@ -35,11 +35,18 @@ manifest 与源码为准。
 | --- | --- | --- |
 | `["lux", "lux-hexgate"]` | **通用插件**（普通版与 Hexgate 融合版均可用） | 14 个 `org.lux.*` 刮削/弹幕/通知/迁移/工具插件 |
 | `["lux"]` | **仅普通 Lux**（依赖宿主 FFmpeg / ffprobe） | `org.lux.intro-outro-detector`、外置 `org.lux.strm-media-info`（融合版已内置纯 Rust 版） |
-| `["lux-hexgate"]` | **仅 Hexgate 融合版 Lux**（`vfs.v1` 独立 UDS 插件） | `hexgate/` 下全部 11 个非核心云盘驱动 / 资源源 / 下载器插件 |
+| `["lux-hexgate"]` | **仅 Hexgate 融合版 Lux**（`lux-uds.v1` / `vfs.v1` 独立 UDS 插件） | `hexgate/` 下全部 11 个非核心云盘驱动 / 资源源 / 下载器插件 |
+
+## 统一传输协议（`lux-uds.v1`）与单一插件目录
+
+仓库内全部 27 个公开插件（16 个 `org.lux.*` + 11 个 `org.hexgate.*`）均已统一为 **`lux-uds.v1` UDS HTTP/1.1 传输协议** 与 **统一 `.zip` 打包格式**（含 `manifest.json`、`bin/<binary>` 与 `files[].sha256`），并合并发布到仓库根目录的单一 `index.json`：
+
+- **`org.lux.*`（16 个）**：`manifest.json` 声明 `runtime.transport: "uds-http"`，二进制内置双模 SDK（`--socket` 走 `lux-uds.v1` UDS HTTP，不带 `--socket` 自动回退旧版 stdio JSON-RPC 以兼容旧版 Lux 宿主）。
+- **`org.hexgate.*`（11 个）**：纯 Rust `lux-uds.v1` / `vfs.v1` 插件，同时接受 `LUX_PLUGIN_MAGIC=lux.uds.v1` 与 `HEXGATE_PLUGIN_MAGIC=hexgate.vfs.v1`，支持 `/v1/lifecycle/{hello,shutdown}` 并在发布时同步写入 `index.json`（保留 `hexgate/registry.json` 与 `hexgate/<id>/manifest.json` 兼容旧版融合镜像）。
 
 ## Hexgate 融合版外置插件（`hexgate/`）
 
-Hexgate 融合版 Lux 默认内置 3 个核心能力（`115`、`tg`、`qbittorrent`），其余 11 个非核心驱动、资源源和下载器以纯 Rust `vfs.v1` 独立插件进程形式发布在本仓库 `hexgate/` 目录，并由 `index.json` 的 `hexgateRegistry: "hexgate/registry.json"` 联动索引：
+Hexgate 融合版 Lux 默认内置 3 个核心能力（`115`、`tg`、`qbittorrent`），其余 11 个非核心驱动、资源源和下载器以纯 Rust `lux-uds.v1` / `vfs.v1` 独立插件进程形式发布在本仓库 `hexgate/` 目录，并直接合并进单一 `index.json`（同时保留 `hexgate/registry.json` 向后兼容）：
 
 - **云盘存储驱动（6）**：`webdav`、`openlist`、`alipan`、`123pan`、`cloud189`、`guangyapan`
 - **资源搜索源（4）**：`pansou`、`dian115`、`anime`、`pt`
@@ -51,11 +58,11 @@ Hexgate 融合版 Lux 默认内置 3 个核心能力（`115`、`tg`、`qbittorre
 hexgate/
   Cargo.toml              独立的 Rust workspace（sdk / drivers / sources / downloaders）
   plugins.json            11 个 Hexgate 插件的发布清单与版本号
-  registry.json           生成的 Hexgate 插件注册表（由 CI 自动更新）
+  registry.json           生成的 Hexgate 插件兼容注册表（由 CI 自动更新）
   <id>/manifest.json      每个插件的平台产物（linux/amd64、linux/arm64）与 SHA-256 清单
 ```
 
-发布工作流在 `hexgate/plugins.json` 新增插件或提升版本号时自动触发，按 `hexgate.<id>` tag 发布确定性 `.tar.gz` 资产（同样遵循不可变资产保护）并刷新 `hexgate/registry.json` 与各插件 `manifest.json`。
+发布工作流在 `hexgate/plugins.json` 新增插件或提升版本号时自动触发，按 `hexgate.<id>` tag 发布确定性统一 `.zip` 资产（同样遵循不可变资产保护）并同步刷新 `index.json`、`hexgate/registry.json` 与各插件 `manifest.json`。
 
 ## 安装
 
