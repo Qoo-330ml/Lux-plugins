@@ -1,27 +1,30 @@
 {
   "schema": "hexgate.plugin.v1",
   "id": "transmission",
+  "unified_id": "org.hexgate.transmission",
   "category": "downloader",
   "display_name": "Transmission 下载器",
   "description": "Transmission JSON-RPC 客户端（全任务控制、限速、种子上传与路径自动探测）",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
+  "transport": "uds-http",
   "binary": "hexgate-downloader-transmission",
   "compatibleEditions": [
     "lux-hexgate"
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.transmission/hexgate-downloader-transmission-0.1.0-linux-amd64.tar.gz",
-      "sha256": "07f671a864812d0a2fb377c34a02d620465cbce77f4bf9cd46d166a48843ec08",
-      "size": 2429734,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.transmission/org.hexgate.transmission-0.2.1-linux-x86_64.zip",
+      "sha256": "552b3a42e0440b3d7b5f3fff0a4dd205ee4211d177714a216aae569da191e4b1",
+      "size": 2446525,
+      "released_at": "2026-12-28T05:44:02Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.transmission/hexgate-downloader-transmission-0.1.0-linux-arm64.tar.gz",
-      "sha256": "789ceaddf2e5096822042529eded890aa6480d8c5b277071412af857480f6c99",
-      "size": 2320800,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.transmission/org.hexgate.transmission-0.2.1-linux-aarch64.zip",
+      "sha256": "5b68fb11c2ef5c2c891ebeee9a247e4fe060043595d419fe951a1ec52bf1e51a",
+      "size": 2331584,
+      "released_at": "2026-12-28T05:44:02Z"
     }
   }
 }

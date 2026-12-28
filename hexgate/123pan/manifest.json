@@ -1,27 +1,30 @@
 {
   "schema": "hexgate.plugin.v1",
   "id": "123pan",
+  "unified_id": "org.hexgate.123pan",
   "category": "storage",
   "display_name": "123 云盘",
   "description": "123 云盘开放平台驱动（支持 OAuth2 令牌自动续签、离线下载与 302 直链播放）",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
+  "transport": "uds-http",
   "binary": "hexgate-driver-123pan",
   "compatibleEditions": [
     "lux-hexgate"
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.123pan/hexgate-driver-123pan-0.1.0-linux-amd64.tar.gz",
-      "sha256": "c4240f6bd3a6b5ecfbdd6f56afd4ef42781d94926e621460c32839e803f3423e",
-      "size": 3013266,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.123pan/org.hexgate.123pan-0.2.1-linux-x86_64.zip",
+      "sha256": "c4f60140a3960f30cdb5a7f603de7eebae367c399385b24068f00dbd64058311",
+      "size": 3033500,
+      "released_at": "2026-12-28T05:44:02Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.123pan/hexgate-driver-123pan-0.1.0-linux-arm64.tar.gz",
-      "sha256": "e601538256755c24aff09945187e14c0e118fe958668fd6032a91c2038dc9e9d",
-      "size": 2863262,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.123pan/org.hexgate.123pan-0.2.1-linux-aarch64.zip",
+      "sha256": "64c91e41f5b5ac8387d76d8216bc1f6d9834d5c0bce507b65dfa1325d24a4834",
+      "size": 2876494,
+      "released_at": "2026-12-28T05:44:02Z"
     }
   }
 }

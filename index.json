@@ -5,6 +5,391 @@
   "hexgateRegistry": "hexgate/registry.json",
   "plugins": [
     {
+      "id": "org.hexgate.123pan",
+      "name": "123 云盘",
+      "description": "123 云盘开放平台驱动（支持 OAuth2 令牌自动续签、离线下载与 302 直链播放）",
+      "type": "vfs_storage",
+      "category": "STORAGE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "123pan"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.storage"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/123pan/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.123pan/org.hexgate.123pan-0.2.1-linux-x86_64.zip",
+          "sha256": "c4f60140a3960f30cdb5a7f603de7eebae367c399385b24068f00dbd64058311"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.123pan/org.hexgate.123pan-0.2.1-linux-aarch64.zip",
+          "sha256": "64c91e41f5b5ac8387d76d8216bc1f6d9834d5c0bce507b65dfa1325d24a4834"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.alipan",
+      "name": "阿里云盘",
+      "description": "阿里云盘 OAuth 驱动（支持扫码登录、Refresh Token 自动续签、备份盘/资源库切换与 302 直链）",
+      "type": "vfs_storage",
+      "category": "STORAGE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "alipan"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.storage"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/alipan/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.alipan/org.hexgate.alipan-0.2.1-linux-x86_64.zip",
+          "sha256": "945d174d191b77a03457930b1f6fc63a458f186755f7b86686de3f74c4cf9a7d"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.alipan/org.hexgate.alipan-0.2.1-linux-aarch64.zip",
+          "sha256": "012f3cdd9ed337d38fb74f13ba3f984f56a330abb3ac44e7c7b2a41cab9f7875"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.anime",
+      "name": "动漫 / 公开 BT 源",
+      "description": "蜜柑计划 / Nyaa / 动漫花园番剧 RSS 订阅与磁力检索",
+      "type": "vfs_source",
+      "category": "SOURCE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "anime"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.source"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/anime/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.anime/org.hexgate.anime-0.2.1-linux-x86_64.zip",
+          "sha256": "7c5f23edf1f6cce168ed63f3f4add3e4cda4e7f48d0ee1eacd0712acead0316c"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.anime/org.hexgate.anime-0.2.1-linux-aarch64.zip",
+          "sha256": "a2d6f532e09447a80fbc10f60c0b2844814e6dae0be73bf3f19c49e3a645f5e7"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.cloud189",
+      "name": "天翼云盘",
+      "description": "天翼云盘原生驱动（支持扫码登录、自动续期与 302 直链播放）",
+      "type": "vfs_storage",
+      "category": "STORAGE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "cloud189"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.storage"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/cloud189/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.cloud189/org.hexgate.cloud189-0.2.1-linux-x86_64.zip",
+          "sha256": "ad6ff2df1180917f0871742303c43e4bd76c46b3f6e056999688033aeda6c7a6"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.cloud189/org.hexgate.cloud189-0.2.1-linux-aarch64.zip",
+          "sha256": "ad63c580ec6b4535196133c16f021816f40c1aadbecaa22285f549074a63f130"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.dian115",
+      "name": "颠影（MADREEL）115 影视库",
+      "description": "点115 / MADREEL 协议源（多账号池、Turnstile、积分预算护栏、大包/公开合集与 11 项标准动作）",
+      "type": "vfs_source",
+      "category": "SOURCE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "dian115"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.source"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/dian115/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.2.1-linux-x86_64.zip",
+          "sha256": "fa4574a1bd47172a86c3749197b6a5147042a20d151d9f41ec615344f5fc4cd2"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.2.1-linux-aarch64.zip",
+          "sha256": "4a8707cd5f153efb7fb151f210cb2f999f974925969d291eb83f3c803f906bb6"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.guangyapan",
+      "name": "光鸭云盘",
+      "description": "光鸭云盘官方 OpenAPI 驱动（支持设备码扫码授权、文件管理、离线下载与 302 直链播放）",
+      "type": "vfs_storage",
+      "category": "STORAGE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "guangyapan"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.storage"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/guangyapan/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.guangyapan/org.hexgate.guangyapan-0.2.1-linux-x86_64.zip",
+          "sha256": "237ee27ab2ff2fc2fcd85331074575943b5e4cd9647455cb1c0519cd71158004"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.guangyapan/org.hexgate.guangyapan-0.2.1-linux-aarch64.zip",
+          "sha256": "48f575b4d9741bf01760b54025fc75202d07ed787ee386bf2f100fc4681c082e"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.openlist",
+      "name": "OpenList / AList",
+      "description": "OpenList / AList 聚合存储驱动（支持原生 Token 登录、自动续签与直链 302 播放）",
+      "type": "vfs_storage",
+      "category": "STORAGE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "openlist"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.storage"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/openlist/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.openlist/org.hexgate.openlist-0.2.1-linux-x86_64.zip",
+          "sha256": "5cd00a0cd6bd1b137b31ff0cf689e6d2d74b49de79c38edbeba533cf5ddf23b4"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.openlist/org.hexgate.openlist-0.2.1-linux-aarch64.zip",
+          "sha256": "0f1a8b323fccaaa0c010966764989d2d3d6db312d3e9718a63c91bb5872e5701"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.pansou",
+      "name": "PanSou 多网盘聚合源",
+      "description": "PanSou 聚合网盘搜索源（支持 115 / 夸克 / 阿里 / 天翼等云盘筛选与被动 Feed）",
+      "type": "vfs_source",
+      "category": "SOURCE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "pansou"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.source"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/pansou/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pansou/org.hexgate.pansou-0.2.1-linux-x86_64.zip",
+          "sha256": "a9d0282df48219b0b975aba98c02f3495164b094f8eb8e6db05533b3e7e1c28c"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pansou/org.hexgate.pansou-0.2.1-linux-aarch64.zip",
+          "sha256": "932323ad5cff72453c7e84ffa3023d12d451e1a4ff43c3e1fd24130152316085"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.pt",
+      "name": "声明式 PT 站点引擎",
+      "description": "内置 28 个中文 PT 站点 + NexusPHP / M-Team API / Torznab / 自定义适配包",
+      "type": "vfs_source",
+      "category": "SOURCE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "pt"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.source"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/pt/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pt/org.hexgate.pt-0.2.1-linux-x86_64.zip",
+          "sha256": "0b11ef88b425d4c799ce065700b97fc7bbddb50e759a2e611cb03ac574b3dba8"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pt/org.hexgate.pt-0.2.1-linux-aarch64.zip",
+          "sha256": "94683e9e33dc196838c6cba2c582f5d6f0b2370a9c11d25c42ec52ddb3b3d3d6"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.transmission",
+      "name": "Transmission 下载器",
+      "description": "Transmission JSON-RPC 客户端（全任务控制、限速、种子上传与路径自动探测）",
+      "type": "vfs_downloader",
+      "category": "DOWNLOADER",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "transmission"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.downloader"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/transmission/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.transmission/org.hexgate.transmission-0.2.1-linux-x86_64.zip",
+          "sha256": "552b3a42e0440b3d7b5f3fff0a4dd205ee4211d177714a216aae569da191e4b1"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.transmission/org.hexgate.transmission-0.2.1-linux-aarch64.zip",
+          "sha256": "5b68fb11c2ef5c2c891ebeee9a247e4fe060043595d419fe951a1ec52bf1e51a"
+        }
+      ]
+    },
+    {
+      "id": "org.hexgate.webdav",
+      "name": "WebDAV",
+      "description": "标准 WebDAV 存储驱动（支持 PROPFIND / Basic 认证与代理流式播放）",
+      "type": "vfs_storage",
+      "category": "STORAGE",
+      "version": "0.2.1",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "webdav"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.storage"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/webdav/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.webdav/org.hexgate.webdav-0.2.1-linux-x86_64.zip",
+          "sha256": "52135f6bd744f517670f26820314fdbc4f04d66a4c745337bbd8b0b437e6b690"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.webdav/org.hexgate.webdav-0.2.1-linux-aarch64.zip",
+          "sha256": "cb91726e5becbd4b43b2d8bab4aab91206b38eb228de79b798d656d120061ba6"
+        }
+      ]
+    },
+    {
       "id": "org.lux.danmaku",
       "name": "弹幕匹配",
       "description": "匹配本地视频并获取 Bilibili 标准弹幕 XML，支持手动搜索并选择分集。",

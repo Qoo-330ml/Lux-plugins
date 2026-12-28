@@ -1,27 +1,30 @@
 {
   "schema": "hexgate.plugin.v1",
   "id": "cloud189",
+  "unified_id": "org.hexgate.cloud189",
   "category": "storage",
   "display_name": "天翼云盘",
   "description": "天翼云盘原生驱动（支持扫码登录、自动续期与 302 直链播放）",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
+  "transport": "uds-http",
   "binary": "hexgate-driver-cloud189",
   "compatibleEditions": [
     "lux-hexgate"
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.cloud189/hexgate-driver-cloud189-0.1.0-linux-amd64.tar.gz",
-      "sha256": "fadd1de034955542c753daa86f6af479db16e910877245c3c6335b2272d53009",
-      "size": 3013292,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.cloud189/org.hexgate.cloud189-0.2.1-linux-x86_64.zip",
+      "sha256": "ad6ff2df1180917f0871742303c43e4bd76c46b3f6e056999688033aeda6c7a6",
+      "size": 3033497,
+      "released_at": "2026-12-28T05:44:02Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.cloud189/hexgate-driver-cloud189-0.1.0-linux-arm64.tar.gz",
-      "sha256": "9dc21bf9864f84e03f2833fa0c385deed2841487ac6bc50fb2e153d74028d1a3",
-      "size": 2863427,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.cloud189/org.hexgate.cloud189-0.2.1-linux-aarch64.zip",
+      "sha256": "ad63c580ec6b4535196133c16f021816f40c1aadbecaa22285f549074a63f130",
+      "size": 2876482,
+      "released_at": "2026-12-28T05:44:02Z"
     }
   }
 }

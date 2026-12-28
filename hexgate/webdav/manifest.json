@@ -1,27 +1,30 @@
 {
   "schema": "hexgate.plugin.v1",
   "id": "webdav",
+  "unified_id": "org.hexgate.webdav",
   "category": "storage",
   "display_name": "WebDAV",
   "description": "标准 WebDAV 存储驱动（支持 PROPFIND / Basic 认证与代理流式播放）",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
+  "transport": "uds-http",
   "binary": "hexgate-driver-webdav",
   "compatibleEditions": [
     "lux-hexgate"
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.webdav/hexgate-driver-webdav-0.1.0-linux-amd64.tar.gz",
-      "sha256": "3d1802a97c875d280a5c829f979bcf85a18244182d63f0c41c3d4de4bbf59bc3",
-      "size": 3013262,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.webdav/org.hexgate.webdav-0.2.1-linux-x86_64.zip",
+      "sha256": "52135f6bd744f517670f26820314fdbc4f04d66a4c745337bbd8b0b437e6b690",
+      "size": 3033486,
+      "released_at": "2026-12-28T05:44:02Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.webdav/hexgate-driver-webdav-0.1.0-linux-arm64.tar.gz",
-      "sha256": "93671e0a27ae68d1305bf4be6e8b82d81a0775241eb7793c6bf533bacf35fc83",
-      "size": 2863254,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.webdav/org.hexgate.webdav-0.2.1-linux-aarch64.zip",
+      "sha256": "cb91726e5becbd4b43b2d8bab4aab91206b38eb228de79b798d656d120061ba6",
+      "size": 2876482,
+      "released_at": "2026-12-28T05:44:02Z"
     }
   }
 }

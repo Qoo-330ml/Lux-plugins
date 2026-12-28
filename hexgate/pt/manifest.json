@@ -1,27 +1,30 @@
 {
   "schema": "hexgate.plugin.v1",
   "id": "pt",
+  "unified_id": "org.hexgate.pt",
   "category": "source",
   "display_name": "声明式 PT 站点引擎",
   "description": "内置 28 个中文 PT 站点 + NexusPHP / M-Team API / Torznab / 自定义适配包",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
+  "transport": "uds-http",
   "binary": "hexgate-source-pt",
   "compatibleEditions": [
     "lux-hexgate"
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pt/hexgate-source-pt-0.1.0-linux-amd64.tar.gz",
-      "sha256": "cbf8f89bcd0e1c284e85c4b4f9b90ca4f9801f6a16cff1fdaf7f51c03aaa9b02",
-      "size": 6037618,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pt/org.hexgate.pt-0.2.1-linux-x86_64.zip",
+      "sha256": "0b11ef88b425d4c799ce065700b97fc7bbddb50e759a2e611cb03ac574b3dba8",
+      "size": 6085357,
+      "released_at": "2026-12-28T05:44:02Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pt/hexgate-source-pt-0.1.0-linux-arm64.tar.gz",
-      "sha256": "33e5b03ad7c26e2106ab5319c263e7a2f90db60486c3cbcd1638d973f14b0e13",
-      "size": 5763729,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pt/org.hexgate.pt-0.2.1-linux-aarch64.zip",
+      "sha256": "94683e9e33dc196838c6cba2c582f5d6f0b2370a9c11d25c42ec52ddb3b3d3d6",
+      "size": 5791779,
+      "released_at": "2026-12-28T05:44:02Z"
     }
   }
 }

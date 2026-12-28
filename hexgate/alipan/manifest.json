@@ -1,27 +1,30 @@
 {
   "schema": "hexgate.plugin.v1",
   "id": "alipan",
+  "unified_id": "org.hexgate.alipan",
   "category": "storage",
   "display_name": "阿里云盘",
   "description": "阿里云盘 OAuth 驱动（支持扫码登录、Refresh Token 自动续签、备份盘/资源库切换与 302 直链）",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
+  "transport": "uds-http",
   "binary": "hexgate-driver-alipan",
   "compatibleEditions": [
     "lux-hexgate"
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.alipan/hexgate-driver-alipan-0.1.0-linux-amd64.tar.gz",
-      "sha256": "3438fb17c2ebd27b6b902cdefa67fe46914a650640e09080f9a5d8372cacac74",
-      "size": 3013269,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.alipan/org.hexgate.alipan-0.2.1-linux-x86_64.zip",
+      "sha256": "945d174d191b77a03457930b1f6fc63a458f186755f7b86686de3f74c4cf9a7d",
+      "size": 3033514,
+      "released_at": "2026-12-28T05:44:02Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.alipan/hexgate-driver-alipan-0.1.0-linux-arm64.tar.gz",
-      "sha256": "146ce86994fbadb9698c9562977e7f5a3d40de06db4a376ee710b354b9d91931",
-      "size": 2863262,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.alipan/org.hexgate.alipan-0.2.1-linux-aarch64.zip",
+      "sha256": "012f3cdd9ed337d38fb74f13ba3f984f56a330abb3ac44e7c7b2a41cab9f7875",
+      "size": 2876506,
+      "released_at": "2026-12-28T05:44:02Z"
     }
   }
 }

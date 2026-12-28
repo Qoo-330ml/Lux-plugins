@@ -1,27 +1,30 @@
 {
   "schema": "hexgate.plugin.v1",
   "id": "openlist",
+  "unified_id": "org.hexgate.openlist",
   "category": "storage",
   "display_name": "OpenList / AList",
   "description": "OpenList / AList 聚合存储驱动（支持原生 Token 登录、自动续签与直链 302 播放）",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
+  "transport": "uds-http",
   "binary": "hexgate-driver-openlist",
   "compatibleEditions": [
     "lux-hexgate"
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.openlist/hexgate-driver-openlist-0.1.0-linux-amd64.tar.gz",
-      "sha256": "c35ede85ac5f9e3ad7e1d353b12f5b2f26ac0e7dea24f23c73bf16e5d10c951d",
-      "size": 3013294,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.openlist/org.hexgate.openlist-0.2.1-linux-x86_64.zip",
+      "sha256": "5cd00a0cd6bd1b137b31ff0cf689e6d2d74b49de79c38edbeba533cf5ddf23b4",
+      "size": 3033526,
+      "released_at": "2026-12-28T05:44:02Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.openlist/hexgate-driver-openlist-0.1.0-linux-arm64.tar.gz",
-      "sha256": "d51045a0eceae5f39cf233760ceeb8b9a7694d347c4b467db854348d82ea6475",
-      "size": 2863431,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.openlist/org.hexgate.openlist-0.2.1-linux-aarch64.zip",
+      "sha256": "0f1a8b323fccaaa0c010966764989d2d3d6db312d3e9718a63c91bb5872e5701",
+      "size": 2876489,
+      "released_at": "2026-12-28T05:44:02Z"
     }
   }
 }

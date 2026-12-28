@@ -1,27 +1,30 @@
 {
   "schema": "hexgate.plugin.v1",
   "id": "guangyapan",
+  "unified_id": "org.hexgate.guangyapan",
   "category": "storage",
   "display_name": "光鸭云盘",
   "description": "光鸭云盘官方 OpenAPI 驱动（支持设备码扫码授权、文件管理、离线下载与 302 直链播放）",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
+  "transport": "uds-http",
   "binary": "hexgate-driver-guangyapan",
   "compatibleEditions": [
     "lux-hexgate"
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.guangyapan/hexgate-driver-guangyapan-0.1.0-linux-amd64.tar.gz",
-      "sha256": "9356929686c33f9b93940b0f42beedc808ad7b4799de89367ad6ab7164c230c2",
-      "size": 3013249,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.guangyapan/org.hexgate.guangyapan-0.2.1-linux-x86_64.zip",
+      "sha256": "237ee27ab2ff2fc2fcd85331074575943b5e4cd9647455cb1c0519cd71158004",
+      "size": 3033489,
+      "released_at": "2026-12-28T05:44:02Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.guangyapan/hexgate-driver-guangyapan-0.1.0-linux-arm64.tar.gz",
-      "sha256": "f226069239ae04238bd1328652052a7596b16449150c908ffab3aba03808a359",
-      "size": 2863268,
-      "released_at": "2026-12-28T03:40:37Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.guangyapan/org.hexgate.guangyapan-0.2.1-linux-aarch64.zip",
+      "sha256": "48f575b4d9741bf01760b54025fc75202d07ed787ee386bf2f100fc4681c082e",
+      "size": 2876530,
+      "released_at": "2026-12-28T05:44:02Z"
     }
   }
 }
