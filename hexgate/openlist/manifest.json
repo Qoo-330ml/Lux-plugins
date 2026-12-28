@@ -10,5 +10,18 @@
   "compatibleEditions": [
     "lux-hexgate"
   ],
-  "artifacts": {}
+  "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.openlist/hexgate-driver-openlist-0.1.0-linux-amd64.tar.gz",
+      "sha256": "c35ede85ac5f9e3ad7e1d353b12f5b2f26ac0e7dea24f23c73bf16e5d10c951d",
+      "size": 3013294,
+      "released_at": "2026-12-28T03:40:37Z"
+    },
+    "linux/arm64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.openlist/hexgate-driver-openlist-0.1.0-linux-arm64.tar.gz",
+      "sha256": "d51045a0eceae5f39cf233760ceeb8b9a7694d347c4b467db854348d82ea6475",
+      "size": 2863431,
+      "released_at": "2026-12-28T03:40:37Z"
+    }
+  }
 }

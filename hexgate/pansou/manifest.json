@@ -10,5 +10,18 @@
   "compatibleEditions": [
     "lux-hexgate"
   ],
-  "artifacts": {}
+  "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pansou/hexgate-source-pansou-0.1.0-linux-amd64.tar.gz",
+      "sha256": "65dfcc83636bdd6a7c5b3796c6c0b471615dd0f4e76fab32b3554b98f8bb4b8f",
+      "size": 6037642,
+      "released_at": "2026-12-28T03:40:37Z"
+    },
+    "linux/arm64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.pansou/hexgate-source-pansou-0.1.0-linux-arm64.tar.gz",
+      "sha256": "847c0feb626e08c62efab28b89c3d0624987e2da4dfa7d0b25672052ab2bb2ba",
+      "size": 5763716,
+      "released_at": "2026-12-28T03:40:37Z"
+    }
+  }
 }

@@ -10,5 +10,18 @@
   "compatibleEditions": [
     "lux-hexgate"
   ],
-  "artifacts": {}
+  "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.123pan/hexgate-driver-123pan-0.1.0-linux-amd64.tar.gz",
+      "sha256": "c4240f6bd3a6b5ecfbdd6f56afd4ef42781d94926e621460c32839e803f3423e",
+      "size": 3013266,
+      "released_at": "2026-12-28T03:40:37Z"
+    },
+    "linux/arm64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.123pan/hexgate-driver-123pan-0.1.0-linux-arm64.tar.gz",
+      "sha256": "e601538256755c24aff09945187e14c0e118fe958668fd6032a91c2038dc9e9d",
+      "size": 2863262,
+      "released_at": "2026-12-28T03:40:37Z"
+    }
+  }
 }

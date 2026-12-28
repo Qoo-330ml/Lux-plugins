@@ -2,7 +2,7 @@
   "schema": "hexgate.registry.v1",
   "name": "Lux Official Hexgate Plugins",
   "description": "Official pure-Rust vfs.v1 plugins for Hexgate-merged Lux (lux-hexgate edition).",
-  "updated_at": "2026-12-28T03:15:17Z",
+  "updated_at": "2026-12-28T03:40:37Z",
   "plugins": [
     {
       "id": "webdav",
@@ -15,7 +15,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/webdav/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "openlist",
@@ -28,7 +31,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/openlist/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "alipan",
@@ -41,7 +47,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/alipan/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "123pan",
@@ -54,7 +63,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/123pan/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "cloud189",
@@ -67,7 +79,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/cloud189/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "guangyapan",
@@ -80,7 +95,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/guangyapan/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "pansou",
@@ -93,7 +111,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/pansou/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "dian115",
@@ -106,7 +127,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/dian115/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "anime",
@@ -119,7 +143,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/anime/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "pt",
@@ -132,7 +159,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/pt/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     },
     {
       "id": "transmission",
@@ -145,7 +175,10 @@
         "lux-hexgate"
       ],
       "manifest_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/transmission/manifest.json",
-      "platforms": []
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ]
     }
   ]
 }

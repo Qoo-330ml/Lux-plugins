@@ -10,5 +10,18 @@
   "compatibleEditions": [
     "lux-hexgate"
   ],
-  "artifacts": {}
+  "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.anime/hexgate-source-anime-0.1.0-linux-amd64.tar.gz",
+      "sha256": "cdd8ea9ce98d067ac6324d8bc2f2e7c1a33ebaf1d4cfc233ee4147b15bce4825",
+      "size": 6037647,
+      "released_at": "2026-12-28T03:40:37Z"
+    },
+    "linux/arm64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.anime/hexgate-source-anime-0.1.0-linux-arm64.tar.gz",
+      "sha256": "25869e3884abc4f2cdb69359675a773ba97a372eb00b76620ff9c58a4a4735f5",
+      "size": 5763735,
+      "released_at": "2026-12-28T03:40:37Z"
+    }
+  }
 }

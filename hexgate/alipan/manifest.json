@@ -10,5 +10,18 @@
   "compatibleEditions": [
     "lux-hexgate"
   ],
-  "artifacts": {}
+  "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.alipan/hexgate-driver-alipan-0.1.0-linux-amd64.tar.gz",
+      "sha256": "3438fb17c2ebd27b6b902cdefa67fe46914a650640e09080f9a5d8372cacac74",
+      "size": 3013269,
+      "released_at": "2026-12-28T03:40:37Z"
+    },
+    "linux/arm64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.alipan/hexgate-driver-alipan-0.1.0-linux-arm64.tar.gz",
+      "sha256": "146ce86994fbadb9698c9562977e7f5a3d40de06db4a376ee710b354b9d91931",
+      "size": 2863262,
+      "released_at": "2026-12-28T03:40:37Z"
+    }
+  }
 }

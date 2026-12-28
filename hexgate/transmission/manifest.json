@@ -10,5 +10,18 @@
   "compatibleEditions": [
     "lux-hexgate"
   ],
-  "artifacts": {}
+  "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.transmission/hexgate-downloader-transmission-0.1.0-linux-amd64.tar.gz",
+      "sha256": "07f671a864812d0a2fb377c34a02d620465cbce77f4bf9cd46d166a48843ec08",
+      "size": 2429734,
+      "released_at": "2026-12-28T03:40:37Z"
+    },
+    "linux/arm64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.transmission/hexgate-downloader-transmission-0.1.0-linux-arm64.tar.gz",
+      "sha256": "789ceaddf2e5096822042529eded890aa6480d8c5b277071412af857480f6c99",
+      "size": 2320800,
+      "released_at": "2026-12-28T03:40:37Z"
+    }
+  }
 }

@@ -10,5 +10,18 @@
   "compatibleEditions": [
     "lux-hexgate"
   ],
-  "artifacts": {}
+  "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.webdav/hexgate-driver-webdav-0.1.0-linux-amd64.tar.gz",
+      "sha256": "3d1802a97c875d280a5c829f979bcf85a18244182d63f0c41c3d4de4bbf59bc3",
+      "size": 3013262,
+      "released_at": "2026-12-28T03:40:37Z"
+    },
+    "linux/arm64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.webdav/hexgate-driver-webdav-0.1.0-linux-arm64.tar.gz",
+      "sha256": "93671e0a27ae68d1305bf4be6e8b82d81a0775241eb7793c6bf533bacf35fc83",
+      "size": 2863254,
+      "released_at": "2026-12-28T03:40:37Z"
+    }
+  }
 }
