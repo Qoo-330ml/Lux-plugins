@@ -806,9 +806,7 @@ impl std::error::Error for DanmakuProviderError {}
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cache = Arc::new(Mutex::new(ProviderCache::default()));
     #[cfg(unix)]
-    if let Some(uds_args) =
-        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
-    {
+    if let Some(uds_args) = luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)? {
         let cache = Arc::clone(&cache);
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_REQUESTS));
         luxd::plugin_sdk::serve_uds_rpc(uds_args, move |request| {

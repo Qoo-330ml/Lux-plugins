@@ -117,9 +117,7 @@ impl From<UnifiedBackgroundError> for PluginRpcError {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(unix)]
-    if let Some(uds_args) =
-        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
-    {
+    if let Some(uds_args) = luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)? {
         luxd::plugin_sdk::serve_uds_rpc(uds_args, handle_request).await?;
         return Ok(());
     }

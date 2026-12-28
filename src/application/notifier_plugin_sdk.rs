@@ -178,9 +178,7 @@ where
     Fut: Future<Output = NotificationSendRpcResult> + Send + 'static,
 {
     #[cfg(unix)]
-    if let Some(uds_args) =
-        crate::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
-    {
+    if let Some(uds_args) = crate::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)? {
         return run_notifier_uds(uds_args, None, handler).await;
     }
     let stdin = tokio::io::stdin();
@@ -199,9 +197,7 @@ where
     Fut: Future<Output = NotificationSendRpcResult> + Send + 'static,
 {
     #[cfg(unix)]
-    if let Some(uds_args) =
-        crate::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
-    {
+    if let Some(uds_args) = crate::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)? {
         return run_notifier_uds(uds_args, Some(identity), handler).await;
     }
     let stdin = tokio::io::stdin();

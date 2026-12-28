@@ -176,9 +176,7 @@ where
     Fut: Future<Output = Result<IpLocationRpcResult, PluginRpcError>> + Send + 'static,
 {
     #[cfg(unix)]
-    if let Some(uds_args) =
-        luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)?
-    {
+    if let Some(uds_args) = luxd::plugin_sdk::UdsCliArgs::from_env().map_err(io::Error::other)? {
         let id_str = identity.id;
         let name_str = identity.name;
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOOKUPS));

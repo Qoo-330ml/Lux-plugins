@@ -313,9 +313,7 @@ fn error_status_for_code(code: &str) -> (StatusCode, bool) {
         | "NOT_IMPLEMENTED"
         | "UNSUPPORTED" => (StatusCode::NOT_IMPLEMENTED, false),
         "TIMEOUT" | "UPSTREAM_TIMEOUT" => (StatusCode::GATEWAY_TIMEOUT, true),
-        "UPSTREAM_ERROR" | "PROVIDER_UNAVAILABLE" | "RETRYABLE" => {
-            (StatusCode::BAD_GATEWAY, true)
-        }
+        "UPSTREAM_ERROR" | "PROVIDER_UNAVAILABLE" | "RETRYABLE" => (StatusCode::BAD_GATEWAY, true),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, false),
     }
 }
@@ -495,8 +493,7 @@ where
     let listener = tokio::net::UnixListener::bind(&args.socket_path)?;
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ =
-            std::fs::set_permissions(&args.socket_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&args.socket_path, std::fs::Permissions::from_mode(0o600));
     }
 
     let shutdown = Arc::new(Notify::new());

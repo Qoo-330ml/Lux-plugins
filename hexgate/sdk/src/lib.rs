@@ -23,7 +23,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -31,7 +31,7 @@ use futures_util::StreamExt as _;
 use hexgate_core::config::PluginInstanceConfig;
 use hexgate_core::{HexError, Result, StorageDriver, VfsFile};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
@@ -127,12 +127,14 @@ impl PluginCliArgs {
         let socket_path = socket_path
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| "-socket <path> is required".to_owned())?;
-        let state_dir = state_dir.filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| {
-            socket_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."))
-        });
+        let state_dir = state_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                socket_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
 
         Ok(Self {
             socket_path,
@@ -164,7 +166,11 @@ pub fn validate_magic_env(allow_standalone: bool) -> std::result::Result<(), Str
 }
 
 /// Parses a `PUT /v1/instances/{id}` JSON payload into a [`PluginInstanceConfig`].
-pub fn parse_instance_config(id: &str, plugin_id: &str, raw: Value) -> Result<PluginInstanceConfig> {
+pub fn parse_instance_config(
+    id: &str,
+    plugin_id: &str,
+    raw: Value,
+) -> Result<PluginInstanceConfig> {
     let mut cfg: PluginInstanceConfig = serde_json::from_value(raw)
         .map_err(|e| HexError::InvalidInput(format!("invalid instance config JSON: {e}")))?;
     if cfg.id.trim().is_empty() {
@@ -549,7 +555,13 @@ where
         .map_err(|e| format!("create state dir {}: {e}", args.state_dir.display()))?;
 
     let backend = build_backend(args.state_dir.clone());
-    serve_uds(backend, &args.socket_path, &args.state_dir, args.watch_stdin).await
+    serve_uds(
+        backend,
+        &args.socket_path,
+        &args.state_dir,
+        args.watch_stdin,
+    )
+    .await
 }
 
 /// Binds a Unix Domain Socket at `socket_path` and serves `vfs.v1` until SIGINT/SIGTERM or stdin EOF.
@@ -579,8 +591,11 @@ pub async fn serve_uds(
     }
 
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
-    let router =
-        build_router_with_shutdown(backend, state_dir.to_path_buf(), Arc::clone(&shutdown_notify));
+    let router = build_router_with_shutdown(
+        backend,
+        state_dir.to_path_buf(),
+        Arc::clone(&shutdown_notify),
+    );
     let shutdown = shutdown_signal(watch_stdin, shutdown_notify);
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
@@ -830,10 +845,8 @@ async fn handle_vfs_list(
     };
     match handle.driver.list_dir(dir_ref).await {
         Ok(entries) => {
-            let mapped: Vec<PluginEntry> = entries
-                .into_iter()
-                .map(vfs_file_to_plugin_entry)
-                .collect();
+            let mapped: Vec<PluginEntry> =
+                entries.into_iter().map(vfs_file_to_plugin_entry).collect();
             Json(json!({ "entries": mapped })).into_response()
         }
         Err(e) => hex_error_to_response(e),
@@ -1219,9 +1232,7 @@ async fn handle_vfs_upload(
     let mut file = match tokio::fs::File::create(&tmp_path).await {
         Ok(f) => f,
         Err(e) => {
-            return hex_error_to_response(HexError::Other(format!(
-                "create upload temp file: {e}"
-            )));
+            return hex_error_to_response(HexError::Other(format!("create upload temp file: {e}")));
         }
     };
 
@@ -1714,10 +1725,12 @@ mod tests {
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         let missing_json: Value = missing.json().await.unwrap();
         assert_eq!(missing_json["error"]["code"], "not_found");
-        assert!(missing_json["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("instance not configured"));
+        assert!(
+            missing_json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("instance not configured")
+        );
 
         // Upsert instance & list/space/stream/export-tree/upload
         let up = client

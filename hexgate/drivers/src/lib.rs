@@ -18,10 +18,9 @@ use hexgate_drivers::{
 };
 use hexgate_vfs_sdk::{
     HEXGATE_EDITION_TAG, PluginBackend, StorageInstanceHandle, StoragePluginBackend,
-    VFS_API_VERSION, effective_proxy_from_instance, instance_not_configured,
-    parse_instance_config,
+    VFS_API_VERSION, effective_proxy_from_instance, instance_not_configured, parse_instance_config,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const AUTH_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
@@ -395,8 +394,8 @@ impl StorageDriverPlugin {
         let proxy = effective_proxy_from_instance(inst);
         match self.kind {
             StorageDriverKind::WebDav => {
-                let cfg = WebDavConfig::from_plugin_instance(inst)
-                    .with_proxy_fallback(proxy.as_deref());
+                let cfg =
+                    WebDavConfig::from_plugin_instance(inst).with_proxy_fallback(proxy.as_deref());
                 Arc::new(WebDavDriver::new_with_config(cfg))
             }
             StorageDriverKind::OpenList => {
@@ -510,8 +509,9 @@ impl PluginBackend for StorageDriverPlugin {
                         "unsupported alipan auth flow: {flow}"
                     )));
                 }
-                let cfg = AlipanConfig::from_auth_start_params(&params, Some(self.state_dir.clone()))
-                    .with_proxy_fallback(proxy);
+                let cfg =
+                    AlipanConfig::from_auth_start_params(&params, Some(self.state_dir.clone()))
+                        .with_proxy_fallback(proxy);
                 let drv = AlipanDriver::new_with_config(cfg.clone());
                 let session = drv.start_qr_login().await?;
                 let sid = format!("ali_{}", Uuid::now_v7().simple());
@@ -671,7 +671,12 @@ impl PluginBackend for StorageDriverPlugin {
         }
     }
 
-    async fn execute_instance_action(&self, id: &str, action: &str, params: Value) -> Result<Value> {
+    async fn execute_instance_action(
+        &self,
+        id: &str,
+        action: &str,
+        params: Value,
+    ) -> Result<Value> {
         let stored = self.get_stored(id)?;
         let act = action.trim().to_ascii_lowercase();
         let proxy = effective_proxy_from_instance(&stored.cfg);
@@ -744,9 +749,7 @@ impl PluginBackend for StorageDriverPlugin {
                     })
                     .unwrap_or(0);
                 if task_id <= 0 {
-                    return Err(HexError::InvalidInput(
-                        "请提供有效的数字离线任务 ID".into(),
-                    ));
+                    return Err(HexError::InvalidInput("请提供有效的数字离线任务 ID".into()));
                 }
                 let cfg =
                     Pan123Config::from_plugin_instance(&stored.cfg, Some(self.state_dir.clone()))
@@ -876,9 +879,10 @@ impl PluginBackend for StorageDriverPlugin {
 }
 
 pub async fn run_driver_main(kind: StorageDriverKind) {
-    if let Err(err) =
-        hexgate_vfs_sdk::run_plugin_cli(move |state_dir| Arc::new(StorageDriverPlugin::new(kind, state_dir)))
-            .await
+    if let Err(err) = hexgate_vfs_sdk::run_plugin_cli(move |state_dir| {
+        Arc::new(StorageDriverPlugin::new(kind, state_dir))
+    })
+    .await
     {
         eprintln!("hexgate-driver-{}: {err}", kind.id());
         std::process::exit(1);

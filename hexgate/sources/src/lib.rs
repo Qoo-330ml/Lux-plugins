@@ -19,9 +19,8 @@ use hexgate_vfs_sdk::sources_ext::{
     PluginSourcePayloadRequest, PluginSourceSearchRequest, SourcePluginBackend,
 };
 use hexgate_vfs_sdk::{
-    HEXGATE_EDITION_TAG, PluginBackend, VFS_API_VERSION, effective_proxy_from_instance,
-    extra_bool, extra_str, extra_u64, extra_vec_str, instance_not_configured,
-    parse_instance_config,
+    HEXGATE_EDITION_TAG, PluginBackend, VFS_API_VERSION, effective_proxy_from_instance, extra_bool,
+    extra_str, extra_u64, extra_vec_str, instance_not_configured, parse_instance_config,
 };
 use serde_json::{Value, json};
 

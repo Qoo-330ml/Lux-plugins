@@ -6,8 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use hexgate_core::{HexError, Result};
-use hexgate_sources::downloaders::{DownloaderLimits, TransmissionClient};
 use hexgate_sources::DownloaderClient;
+use hexgate_sources::downloaders::{DownloaderLimits, TransmissionClient};
 use hexgate_vfs_sdk::sources_ext::{
     DownloaderPluginBackend, PluginDownloaderGetRequest, PluginDownloaderListRequest,
     PluginDownloaderListResponse, PluginDownloaderStatusResponse, PluginDownloaderSubmitRequest,
