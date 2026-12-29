@@ -150,7 +150,7 @@
       "description": "点115 / MADREEL 协议源（多账号池、Turnstile、积分预算护栏、大包/公开合集与 11 项标准动作）",
       "type": "vfs_source",
       "category": "SOURCE",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "runtime": "process",
       "transport": "uds-http",
       "providerKey": null,
@@ -168,14 +168,14 @@
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.2.1-linux-x86_64.zip",
-          "sha256": "fa4574a1bd47172a86c3749197b6a5147042a20d151d9f41ec615344f5fc4cd2"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.2.2-linux-x86_64.zip",
+          "sha256": "984779a2d1c82c9837f0d4d13b3767229bc2e9ab101dd1f99bb29b9eb6fafbc4"
         },
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.2.1-linux-aarch64.zip",
-          "sha256": "4a8707cd5f153efb7fb151f210cb2f999f974925969d291eb83f3c803f906bb6"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.2.2-linux-aarch64.zip",
+          "sha256": "36b309db3eeca978f0396208ec7a563485fc3a5137c06da4f51fd2d6ff29ff1a"
         }
       ]
     },

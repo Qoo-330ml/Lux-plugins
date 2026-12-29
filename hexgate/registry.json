@@ -2,7 +2,7 @@
   "schema": "hexgate.registry.v1",
   "name": "Lux Official Hexgate Plugins",
   "description": "Official pure-Rust vfs.v1 plugins for Hexgate-merged Lux (lux-hexgate edition).",
-  "updated_at": "2026-12-28T05:44:02Z",
+  "updated_at": "2026-12-29T11:17:39Z",
   "plugins": [
     {
       "id": "webdav",
@@ -143,7 +143,7 @@
       "category": "source",
       "display_name": "颠影（MADREEL）115 影视库",
       "description": "点115 / MADREEL 协议源（多账号池、Turnstile、积分预算护栏、大包/公开合集与 11 项标准动作）",
-      "latest_version": "0.2.1",
+      "latest_version": "0.2.2",
       "protocol": "lux-uds.v1",
       "api_version": "vfs.v1",
       "transport": "uds-http",
