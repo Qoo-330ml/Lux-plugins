@@ -564,6 +564,48 @@
       ]
     },
     {
+      "id": "org.lux.jav",
+      "name": "JAV 多源元数据插件",
+      "description": "原生多源 AV/JAV 番号元数据刮削插件，支持 8 类番号识别、22 源优先级路由与字段合并、Gfriends 演员头像与日亚高清海报感知哈希比对。",
+      "type": "metadata",
+      "category": "SCRAPER",
+      "version": "0.1.0",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": "jav",
+      "aliases": [
+        "av",
+        "jav"
+      ],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "metadata.search",
+        "metadata.get",
+        "metadata.bundle",
+        "metadata.images",
+        "metadata.credits",
+        "metadata.externalIds",
+        "metadata.trailers"
+      ],
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.jav/org.lux.jav-0.1.0-linux-aarch64.zip",
+          "sha256": "e7fdb4825a1b658023d694b42ebf7adcc4ac5342760c0ae146aef063789bb951"
+        },
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.jav/org.lux.jav-0.1.0-linux-x86_64.zip",
+          "sha256": "90b0df6d434f9c7f7c74cb2cf517c84c293b95df40823fd60ad68fdd20176717"
+        }
+      ]
+    },
+    {
       "id": "org.lux.login-background",
       "name": "统一登录背景",
       "description": "在必应每日图片、TMDb 日榜横幅与单张自定义图片之间选择 Lux 登录页背景。",
