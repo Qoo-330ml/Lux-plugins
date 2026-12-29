@@ -30,11 +30,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
-# Pinned to Qoo-330ml/Lux (hex branch) so CI and local builds stay reproducible.
-hexgate-core = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "aae7567df2982517cfa0bc40bd0f79da9b7861df" }
-hexgate-drivers = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "aae7567df2982517cfa0bc40bd0f79da9b7861df" }
-hexgate-sources = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "aae7567df2982517cfa0bc40bd0f79da9b7861df" }
-hexgate-subscription = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "aae7567df2982517cfa0bc40bd0f79da9b7861df" }
+# Pinned to Qoo-330ml/Lux (main branch) so CI and local builds stay reproducible.
+hexgate-core = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "c5692350c314f2fced6be32c7e011de195cbf793" }
+hexgate-drivers = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "c5692350c314f2fced6be32c7e011de195cbf793" }
+hexgate-sources = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "c5692350c314f2fced6be32c7e011de195cbf793" }
+hexgate-subscription = { git = "https://github.com/Qoo-330ml/Lux.git", rev = "c5692350c314f2fced6be32c7e011de195cbf793" }
 
 [profile.release]
 opt-level = "s"

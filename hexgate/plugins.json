@@ -82,7 +82,7 @@
     "display_name": "颠影（MADREEL）115 影视库",
     "description": "点115 / MADREEL 协议源（多账号池、Turnstile、积分预算护栏、大包/公开合集与 11 项标准动作）",
     "binary": "hexgate-source-dian115",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "compatibleEditions": [
       "lux-hexgate"
     ]
