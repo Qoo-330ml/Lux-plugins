@@ -1,0 +1,297 @@
+{
+  "formatVersion": 1,
+  "id": "org.lux.jav",
+  "name": "JAV 多源元数据插件",
+  "description": "原生多源 AV/JAV 番号元数据刮削插件，支持 8 类番号识别、22 源优先级路由与字段合并、Gfriends 演员头像与日亚高清海报感知哈希比对。",
+  "version": "__VERSION__",
+  "apiVersion": 1,
+  "providerKey": "jav",
+  "aliases": [
+    "av",
+    "jav"
+  ],
+  "runtime": {
+    "kind": "process",
+    "entrypoint": "__ENTRYPOINT__",
+    "transport": "uds-http"
+  },
+  "type": "metadata",
+  "category": "SCRAPER",
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
+  "supportedItemTypes": [
+    "Movie"
+  ],
+  "capabilities": [
+    "metadata.search",
+    "metadata.get",
+    "metadata.bundle",
+    "metadata.images",
+    "metadata.credits",
+    "metadata.externalIds",
+    "metadata.trailers"
+  ],
+  "configFields": [
+    {
+      "key": "preferredLanguage",
+      "label": "首选语言",
+      "type": "select",
+      "required": false,
+      "defaultValue": "zh-CN",
+      "options": [
+        {
+          "value": "zh-CN",
+          "label": "简体中文（内置标签映射）"
+        },
+        {
+          "value": "ja-JP",
+          "label": "日文原版"
+        },
+        {
+          "value": "en-US",
+          "label": "英文（ThePornDB / StashDB 优先）"
+        }
+      ]
+    },
+    {
+      "key": "titleFormat",
+      "label": "标题格式",
+      "type": "select",
+      "required": false,
+      "defaultValue": "code_title",
+      "options": [
+        {
+          "value": "code_title",
+          "label": "番号 + 标题（SSIS-001 标题）"
+        },
+        {
+          "value": "title_only",
+          "label": "仅标题"
+        },
+        {
+          "value": "code_actor_title",
+          "label": "番号 + 演员 + 标题"
+        }
+      ]
+    },
+    {
+      "key": "proxyUrl",
+      "label": "HTTP / SOCKS5 代理地址",
+      "description": "可选，支持 http://、https://、socks5://、socks5h://",
+      "type": "password",
+      "required": false,
+      "sensitive": true
+    },
+    {
+      "key": "requestTimeoutSec",
+      "label": "单源请求超时（秒）",
+      "type": "number",
+      "required": false,
+      "defaultValue": 15,
+      "minimum": 3,
+      "maximum": 60
+    },
+    {
+      "key": "minRequestIntervalMs",
+      "label": "同源最小请求间隔（毫秒）",
+      "type": "number",
+      "required": false,
+      "defaultValue": 500,
+      "minimum": 0,
+      "maximum": 5000
+    },
+    {
+      "key": "dmmApiId",
+      "label": "DMM / FANZA Affiliate API ID",
+      "description": "可选，配置后启用 DMM 官方 Affiliate API v3",
+      "type": "password",
+      "required": false,
+      "sensitive": true
+    },
+    {
+      "key": "dmmAffiliateId",
+      "label": "DMM / FANZA Affiliate ID",
+      "type": "text",
+      "required": false
+    },
+    {
+      "key": "tpdbApiToken",
+      "label": "ThePornDB API Token",
+      "description": "用于欧美主源及有码/演员头像补强",
+      "type": "password",
+      "required": false,
+      "sensitive": true
+    },
+    {
+      "key": "stashdbApiKey",
+      "label": "StashDB API Key",
+      "description": "用于欧美源 StashDB GraphQL 查询",
+      "type": "password",
+      "required": false,
+      "sensitive": true
+    },
+    {
+      "key": "stashdbEndpoint",
+      "label": "StashDB GraphQL 地址",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://stashdb.org/graphql"
+    },
+    {
+      "key": "javbusBaseUrl",
+      "label": "JavBus 地址（支持镜像域名）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://www.javbus.com"
+    },
+    {
+      "key": "fc2cmadbCookie",
+      "label": "FC2CMADB Cookie",
+      "description": "可选，配置后启用 FC2CMADB 补强源",
+      "type": "password",
+      "required": false,
+      "sensitive": true
+    },
+    {
+      "key": "enableGfriendsAvatars",
+      "label": "启用 Gfriends 演员头像补强",
+      "type": "toggle",
+      "required": false,
+      "defaultValue": true
+    },
+    {
+      "key": "gfriendsIndexUrl",
+      "label": "Gfriends 索引地址（Filetree.json）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://raw.githubusercontent.com/gfriends/gfriends/master/Filetree.json"
+    },
+    {
+      "key": "enableAmazonJpPoster",
+      "label": "启用日亚（Amazon.co.jp）高清海报比对补强",
+      "description": "通过感知哈希比对确认同片后替换默认右半裁切封面，失败自动回退",
+      "type": "toggle",
+      "required": false,
+      "defaultValue": true
+    },
+    {
+      "key": "amazonHashMaxDistance",
+      "label": "日亚海报比对最大汉明距离",
+      "type": "number",
+      "required": false,
+      "defaultValue": 12,
+      "minimum": 0,
+      "maximum": 24
+    },
+    {
+      "key": "enableTierCSources",
+      "label": "启用强风控可选源（JavDB / MissAV / JAVLibrary / 7MMTV / FC2Hub）",
+      "description": "默认关闭；仅使用标准 HTTP + 自定义镜像/Cookie，遇 Cloudflare/验证码自动跳过",
+      "type": "toggle",
+      "required": false,
+      "defaultValue": false
+    },
+    {
+      "key": "javdbBaseUrl",
+      "label": "JavDB 地址（支持镜像域名）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://javdb.com"
+    },
+    {
+      "key": "javdbCookie",
+      "label": "JavDB Cookie（可选）",
+      "type": "password",
+      "required": false,
+      "sensitive": true
+    },
+    {
+      "key": "missavBaseUrl",
+      "label": "MissAV 地址（支持镜像域名）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://missav.ws"
+    },
+    {
+      "key": "javlibraryBaseUrl",
+      "label": "JAVLibrary 地址（支持镜像域名）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://www.javlibrary.com"
+    },
+    {
+      "key": "sevenMmTvBaseUrl",
+      "label": "7MMTV 地址（支持镜像域名）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://7mmtv.sx"
+    },
+    {
+      "key": "fc2hubBaseUrl",
+      "label": "FC2Hub 地址（支持镜像域名）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://javten.com"
+    },
+    {
+      "key": "customSourceChains",
+      "label": "自定义分类源链（可选 JSON）",
+      "description": "按分类覆盖源优先级，例如 {\"censored\":[\"javbus\",\"dmm\",\"avbase\",\"jav321\"]}",
+      "type": "textarea",
+      "required": false
+    },
+    {
+      "key": "cacheTtlHours",
+      "label": "命中缓存有效期（小时）",
+      "type": "number",
+      "required": false,
+      "defaultValue": 168,
+      "minimum": 1,
+      "maximum": 720
+    },
+    {
+      "key": "negativeCacheTtlHours",
+      "label": "未命中负缓存有效期（小时）",
+      "type": "number",
+      "required": false,
+      "defaultValue": 6,
+      "minimum": 1,
+      "maximum": 72
+    }
+  ],
+  "permissions": {
+    "network": [
+      "api.dmm.com",
+      "www.dmm.co.jp",
+      "www.javbus.com",
+      "www.avbase.net",
+      "www.jav321.com",
+      "www.mgstage.com",
+      "adult.contents.fc2.com",
+      "fc2ppvdb.com",
+      "www.1pondo.tv",
+      "www.10musume.com",
+      "www.pacopacomama.com",
+      "www.caribbeancom.com",
+      "www.caribbeancompr.com",
+      "www.heyzo.com",
+      "api.theporndb.net",
+      "stashdb.org",
+      "madouqu.com",
+      "xchina.co",
+      "www.amazon.co.jp",
+      "raw.githubusercontent.com",
+      "javdb.com",
+      "missav.ws",
+      "www.javlibrary.com",
+      "7mmtv.sx",
+      "javten.com"
+    ],
+    "filesystem": [
+      "plugin-cache"
+    ]
+  },
+  "files": []
+}

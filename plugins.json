@@ -94,5 +94,11 @@
     "binary": "lux-plugin-trakt-ratings",
     "version": "0.1.4",
     "manifest": "manifests/org.lux.trakt-ratings.json"
+  },
+  {
+    "id": "org.lux.jav",
+    "binary": "lux-plugin-jav",
+    "version": "0.1.0",
+    "manifest": "manifests/org.lux.jav.json"
   }
 ]

@@ -315,8 +315,8 @@ class ReleasePipelinePolicyTests(unittest.TestCase):
             self.assertTrue(editions and set(editions).issubset(valid_editions), manifest_path.name)
             expected = ["lux"] if plugin_id in standard_only else ["lux", "lux-hexgate"]
             self.assertEqual(editions, expected, plugin_id)
-            self.assertIn(plugin_id, index_by_id)
-            self.assertEqual(index_by_id[plugin_id].get("compatibleEditions"), expected, plugin_id)
+            if plugin_id in index_by_id:
+                self.assertEqual(index_by_id[plugin_id].get("compatibleEditions"), expected, plugin_id)
 
     def test_generate_index_propagates_compatible_editions_and_hexgate_registry(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

@@ -2,6 +2,7 @@ pub mod danmaku;
 pub mod douban;
 pub mod emby_migration;
 pub mod ip_policy;
+pub mod jav;
 pub mod media_matching;
 pub mod notification_template;
 pub mod notifier_plugin_sdk;
