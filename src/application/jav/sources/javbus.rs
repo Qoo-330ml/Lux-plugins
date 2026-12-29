@@ -31,7 +31,7 @@ impl JavSource for JavBusSource {
             .get_text(
                 SourceId::JavBus,
                 &url,
-                Some("existmag=all"),
+                Some("existmag=all; age=verified; dv=1"),
                 Some(base),
                 &[],
             )
@@ -107,6 +107,10 @@ pub fn parse_javbus_html(code: &str, base_url: &str, html: &str) -> Option<JavRe
 
     if let Ok(genre_sel) = Selector::parse("span.genre a") {
         for a in doc.select(&genre_sel) {
+            let href = a.value().attr("href").unwrap_or_default();
+            if !href.contains("/genre/") {
+                continue;
+            }
             if let Some(g) = clean_text(Some(&a.text().collect::<String>())) {
                 rec.genres.push(g);
             }
@@ -189,7 +193,7 @@ mod tests {
             <p><span class="header">製作商:</span> <a href="/studio/2">S1 NO.1 STYLE</a></p>
             <p><span class="header">發行商:</span> <a href="/label/3">S1</a></p>
             <p><span class="header">系列:</span> <a href="/series/4">新人シリーズ</a></p>
-            <p><span class="genre"><a href="/genre/1">単体作品</a></span><span class="genre"><a href="/genre/2">巨乳</a></span></p>
+            <p><span class="genre"><a href="/genre/1">単体作品</a></span><span class="genre"><a href="/genre/2">巨乳</a></span><span class="genre"><a href="/star/abc">三上悠亜</a></span></p>
           </div>
           <a class="avatar-box" href="https://www.javbus.com/star/abc">
             <img src="/pics/actress/abc_a.jpg" title="三上悠亜" />

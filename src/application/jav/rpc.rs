@@ -30,7 +30,7 @@ use crate::{
 
 pub const PLUGIN_ID: &str = "org.lux.jav";
 pub const PLUGIN_NAME: &str = "JAV 多源元数据插件";
-pub const PLUGIN_VERSION: &str = "0.1.0";
+pub const PLUGIN_VERSION: &str = "0.1.1";
 
 const PLUGIN_HELLO_METHOD: &str = "plugin.hello";
 const PLUGIN_HEALTH_METHOD: &str = "plugin.health";

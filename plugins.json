@@ -98,7 +98,7 @@
   {
     "id": "org.lux.jav",
     "binary": "lux-plugin-jav",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "manifest": "manifests/org.lux.jav.json"
   }
 ]

@@ -89,19 +89,31 @@ impl HttpClient {
         referer: Option<&str>,
         extra_headers: &[(&str, &str)],
     ) -> Result<String, FetchError> {
-        self.acquire_slot(source).await?;
-        let headers = build_headers(cookie, referer, extra_headers);
-        let resp = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|err| FetchError::Transport {
-                source_id: source,
-                reason: redact_reqwest_error(&err),
-            })?;
-        self.read_checked_text(source, resp).await
+        let mut last_err = None;
+        for attempt in 0..2 {
+            self.acquire_slot(source).await?;
+            let headers = build_headers(cookie, referer, extra_headers);
+            match self.client.get(url).headers(headers).send().await {
+                Ok(resp) => return self.read_checked_text(source, resp).await,
+                Err(err) => {
+                    let retryable = attempt == 0 && (err.is_connect() || err.is_timeout());
+                    let fetch_err = FetchError::Transport {
+                        source_id: source,
+                        reason: redact_reqwest_error(&err),
+                    };
+                    if retryable {
+                        last_err = Some(fetch_err);
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    return Err(fetch_err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| FetchError::Transport {
+            source_id: source,
+            reason: "connection failed".to_owned(),
+        }))
     }
 
     pub async fn post_form_text(
@@ -374,14 +386,29 @@ fn build_headers(cookie: Option<&str>, referer: Option<&str>, extra: &[(&str, &s
 }
 
 fn redact_reqwest_error(err: &reqwest::Error) -> String {
-    if err.is_timeout() {
-        "request timed out".to_owned()
+    let kind = if err.is_timeout() {
+        "request timed out"
     } else if err.is_connect() {
-        "connection failed".to_owned()
+        "connection failed"
+    } else if err.is_redirect() {
+        "redirect limit exceeded"
     } else if err.is_decode() {
-        "response decode error".to_owned()
+        "response decode error"
     } else {
-        "upstream transport error".to_owned()
+        "upstream transport error"
+    };
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    let mut detail = None;
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.contains("http://") && !msg.contains("https://") && !msg.contains('@') {
+            detail = Some(msg);
+        }
+        cur = src.source();
+    }
+    match detail {
+        Some(d) if !d.is_empty() => format!("{kind} ({d})"),
+        _ => kind.to_owned(),
     }
 }
 
