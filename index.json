@@ -569,7 +569,7 @@
       "description": "原生多源 AV/JAV 番号元数据刮削插件，支持 8 类番号识别、22 源优先级路由与字段合并、Gfriends 演员头像与日亚高清海报感知哈希比对。",
       "type": "metadata",
       "category": "SCRAPER",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "runtime": "process",
       "transport": "uds-http",
       "providerKey": "jav",
@@ -594,14 +594,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.jav/org.lux.jav-0.1.0-linux-aarch64.zip",
-          "sha256": "e7fdb4825a1b658023d694b42ebf7adcc4ac5342760c0ae146aef063789bb951"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.jav/org.lux.jav-0.1.1-linux-aarch64.zip",
+          "sha256": "58501a5e5a2a08c7982c2c91e0162e8c8716be681e273c8e4160aef2fe5af91c"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.jav/org.lux.jav-0.1.0-linux-x86_64.zip",
-          "sha256": "90b0df6d434f9c7f7c74cb2cf517c84c293b95df40823fd60ad68fdd20176717"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.jav/org.lux.jav-0.1.1-linux-x86_64.zip",
+          "sha256": "c35d7e418faf9e13f8b96fa724084c037d2c837a1f3fe5e0a12c80472e16ae60"
         }
       ]
     },
