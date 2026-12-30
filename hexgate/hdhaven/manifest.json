@@ -5,7 +5,7 @@
   "category": "source",
   "display_name": "栖影 HDHaven",
   "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持多账号小卡片与弹窗授权添加、单实例自动负载均衡与故障转移、TMDB 检索、免费/限额积分解锁、全号批量签到与专属 Web UI 面板）",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
   "transport": "uds-http",
@@ -15,16 +15,16 @@
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.3.1-linux-x86_64.zip",
-      "sha256": "9258a3e2bd44b152b550ff0ddd66995fd6a53fb421fe81b226cae9cb5bd9f0d7",
-      "size": 6377890,
-      "released_at": "2026-12-30T10:34:31Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.3.2-linux-x86_64.zip",
+      "sha256": "50d0815c9250fff800738da23eeb3c8073a775688e33f1bfb93659845eff1c53",
+      "size": 6378279,
+      "released_at": "2026-12-30T12:25:47Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.3.1-linux-aarch64.zip",
-      "sha256": "cea8f9f1cafccaed386ca582f7cc5ce4fb77d490549c99088947b48a722134d6",
-      "size": 6076192,
-      "released_at": "2026-12-30T10:34:31Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.3.2-linux-aarch64.zip",
+      "sha256": "ba8e53a79728d6dfdb4c600846d63c38cb8b60e1c9fa03d95eab7dbb70a647bd",
+      "size": 6076305,
+      "released_at": "2026-12-30T12:25:47Z"
     }
   }
 }
