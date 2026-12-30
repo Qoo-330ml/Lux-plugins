@@ -797,11 +797,6 @@ impl HdhavenSource {
             &cfg.oauth_account_label,
             &cfg.accounts_raw,
         );
-        if entries.is_empty() {
-            return Err(HexError::InvalidInput(
-                "缺少栖影用户授权 Token（hdt_），请通过「栖影 OAuth 一键授权」完成授权，或在「多账号池」中至少填写一个 hdt_ Token".into(),
-            ));
-        }
 
         let base_url = normalize_base_url(&cfg.base_url)?;
         let client_id = cfg.effective_client_id();
@@ -1022,6 +1017,66 @@ impl HdhavenSource {
         }
     }
 
+    /// 从账号池移除指定索引的账号，并返回可直接交给宿主 `save_config` 的完整配置补丁。
+    pub async fn plan_remove_account(&self, remove_index: usize) -> Result<RemoveAccountPlan> {
+        let Some(target) = self.accounts.get(remove_index) else {
+            return Err(HexError::InvalidInput(format!(
+                "指定的账号索引 #{remove_index} 超出范围（当前共 {} 个账号）",
+                self.accounts.len()
+            )));
+        };
+        let removed_label = target.display_label().await;
+
+        let mut remaining: Vec<(String, String)> =
+            Vec::with_capacity(self.accounts.len().saturating_sub(1));
+        for (idx, slot) in self.accounts.iter().enumerate() {
+            if idx == remove_index {
+                continue;
+            }
+            let lbl = slot.display_label().await;
+            remaining.push((lbl, slot.client.access_token.clone()));
+        }
+
+        let remaining_count = remaining.len();
+        let config_patch = if remaining.is_empty() {
+            json!({
+                "password": "__CLEAR__",
+                "extra": {
+                    "access_token": "__CLEAR__",
+                    "accounts": "__CLEAR__",
+                    "oauth_account_label": "",
+                }
+            })
+        } else {
+            let (first_label, first_token) = remaining[0].clone();
+            let summary_label = format_oauth_summary_label(&first_label, remaining_count);
+            let extra_accounts = if remaining.len() > 1 {
+                remaining[1..]
+                    .iter()
+                    .map(|(lbl, tok)| format_pool_account_line(lbl, tok))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                "__CLEAR__".to_owned()
+            };
+            json!({
+                "password": "__CLEAR__",
+                "extra": {
+                    "access_token": first_token,
+                    "accounts": extra_accounts,
+                    "oauth_account_label": summary_label,
+                }
+            })
+        };
+
+        Ok(RemoveAccountPlan {
+            removed_index: remove_index,
+            removed_label,
+            remaining_count,
+            config_patch,
+        })
+    }
+
     #[cfg(test)]
     fn with_min_gap(mut self, gap: Duration) -> Self {
         self.accounts = self
@@ -1128,6 +1183,12 @@ impl HdhavenSource {
         query: &[(&str, String)],
     ) -> Result<(T, Option<ApiMeta>)> {
         let candidates = self.ordered_read_accounts().await;
+        if candidates.is_empty() {
+            return Err(HexError::Auth(
+                "尚未登录任何栖影账号，请在「栖影资源与权益」面板点击「添加账号」完成 OAuth 授权"
+                    .into(),
+            ));
+        }
         let mut last_err: Option<HexError> = None;
         let total = candidates.len();
 
@@ -1257,6 +1318,12 @@ impl HdhavenSource {
 
         let is_pinned = pinned.is_some();
         let candidates = self.ordered_unlock_accounts(effective_max, pinned).await;
+        if candidates.is_empty() {
+            return Err(HexError::Auth(
+                "尚未登录任何栖影账号，请在「栖影资源与权益」面板点击「添加账号」完成 OAuth 授权"
+                    .into(),
+            ));
+        }
         let total = candidates.len();
         let mut last_err: Option<HexError> = None;
 
@@ -1377,6 +1444,12 @@ impl HdhavenSource {
             Some(slot) => vec![slot],
             None => self.accounts.clone(),
         };
+        if targets.is_empty() {
+            return Err(HexError::Auth(
+                "尚未登录任何栖影账号，请在「栖影资源与权益」面板点击「添加账号」完成 OAuth 授权"
+                    .into(),
+            ));
+        }
         let is_single_target = targets.len() == 1;
 
         let mut join_set = JoinSet::new();
@@ -1536,15 +1609,6 @@ impl HdhavenSource {
                 let account_count = snapshots.len();
                 let available_count = snapshots.iter().filter(|s| s.me.is_ok()).count();
 
-                if available_count == 0 {
-                    let first_err = snapshots
-                        .first()
-                        .and_then(|s| s.me.as_ref().err())
-                        .cloned()
-                        .unwrap_or_else(|| "所有栖影账号均不可用".to_owned());
-                    return Err(HexError::Auth(first_err));
-                }
-
                 let healthy_count = snapshots
                     .iter()
                     .filter(|s| s.me.is_ok() && !s.in_cooldown)
@@ -1613,10 +1677,7 @@ impl HdhavenSource {
                     }
                 }
 
-                let primary_me = snapshots
-                    .iter()
-                    .find_map(|s| s.me.as_ref().ok())
-                    .expect("available_count > 0 guarantees at least one Ok");
+                let primary_me = snapshots.iter().find_map(|s| s.me.as_ref().ok());
                 let total_daily_limit_val = if has_unlimited_quota {
                     json!(-1)
                 } else if saw_daily_limit {
@@ -1625,38 +1686,49 @@ impl HdhavenSource {
                     Value::Null
                 };
 
-                let message = if account_count <= 1 {
-                    format!(
-                        "用户 #{} {}，积分 {}，今日签到：{}",
-                        primary_me.user_number,
-                        primary_me.nickname,
-                        primary_me.points,
-                        if primary_me.checkin_today {
-                            "已签到"
-                        } else {
-                            "未签到"
-                        }
-                    )
+                let message = if account_count == 0 {
+                    "尚未登录任何栖影账号，点击「添加账号」即可授权接入".to_owned()
+                } else if let Some(me) = primary_me {
+                    if account_count <= 1 {
+                        format!(
+                            "用户 #{} {}，积分 {}，今日签到：{}",
+                            me.user_number,
+                            me.nickname,
+                            me.points,
+                            if me.checkin_today {
+                                "已签到"
+                            } else {
+                                "未签到"
+                            }
+                        )
+                    } else {
+                        format!(
+                            "共 {account_count} 个账号（可用 {available_count}/{account_count}），总积分 {total_points}，今日已签 {checked_in_count}/{available_count}"
+                        )
+                    }
                 } else {
-                    format!(
-                        "共 {account_count} 个账号（可用 {available_count}/{account_count}），总积分 {total_points}，今日已签 {checked_in_count}/{available_count}"
-                    )
+                    let first_err = snapshots
+                        .first()
+                        .and_then(|s| s.me.as_ref().err())
+                        .map(String::as_str)
+                        .unwrap_or("授权已失效");
+                    format!("共 {account_count} 个账号（全部暂不可用：{first_err}）")
                 };
 
                 Ok(SourceActionResponse {
                     ok: true,
                     message,
                     data: json!({
-                        "user_number": primary_me.user_number,
-                        "nickname": primary_me.nickname,
-                        "points": primary_me.points,
-                        "is_member": primary_me.is_member,
-                        "checkin_today": primary_me.checkin_today,
-                        "daily_quota": primary_me.daily_quota,
-                        "level": primary_me.level,
-                        "level_name": primary_me.level_name,
-                        "member_type": primary_me.member_type,
-                        "member_expires_at": primary_me.member_expires_at,
+                        "user_number": primary_me.map(|m| m.user_number).unwrap_or(0),
+                        "nickname": primary_me.map(|m| m.nickname.as_str()).unwrap_or(""),
+                        "points": primary_me.map(|m| m.points).unwrap_or(0),
+                        "is_member": primary_me.map(|m| m.is_member).unwrap_or(false),
+                        "checkin_today": primary_me.map(|m| m.checkin_today).unwrap_or(false),
+                        "daily_quota": primary_me.and_then(|m| m.daily_quota.clone()).unwrap_or(Value::Null),
+                        "level": primary_me.and_then(|m| m.level.clone()).unwrap_or(Value::Null),
+                        "level_name": primary_me.map(|m| m.level_name.as_str()).unwrap_or(""),
+                        "member_type": primary_me.map(|m| m.member_type.as_str()).unwrap_or(""),
+                        "member_expires_at": primary_me.map(|m| m.member_expires_at.as_str()).unwrap_or(""),
                         "max_unlock_points": self.max_unlock_points,
                         "using_borrowed_app": using_borrowed_app,
                         "base_url": self.base_url,
@@ -1860,6 +1932,147 @@ impl HdhavenSource {
                     }),
                 })
             }
+            "add_account" => {
+                let custom_label =
+                    param_str(params, &["label", "remark", "note"]).unwrap_or_default();
+                let direct_token = param_str(params, &["access_token", "token"])
+                    .map(|s| strip_bearer_prefix(&s).to_owned())
+                    .unwrap_or_default();
+
+                let (access_token, has_unlock_scope, granted_scope) = if !direct_token.is_empty() {
+                    (direct_token, true, String::new())
+                } else {
+                    let callback_input =
+                        param_str(params, &["callback_url", "code"]).unwrap_or_default();
+                    if callback_input.is_empty() {
+                        return Err(HexError::InvalidInput(
+                            "请粘贴栖影授权后跳转的回调链接 / 授权码，或直接填写 hdt_ Token".into(),
+                        ));
+                    }
+                    let (code, parsed_redirect) = extract_code_and_redirect(&callback_input)?;
+                    let redirect_uri = param_str(params, &["redirect_uri"])
+                        .or(parsed_redirect)
+                        .unwrap_or_else(|| HDHAVEN_DEFAULT_REDIRECT_URI.to_owned());
+                    let code_verifier = param_str(params, &["code_verifier"]);
+                    let tok = exchange_oauth_token(
+                        &self.base_url,
+                        &self.app_key,
+                        &code,
+                        &redirect_uri,
+                        code_verifier.as_deref(),
+                        self.proxy_url.as_deref(),
+                        self.insecure_tls,
+                        self.timeout_sec,
+                    )
+                    .await?;
+                    let has_unlock = tok
+                        .scope
+                        .split_whitespace()
+                        .any(|s| s == "resources:unlock");
+                    (tok.access_token, has_unlock, tok.scope)
+                };
+
+                let probe_client = HdhavenClient::new(
+                    &self.base_url,
+                    &self.app_key,
+                    &access_token,
+                    self.proxy_url.as_deref(),
+                    self.insecure_tls,
+                    self.timeout_sec,
+                )?;
+                let me: HdhavenMe = probe_client
+                    .do_json(reqwest::Method::GET, "/me", &[], None)
+                    .await?;
+
+                let default_label = if !me.nickname.trim().is_empty() && me.user_number > 0 {
+                    format!("{} (#{})", me.nickname.trim(), me.user_number)
+                } else if !me.nickname.trim().is_empty() {
+                    me.nickname.trim().to_owned()
+                } else if me.user_number > 0 {
+                    format!("用户 #{}", me.user_number)
+                } else {
+                    "栖影账号".to_owned()
+                };
+                let effective_label = if !custom_label.is_empty() {
+                    custom_label
+                } else {
+                    default_label
+                };
+
+                let plan = self
+                    .plan_oauth_merge(&access_token, &effective_label, me.user_number)
+                    .await;
+                let config_patch = json!({
+                    "password": "__CLEAR__",
+                    "extra": Value::Object(plan.persist_extra.clone()),
+                });
+
+                let mut msg = match plan.action_kind {
+                    "append_extra" => format!(
+                        "已添加栖影账号「{}」（当前共 {} 个账号）",
+                        effective_label, plan.total_accounts
+                    ),
+                    "refresh_primary" | "refresh_extra" => format!(
+                        "已刷新栖影账号「{}」的登录授权（当前共 {} 个账号）",
+                        effective_label, plan.total_accounts
+                    ),
+                    _ => format!("已登录栖影账号「{}」", effective_label),
+                };
+                if !has_unlock_scope {
+                    msg.push_str(
+                        "；注意：本次授权未包含「解锁资源」权限，如需解锁请重新授权并勾选该项",
+                    );
+                }
+
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: msg,
+                    data: json!({
+                        "config_patch": config_patch,
+                        "action_kind": plan.action_kind,
+                        "total_accounts": plan.total_accounts,
+                        "summary_label": plan.summary_label,
+                        "has_unlock_scope": has_unlock_scope,
+                        "scope": granted_scope,
+                        "account": {
+                            "label": effective_label,
+                            "token_hint": mask_token_hint(&access_token),
+                            "user_number": me.user_number,
+                            "nickname": me.nickname,
+                            "points": me.points,
+                            "is_member": me.is_member,
+                            "checkin_today": me.checkin_today,
+                        },
+                    }),
+                })
+            }
+            "remove_account" => {
+                let idx = param_u64(params, &["account_index", "index"]).ok_or_else(|| {
+                    HexError::InvalidInput("请提供要移除的账号序号 account_index".into())
+                })? as usize;
+                let plan = self.plan_remove_account(idx).await?;
+                let msg = if plan.remaining_count == 0 {
+                    format!(
+                        "已移除栖影账号「{}」，当前账号列表已清空",
+                        plan.removed_label
+                    )
+                } else {
+                    format!(
+                        "已移除栖影账号「{}」（剩余 {} 个账号）",
+                        plan.removed_label, plan.remaining_count
+                    )
+                };
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: msg,
+                    data: json!({
+                        "config_patch": plan.config_patch,
+                        "removed_index": plan.removed_index,
+                        "removed_label": plan.removed_label,
+                        "remaining_count": plan.remaining_count,
+                    }),
+                })
+            }
             "oauth_authorize_url" => {
                 let mut merged = params.clone();
                 if let Some(obj) = merged.as_object_mut() {
@@ -1893,6 +2106,13 @@ impl HdhavenSource {
             ))),
         }
     }
+}
+
+pub struct RemoveAccountPlan {
+    pub removed_index: usize,
+    pub removed_label: String,
+    pub remaining_count: usize,
+    pub config_patch: Value,
 }
 
 struct HdhavenUnlockOutcome {
@@ -2080,6 +2300,21 @@ impl ResourceSource for HdhavenSource {
         let mut checks = Vec::new();
         let mut ok_count = 0usize;
         let mut total_points = 0i64;
+
+        if total == 0 {
+            checks.push(DiagnoseCheck {
+                name: "账号登录状态".into(),
+                ok: false,
+                message: "尚未登录任何栖影账号，请打开「栖影资源与权益」面板点击「添加账号」完成 OAuth 授权".into(),
+            });
+            return Ok(SourceDiagnoseResult {
+                ok: false,
+                latency_ms: start.elapsed().as_millis() as i64,
+                message: "尚未登录任何栖影账号".into(),
+                sample_count: 0,
+                checks,
+            });
+        }
 
         if total == 1
             && let Some(snap) = snapshots.first()
@@ -4757,5 +4992,189 @@ mod tests {
             r4.data["persist_extra"]["accounts"],
             "二号 (#2002):hdt_u2_v2\n三号 (#3003):hdt_u3_v1"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_accounts_add_and_remove_account_and_all_failed_account_info() {
+        let app = Router::new()
+            .route(
+                "/api/openapi/oauth/token",
+                post(|Json(body): Json<Value>| async move {
+                    let code = body["code"].as_str().unwrap_or("");
+                    let (tok, num) = match code {
+                        "hdc_one" => ("hdt_one", 101),
+                        "hdc_two" => ("hdt_two", 202),
+                        _ => ("hdt_unknown", 0),
+                    };
+                    Json(json!({
+                        "access_token": tok,
+                        "token_type": "Bearer",
+                        "scope": "account:read checkin:write resources:read resources:unlock",
+                        "user_number": num
+                    }))
+                }),
+            )
+            .route(
+                "/api/openapi/v1/me",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    match auth {
+                        "Bearer hdt_one" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "user_number": 101,
+                                    "nickname": "一号",
+                                    "points": 50,
+                                    "is_member": false,
+                                    "checkin_today": true
+                                }
+                            })),
+                        ),
+                        "Bearer hdt_two" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "data": {
+                                    "user_number": 202,
+                                    "nickname": "二号",
+                                    "points": 88,
+                                    "is_member": true,
+                                    "checkin_today": false
+                                }
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": { "code": "UNAUTHORIZED", "message": "Token 已失效" } })),
+                        ),
+                    }
+                }),
+            );
+        let base_url = spawn_mock_server(app).await;
+
+        // 1) 零账号可正常构造，且 account_info 返回 ok=true + 空数组
+        let empty_src = HdhavenSource::from_config(HdhavenConfig {
+            id: "hd-empty".into(),
+            base_url: base_url.clone(),
+            client_id: String::new(),
+            app_key: String::new(),
+            use_borrowed_app: true,
+            access_token: String::new(),
+            oauth_account_label: String::new(),
+            accounts_raw: String::new(),
+            max_unlock_points: 0,
+            proxy_url: Some("direct".into()),
+            insecure_tls: false,
+            timeout_sec: 15,
+        })
+        .unwrap()
+        .with_min_gap(Duration::from_millis(1));
+        assert_eq!(empty_src.account_count(), 0);
+        let info0 = empty_src
+            .execute_action("account_info", &json!({}))
+            .await
+            .unwrap();
+        assert!(info0.ok);
+        assert_eq!(info0.data["account_count"], 0);
+        assert_eq!(info0.data["accounts"].as_array().unwrap().len(), 0);
+
+        // 2) 通过 OAuth 回调链接添加第 1 个号
+        let add1 = empty_src
+            .execute_action(
+                "add_account",
+                &json!({ "callback_url": "http://localhost/hdhaven/callback?code=hdc_one" }),
+            )
+            .await
+            .unwrap();
+        assert!(add1.ok);
+        assert_eq!(add1.data["action_kind"], "set_primary");
+        assert_eq!(
+            add1.data["config_patch"]["extra"]["access_token"],
+            "hdt_one"
+        );
+
+        // 3) 已有 1 号时再添加第 2 个号（直填 Token）
+        let src1 = HdhavenSource::from_config(HdhavenConfig {
+            id: "hd-1".into(),
+            base_url: base_url.clone(),
+            client_id: String::new(),
+            app_key: String::new(),
+            use_borrowed_app: true,
+            access_token: "hdt_one".into(),
+            oauth_account_label: "一号 (#101)".into(),
+            accounts_raw: String::new(),
+            max_unlock_points: 0,
+            proxy_url: Some("direct".into()),
+            insecure_tls: false,
+            timeout_sec: 15,
+        })
+        .unwrap()
+        .with_min_gap(Duration::from_millis(1));
+        let add2 = src1
+            .execute_action("add_account", &json!({ "access_token": "hdt_two" }))
+            .await
+            .unwrap();
+        assert!(add2.ok);
+        assert_eq!(add2.data["action_kind"], "append_extra");
+        assert_eq!(add2.data["total_accounts"], 2);
+        assert_eq!(
+            add2.data["config_patch"]["extra"]["accounts"],
+            "二号 (#202):hdt_two"
+        );
+
+        // 4) 2 账号实例移除主号（index=0）：剩余 2 号自动升为主号且清空 accounts
+        let src2 = HdhavenSource::from_config(HdhavenConfig {
+            id: "hd-2".into(),
+            base_url: base_url.clone(),
+            client_id: String::new(),
+            app_key: String::new(),
+            use_borrowed_app: true,
+            access_token: "hdt_one".into(),
+            oauth_account_label: "一号 (#101) 等 2 个账号".into(),
+            accounts_raw: "二号 (#202):hdt_two".into(),
+            max_unlock_points: 0,
+            proxy_url: Some("direct".into()),
+            insecure_tls: false,
+            timeout_sec: 15,
+        })
+        .unwrap()
+        .with_min_gap(Duration::from_millis(1));
+        let rm1 = src2
+            .execute_action("remove_account", &json!({ "account_index": 0 }))
+            .await
+            .unwrap();
+        assert!(rm1.ok);
+        assert_eq!(rm1.data["remaining_count"], 1);
+        assert_eq!(rm1.data["config_patch"]["extra"]["access_token"], "hdt_two");
+        assert_eq!(rm1.data["config_patch"]["extra"]["accounts"], "__CLEAR__");
+
+        // 5) 全号失效时 account_info 依然返回 ok=true 并携带失败卡片
+        let dead_src = HdhavenSource::from_config(HdhavenConfig {
+            id: "hd-dead".into(),
+            base_url,
+            client_id: String::new(),
+            app_key: String::new(),
+            use_borrowed_app: true,
+            access_token: "hdt_expired".into(),
+            oauth_account_label: "失效号".into(),
+            accounts_raw: String::new(),
+            max_unlock_points: 0,
+            proxy_url: Some("direct".into()),
+            insecure_tls: false,
+            timeout_sec: 15,
+        })
+        .unwrap()
+        .with_min_gap(Duration::from_millis(1));
+        let dead_info = dead_src
+            .execute_action("account_info", &json!({}))
+            .await
+            .unwrap();
+        assert!(dead_info.ok);
+        assert_eq!(dead_info.data["account_count"], 1);
+        assert_eq!(dead_info.data["available_account_count"], 0);
+        assert_eq!(dead_info.data["accounts"][0]["ok"], false);
     }
 }

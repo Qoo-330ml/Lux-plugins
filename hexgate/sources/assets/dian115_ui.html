@@ -3,9 +3,11 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="color-scheme" content="light dark" />
 <title>颠影资源与权益</title>
 <style>
   :root {
+    color-scheme: light dark;
     --bg: var(--color-background, #0f172a);
     --fg: var(--color-foreground, #e2e8f0);
     --card: var(--color-card, #1e293b);
@@ -18,6 +20,7 @@
     --warning: #f59e0b;
     --danger: #ef4444;
     --blue: #3b82f6;
+    accent-color: var(--primary);
   }
   * { box-sizing: border-box; }
   html, body {
@@ -30,7 +33,7 @@
     line-height: 1.5;
   }
   body { display: flex; flex-direction: column; overflow: hidden; }
-  button, select, input {
+  button, select, input, textarea {
     font: inherit; color: inherit;
   }
   .header {
@@ -44,7 +47,7 @@
   .title { font-size: 14px; font-weight: 600; margin: 0; }
   .sub { font-size: 11px; color: var(--muted-fg); margin: 2px 0 0; }
   .btn {
-    display: inline-flex; align-items: center; gap: 4px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
     height: 28px; padding: 0 10px;
     border-radius: 8px; border: 1px solid var(--border);
     background: transparent; cursor: pointer;
@@ -57,15 +60,28 @@
     background: var(--primary); color: var(--primary-fg); border-color: transparent;
   }
   .btn-primary:hover:not(:disabled) { opacity: .9; background: var(--primary); }
+  .btn-success {
+    background: rgba(16,185,129,.16); color: var(--success); border-color: rgba(16,185,129,.4);
+  }
+  .btn-success:hover:not(:disabled) { background: rgba(16,185,129,.24); }
+  .btn-danger {
+    background: rgba(239,68,68,.12); color: var(--danger); border-color: rgba(239,68,68,.35);
+  }
+  .btn-danger:hover:not(:disabled) { background: rgba(239,68,68,.2); }
   .btn-ghost { border-color: transparent; }
   .btn-sm { height: 24px; padding: 0 8px; font-size: 11px; }
-  .input, .select {
-    height: 30px; padding: 0 10px;
+  .btn-xs { height: 22px; padding: 0 7px; font-size: 10.5px; border-radius: 6px; }
+  .input, .select, .textarea {
     border-radius: 8px; border: 1px solid var(--border);
     background: var(--bg); color: var(--fg);
     font-size: 12px; outline: none;
   }
-  .input:focus, .select:focus { border-color: var(--primary); }
+  .input, .select { height: 30px; padding: 0 10px; }
+  .textarea {
+    padding: 8px 10px; width: 100%; resize: vertical; min-height: 64px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--primary); }
   .badge {
     display: inline-flex; align-items: center; gap: 4px;
     padding: 1px 7px; border-radius: 999px;
@@ -77,18 +93,34 @@
   .badge-danger  { border-color: rgba(239,68,68,.35); background: rgba(239,68,68,.12); color: #ef4444; }
   .badge-blue    { border-color: rgba(59,130,246,.35); background: rgba(59,130,246,.12); color: #3b82f6; }
   .quota-box {
-    margin-top: 10px; padding: 8px 12px;
+    margin-top: 10px; padding: 9px 12px;
     border-radius: 10px; border: 1px solid var(--border);
     background: var(--muted);
   }
   .acc-grid {
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+    gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+    max-height: 176px; overflow-y: auto;
   }
   .acc-card {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border);
+    display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
+    padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border);
     background: var(--bg); font-size: 11px;
+    transition: border-color .15s;
+  }
+  .acc-card.acc-err {
+    border-color: rgba(239,68,68,.38);
+    background: rgba(239,68,68,.04);
+  }
+  .acc-add-card {
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    min-height: 70px; padding: 8px 10px; border-radius: 10px;
+    border: 1px dashed var(--border); background: transparent;
+    color: var(--muted-fg); cursor: pointer; font-size: 12px; font-weight: 500;
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .acc-add-card:hover {
+    border-color: var(--primary); color: var(--primary); background: rgba(99,102,241,.06);
   }
   .tabs { margin-top: 10px; display: flex; gap: 8px; }
   .tab {
@@ -131,6 +163,10 @@
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
   .muted { color: var(--muted-fg); }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    word-break: break-all;
+  }
   .err-banner {
     padding: 8px 12px; border-radius: 8px;
     border: 1px solid rgba(239,68,68,.35); background: rgba(239,68,68,.1);
@@ -168,24 +204,104 @@
     margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
     color: var(--muted-fg);
   }
-  .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(2,6,23,.58);
-    display: flex; align-items: center; justify-content: center;
-    z-index: 999; padding: 16px;
-  }
-  .modal {
-    width: 100%; max-width: 440px; border-radius: 14px;
-    border: 1px solid var(--border); background: var(--card);
-    padding: 16px; box-shadow: 0 20px 50px rgba(0,0,0,.45);
-  }
   .link-btn {
     border: none; background: transparent; color: var(--primary);
     cursor: pointer; padding: 0; font-size: 11px; text-decoration: underline;
+  }
+  .field-label {
+    display: block; font-size: 11px; color: var(--muted-fg); margin-bottom: 4px; font-weight: 500;
+  }
+  details.alt-box {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--bg);
+  }
+  details.alt-box summary {
+    cursor: pointer; font-size: 11px; color: var(--muted-fg); user-select: none;
+  }
+  /* Native modal dialog */
+  dialog.d115-dialog {
+    width: min(460px, calc(100vw - 32px));
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--fg);
+    padding: 16px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.45);
+  }
+  dialog.d115-dialog.d115-dialog-sm {
+    width: min(420px, calc(100vw - 32px));
+  }
+  dialog.d115-dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog.d115-dialog::backdrop {
+    background: rgba(2,6,23,.58);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+  .dialog-title {
+    font-size: 14px; font-weight: 600; margin: 0 0 8px;
   }
 </style>
 </head>
 <body>
   <div id="app" style="display:flex;flex-direction:column;height:100%;"></div>
+
+  <!-- 消耗积分解锁确认弹窗 -->
+  <dialog id="unlock-dialog" class="d115-dialog d115-dialog-sm" closedby="any" aria-labelledby="unlock-dialog-title">
+    <h1 id="unlock-dialog-title" class="dialog-title">确认消耗积分解锁</h1>
+    <div id="unlock-dialog-body"></div>
+    <form method="dialog" class="row" style="justify-content:flex-end;margin-top:14px;">
+      <button type="submit" value="cancel" class="btn" autofocus>取消</button>
+      <button type="submit" value="confirm" class="btn btn-primary" id="unlock-dialog-confirm">确认解锁</button>
+    </form>
+  </dialog>
+
+  <!-- 添加 / 重新登录颠影账号弹窗 -->
+  <dialog id="add-account-dialog" class="d115-dialog" closedby="any" aria-labelledby="add-account-title">
+    <div class="row between" style="margin-bottom:8px;">
+      <h1 id="add-account-title" class="dialog-title" style="margin:0">添加颠影账号</h1>
+      <button type="button" class="btn btn-ghost btn-sm" id="add-account-close" aria-label="关闭">✕</button>
+    </div>
+    <form id="add-account-form" class="stack" style="gap:10px">
+      <div class="muted" style="font-size:11px">
+        登录校验成功后将自动新增一张账号小卡片，多账号解锁自动负载均衡；重复登录同一邮箱则原地刷新凭证。
+      </div>
+      <div id="add-err" class="err-banner" style="display:none;margin:0"></div>
+
+      <div>
+        <label class="field-label" for="add-email-input">颠影登录邮箱</label>
+        <input id="add-email-input" class="input" style="width:100%" type="email" autocomplete="username" placeholder="example@domain.com" autofocus />
+      </div>
+
+      <div>
+        <label class="field-label" for="add-password-input">登录密码</label>
+        <input id="add-password-input" class="input" style="width:100%" type="password" autocomplete="current-password" placeholder="请输入颠影账号密码" />
+      </div>
+
+      <details class="alt-box" id="add-token-details">
+        <summary>遇到 Turnstile 验证失败？展开填入 portal_token Cookie 兜底</summary>
+        <div style="margin-top:8px">
+          <label class="field-label" for="add-token-input">portal_token（可选，填写后优先使用此凭证校验登录）</label>
+          <input id="add-token-input" class="input mono" style="width:100%" type="password" autocomplete="off" placeholder="直接粘贴 portal_token 值或完整 Cookie 串" />
+        </div>
+      </details>
+
+      <div class="row" style="justify-content:flex-end;margin-top:4px;">
+        <button type="button" class="btn" id="add-cancel-btn">取消</button>
+        <button type="submit" class="btn btn-primary" id="add-submit-btn">登录并添加账号</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 移除账号确认弹窗 -->
+  <dialog id="remove-account-dialog" class="d115-dialog d115-dialog-sm" closedby="any" aria-labelledby="remove-account-title">
+    <h1 id="remove-account-title" class="dialog-title">确认移除颠影账号</h1>
+    <div id="remove-account-body" class="muted" style="line-height:1.6"></div>
+    <form method="dialog" class="row" style="justify-content:flex-end;margin-top:14px;">
+      <button type="submit" value="cancel" class="btn" autofocus>取消</button>
+      <button type="submit" value="confirm" class="btn btn-danger" id="remove-account-confirm">确认移除</button>
+    </form>
+  </dialog>
 
 <script>
 (() => {
@@ -197,6 +313,7 @@
     if (!theme || typeof theme !== "object") return;
     const root = document.documentElement;
     if (theme.mode === "light") {
+      root.style.colorScheme = "light";
       root.style.setProperty("--bg", "#ffffff");
       root.style.setProperty("--fg", "#0f172a");
       root.style.setProperty("--card", "#f8fafc");
@@ -204,6 +321,7 @@
       root.style.setProperty("--muted-fg", "#64748b");
       root.style.setProperty("--border", "rgba(15,23,42,.12)");
     } else {
+      root.style.colorScheme = "dark";
       root.style.setProperty("--bg", "#0f172a");
       root.style.setProperty("--fg", "#e2e8f0");
       root.style.setProperty("--card", "#1e293b");
@@ -228,7 +346,7 @@
           pending.delete(id);
           reject(new Error("宿主响应超时: " + type));
         }
-      }, 45000);
+      }, 60000);
       pending.set(id, { resolve, reject, timer });
       window.parent.postMessage({ channel: CHANNEL, id, type, payload }, "*");
     });
@@ -273,15 +391,37 @@
     return (m.media_type === "tv" ? "tv" : "movie") + ":" + m.tmdb_id;
   }
 
+  function wireDialogLightDismiss(dialog) {
+    if (!dialog || ("closedBy" in HTMLDialogElement.prototype)) return;
+    const isOutside = e => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", e => {
+      pressedOutside = isOutside(e);
+    });
+    dialog.addEventListener("pointerup", e => {
+      if (pressedOutside && isOutside(e) && dialog.open) {
+        dialog.close("cancel");
+      }
+      pressedOutside = false;
+    });
+  }
+
   const state = {
     initialized: false,
     instanceId: "",
     tab: "big_packages",
-    // Quota & storage
+    // Accounts & quota
     entitlements: null,
     entLoading: false,
     entError: "",
-    accountsExpanded: false,
+    checkinBusy: false,
+    singleCheckinKey: "",
+    removingIdx: -1,
+    addBusy: false,
+    pendingRemove: null,
     storages: [],
     storageId: "",
     // Big packages
@@ -320,12 +460,251 @@
     batchSubBusy: false,
     batchSubProgress: null,
     // Unlock & transfer
-    unlockConfirm: null,
+    pendingUnlock: null,
     preferredAccount: "",
     busyShareKey: "",
     unlockedLinks: {},
     doneMessages: {},
   };
+
+  function getAccounts() {
+    return (state.entitlements && Array.isArray(state.entitlements.accounts))
+      ? state.entitlements.accounts
+      : [];
+  }
+
+  // --- Unlock confirmation dialog ---
+  const unlockDialog = document.getElementById("unlock-dialog");
+  const unlockDialogTitle = document.getElementById("unlock-dialog-title");
+  const unlockDialogBody = document.getElementById("unlock-dialog-body");
+  const unlockDialogConfirm = document.getElementById("unlock-dialog-confirm");
+
+  if (unlockDialog) {
+    wireDialogLightDismiss(unlockDialog);
+    unlockDialog.addEventListener("close", () => {
+      const choice = unlockDialog.returnValue;
+      unlockDialog.returnValue = "";
+      const target = state.pendingUnlock;
+      const acc = state.preferredAccount;
+      state.pendingUnlock = null;
+      if (choice === "confirm" && target) {
+        executeUnlockAndAction(target, acc);
+      }
+    });
+  }
+
+  function openUnlockDialog(target) {
+    if (!unlockDialog || !unlockDialogBody) {
+      executeUnlockAndAction(target, "");
+      return;
+    }
+    state.pendingUnlock = target;
+    state.preferredAccount = "";
+    if (unlockDialogTitle) {
+      unlockDialogTitle.textContent = target.isBigPackage ? "确认解锁大包资源" : "确认消耗积分解锁";
+    }
+    if (unlockDialogConfirm) {
+      unlockDialogConfirm.textContent = "确认解锁" + (target.mode === "transfer" ? "并转存 115" : "并复制");
+    }
+    const accounts = getAccounts();
+    let html = '<div class="muted" style="font-size:11px;margin-bottom:10px">解锁成功后会缓存到本地，同一分享再次使用不会重复扣分。</div>';
+    html += '<div class="quota-box" style="margin-top:0;margin-bottom:10px"><div style="font-weight:600">' + esc(target.title) + '</div><div class="row" style="margin-top:6px">';
+    html += '<span class="badge badge-warning">消耗 ' + esc(target.cost) + ' 积分</span>';
+    if (target.isBigPackage) html += '<span class="badge badge-blue">消耗 1 次今日大包额度</span>';
+    html += '</div></div>';
+    if (target.isBigPackage) {
+      html += '<div class="warn-banner" style="margin-bottom:10px">大包解锁同时占用 1 次今日普通解锁次数与 1 次今日大包解锁额度（多数账号每日大包仅 1 次，网页/API/TG 共享）。</div>';
+    }
+    if (accounts.length > 1) {
+      html += '<div style="margin-bottom:6px"><label class="field-label" for="pref-acc">执行解锁的账号</label>';
+      html += '<select class="select" style="width:100%" id="pref-acc"><option value="">自动负载均衡选择（推荐，自动避开额度耗尽账号）</option>';
+      for (const acc of accounts) {
+        const rem = target.isBigPackage
+          ? "大包余 " + fmtQuota(acc.entitlements && acc.entitlements.big_package_daily_remaining)
+          : "普通余 " + fmtQuota(acc.entitlements && acc.entitlements.unlock_daily_remaining);
+        html += '<option value="' + esc(acc.account_key) + '" ' + (!acc.ok ? "disabled" : "") + '>' + esc(acc.account_label + " · 积分 " + (acc.points ?? "-") + " · " + rem) + '</option>';
+      }
+      html += '</select></div>';
+    }
+    unlockDialogBody.innerHTML = html;
+    const prefAcc = document.getElementById("pref-acc");
+    if (prefAcc) {
+      prefAcc.addEventListener("change", e => {
+        state.preferredAccount = e.target.value;
+      });
+    }
+    if (!unlockDialog.open) {
+      unlockDialog.showModal();
+    }
+  }
+
+  // --- Remove account dialog ---
+  const removeDialog = document.getElementById("remove-account-dialog");
+  const removeDialogBody = document.getElementById("remove-account-body");
+
+  if (removeDialog) {
+    wireDialogLightDismiss(removeDialog);
+    removeDialog.addEventListener("close", () => {
+      const choice = removeDialog.returnValue;
+      removeDialog.returnValue = "";
+      const target = state.pendingRemove;
+      state.pendingRemove = null;
+      if (choice === "confirm" && target) {
+        executeRemoveAccount(target);
+      }
+    });
+  }
+
+  function openRemoveDialog(acc) {
+    if (!acc) return;
+    if (!removeDialog || !removeDialogBody) {
+      executeRemoveAccount(acc);
+      return;
+    }
+    state.pendingRemove = acc;
+    removeDialogBody.innerHTML =
+      '确定要移除颠影账号 <strong>' + esc(acc.account_label || acc.account_key) + '</strong> 吗？移除后该账号的登录凭证和缓存会话将被删除，不会影响其他已登录账号。';
+    if (!removeDialog.open) {
+      removeDialog.showModal();
+    }
+  }
+
+  async function executeRemoveAccount(acc) {
+    const idx = Number(acc.index);
+    state.removingIdx = idx;
+    render();
+    try {
+      const params = Number.isFinite(idx) && idx >= 0
+        ? { account_index: idx }
+        : { account_key: acc.account_key };
+      const { message, data } = await callAction("remove_account", params);
+      if (!data || !data.config_patch) {
+        throw new Error("后端未返回配置持久化补丁");
+      }
+      await callBridge("save_config", data.config_patch);
+      notify(message || "已移除颠影账号", "success");
+      const remaining = await loadEntitlements(true);
+      if (remaining.length === 0) {
+        state.bpItems = [];
+        state.bpTotal = 0;
+        state.bpDetail = null;
+        state.bpError = "";
+        state.colItems = [];
+        state.colTotal = 0;
+        state.colDetail = null;
+        state.colError = "";
+        render();
+      }
+    } catch (err) {
+      notify(err.message || "移除账号失败", "error");
+    } finally {
+      state.removingIdx = -1;
+      render();
+    }
+  }
+
+  // --- Add / Re-login account dialog ---
+  const addDialog = document.getElementById("add-account-dialog");
+  const addTitleEl = document.getElementById("add-account-title");
+  const addForm = document.getElementById("add-account-form");
+  const addErrEl = document.getElementById("add-err");
+  const addEmailInput = document.getElementById("add-email-input");
+  const addPasswordInput = document.getElementById("add-password-input");
+  const addTokenInput = document.getElementById("add-token-input");
+  const addTokenDetails = document.getElementById("add-token-details");
+  const addSubmitBtn = document.getElementById("add-submit-btn");
+  const addCancelBtn = document.getElementById("add-cancel-btn");
+  const addCloseBtn = document.getElementById("add-account-close");
+
+  function setAddDialogError(msg) {
+    if (!addErrEl) return;
+    if (msg) {
+      addErrEl.textContent = msg;
+      addErrEl.style.display = "block";
+    } else {
+      addErrEl.textContent = "";
+      addErrEl.style.display = "none";
+    }
+  }
+
+  function setAddDialogBusy(busy) {
+    state.addBusy = busy;
+    if (addSubmitBtn) {
+      addSubmitBtn.disabled = busy;
+      addSubmitBtn.textContent = busy ? "登录校验中..." : "登录并添加账号";
+    }
+    if (addEmailInput) addEmailInput.disabled = busy;
+    if (addPasswordInput) addPasswordInput.disabled = busy;
+    if (addTokenInput) addTokenInput.disabled = busy;
+  }
+
+  function openAddAccountDialog(opts = {}) {
+    if (!addDialog) return;
+    if (addTitleEl) {
+      addTitleEl.textContent = opts.title || "添加颠影账号";
+    }
+    setAddDialogError("");
+    if (addEmailInput) addEmailInput.value = opts.email || "";
+    if (addPasswordInput) addPasswordInput.value = "";
+    if (addTokenInput) addTokenInput.value = "";
+    if (addTokenDetails) addTokenDetails.open = false;
+    setAddDialogBusy(false);
+    if (!addDialog.open) {
+      addDialog.showModal();
+    }
+    if (opts.email && addPasswordInput) {
+      addPasswordInput.focus();
+    } else if (addEmailInput) {
+      addEmailInput.focus();
+    }
+  }
+
+  if (addDialog) {
+    wireDialogLightDismiss(addDialog);
+    if (addCloseBtn) addCloseBtn.addEventListener("click", () => addDialog.close("cancel"));
+    if (addCancelBtn) addCancelBtn.addEventListener("click", () => addDialog.close("cancel"));
+
+    if (addForm) {
+      addForm.addEventListener("submit", async e => {
+        e.preventDefault();
+        if (state.addBusy) return;
+        setAddDialogError("");
+        const email = addEmailInput ? addEmailInput.value.trim() : "";
+        const password = addPasswordInput ? addPasswordInput.value.trim() : "";
+        const token = addTokenInput ? addTokenInput.value.trim() : "";
+        if (!token && (!email || !password)) {
+          setAddDialogError("请填写颠影登录邮箱与密码（或展开下方填入 portal_token Cookie 兜底）");
+          return;
+        }
+        setAddDialogBusy(true);
+        try {
+          const params = {};
+          if (email) params.email = email;
+          if (password) params.password = password;
+          if (token) params.token = token;
+
+          const { message, data } = await callAction("add_account", params);
+          if (!data || !data.config_patch) {
+            throw new Error("登录成功但后端未返回持久化补丁");
+          }
+          await callBridge("save_config", data.config_patch);
+          const hadNoAccounts = getAccounts().length === 0;
+          addDialog.close("confirm");
+          notify(message || "已添加颠影账号", "success");
+          await loadEntitlements(true);
+          if (hadNoAccounts || (state.tab === "big_packages" && state.bpItems.length === 0)) {
+            loadBigPackages(1);
+          } else if (state.tab === "collections" && state.colItems.length === 0) {
+            loadCollections(1);
+          }
+        } catch (err) {
+          setAddDialogError(err.message || "登录验证失败");
+        } finally {
+          setAddDialogBusy(false);
+        }
+      });
+    }
+  }
 
   async function loadEntitlements(force = false) {
     state.entLoading = true;
@@ -334,10 +713,35 @@
     try {
       const { data } = await callAction("entitlements", { force });
       state.entitlements = data;
+      return Array.isArray(data && data.accounts) ? data.accounts : [];
     } catch (err) {
       state.entError = err.message || "获取每日额度失败";
+      return [];
     } finally {
       state.entLoading = false;
+      render();
+    }
+  }
+
+  async function handleCheckin(accountKey = "") {
+    if (accountKey) {
+      if (state.singleCheckinKey || state.checkinBusy) return;
+      state.singleCheckinKey = accountKey;
+    } else {
+      if (state.checkinBusy) return;
+      state.checkinBusy = true;
+    }
+    render();
+    try {
+      const params = accountKey ? { account: accountKey } : {};
+      const { message } = await callAction("checkin", params);
+      notify(message || "签到完成", "success");
+      await loadEntitlements(true);
+    } catch (err) {
+      notify(err.message || "签到失败", "error");
+    } finally {
+      state.checkinBusy = false;
+      state.singleCheckinKey = "";
       render();
     }
   }
@@ -377,6 +781,13 @@
   }
 
   async function loadBigPackages(pageOverride) {
+    if (getAccounts().length === 0) {
+      state.bpItems = [];
+      state.bpTotal = 0;
+      state.bpError = "";
+      render();
+      return;
+    }
     const page = pageOverride || state.bpPage;
     state.bpLoading = true;
     state.bpError = "";
@@ -401,6 +812,13 @@
   }
 
   async function loadCollections(pageOverride) {
+    if (getAccounts().length === 0) {
+      state.colItems = [];
+      state.colTotal = 0;
+      state.colError = "";
+      render();
+      return;
+    }
     const page = pageOverride || state.colPage;
     state.colLoading = true;
     state.colError = "";
@@ -541,9 +959,7 @@
       mediaHint: opts.mediaHint,
     };
     if (!cachedURL && (opts.isBigPackage || (!share.is_unlocked && target.cost > 0))) {
-      state.preferredAccount = "";
-      state.unlockConfirm = target;
-      render();
+      openUnlockDialog(target);
       return;
     }
     executeUnlockAndAction(target);
@@ -592,52 +1008,118 @@
   function renderQuota() {
     const ent = state.entitlements;
     if (state.entLoading && !ent) {
-      return '<div class="quota-box muted">正在同步颠影号池实时额度...</div>';
+      return '<div class="quota-box muted">正在同步颠影账号与实时额度...</div>';
     }
     if (state.entError && !ent) {
-      return '<div class="quota-box row between"><span style="color:#ef4444">' + esc(state.entError) + '</span><button class="btn btn-sm" data-act="refresh-ent">重试</button></div>';
+      return '<div class="quota-box row between">'
+        + '<span style="color:#ef4444">' + esc(state.entError) + '</span>'
+        + '<div class="row">'
+        + '<button class="btn btn-sm btn-primary" data-act="open-add-account">+ 添加账号</button>'
+        + '<button class="btn btn-sm" data-act="refresh-ent">重试</button>'
+        + '</div></div>';
     }
     if (!ent) return "";
+    const accounts = Array.isArray(ent.accounts) ? ent.accounts : [];
+
+    if (accounts.length === 0) {
+      return '<div class="quota-box row between">'
+        + '<div class="row"><span class="badge badge-warning">未登录</span><span class="muted">尚未添加颠影账号，点击右侧按钮弹窗输入邮箱和密码登录（支持添加多个账号自动负载均衡）</span></div>'
+        + '<button class="btn btn-sm btn-primary" data-act="open-add-account">+ 添加颠影账号</button>'
+        + '</div>';
+    }
+
+    const totalCount = Number(ent.account_count || accounts.length);
+    const availCount = Number(ent.available_account_count ?? accounts.filter(a => a.ok).length);
+    const availCls = availCount === totalCount ? "badge-success" : (availCount > 0 ? "badge-warning" : "badge-danger");
     const unlockBadgeCls = (ent.has_unlimited_unlock || ent.total_unlock_remaining > 0) ? "badge-success" : "badge-danger";
     const bpBadgeCls = (ent.has_unlimited_big_package || ent.total_big_package_remaining > 0) ? "badge-blue" : "badge-warning";
-    const accounts = Array.isArray(ent.accounts) ? ent.accounts : [];
-    let html = '<div class="quota-box"><div class="row between"><div class="row">';
+
+    let html = '<div class="quota-box">';
+    html += '<div class="row between"><div class="row">';
+    html += '<span class="badge ' + availCls + '">已登录 <strong>' + esc(availCount) + '/' + esc(totalCount) + '</strong> 个账号</span>';
     html += '<span class="badge">总积分 <strong>' + esc(ent.total_points) + '</strong></span>';
     html += '<span class="badge ' + unlockBadgeCls + '">今日解锁余 <strong>' + (ent.has_unlimited_unlock ? "不限" : esc(ent.total_unlock_remaining + "/" + ent.total_unlock_limit)) + '</strong></span>';
     html += '<span class="badge ' + bpBadgeCls + '">今日大包余 <strong>' + (ent.has_unlimited_big_package ? "不限" : esc(ent.total_big_package_remaining + "/" + ent.total_big_package_limit)) + '</strong></span>';
     if (ent.daily_unlock_reserve > 0) {
       html += '<span class="muted">自动订阅单号预留 ' + esc(ent.daily_unlock_reserve) + ' 次</span>';
     }
-    html += '<span class="muted">可用账号 ' + esc(ent.available_account_count) + '/' + esc(ent.account_count) + ' · 每日 00:00 重置</span>';
+    html += '<span class="muted">每日 00:00 重置</span>';
     html += '</div>';
-    if (accounts.length > 0) {
-      html += '<button class="link-btn" data-act="toggle-accounts">' + (state.accountsExpanded ? "收起账号明细 ▲" : "账号明细 (" + accounts.length + ") ▼") + '</button>';
+    if (state.entError) {
+      html += '<span style="color:#ef4444">' + esc(state.entError) + '</span>';
     }
     html += '</div>';
-    if (state.accountsExpanded && accounts.length > 0) {
-      html += '<div class="acc-grid">';
-      for (const acc of accounts) {
-        html += '<div class="acc-card"><div style="min-width:0"><div class="row" style="gap:4px"><strong>' + esc(acc.account_label) + '</strong>';
-        if (acc.entitlements && acc.entitlements.level_name) {
-          html += '<span class="badge">Lv.' + esc(acc.entitlements.level) + ' ' + esc(acc.entitlements.level_name) + '</span>';
-        }
-        if (acc.in_risk_cooldown) html += '<span class="badge badge-warning">冷却中</span>';
-        html += '</div>';
-        if (!acc.ok) {
-          html += '<div style="color:#ef4444" class="clamp-1">' + esc(acc.error || "不可用") + '</div>';
-        } else {
-          const e = acc.entitlements;
-          html += '<div class="muted">积分 ' + esc(acc.points ?? "-") + ' · 普通余 ' + (e ? esc(fmtQuota(e.unlock_daily_remaining) + "/" + fmtQuota(e.unlock_daily_limit)) : "-") + ' · 大包余 ' + (e ? esc(fmtQuota(e.big_package_daily_remaining) + "/" + fmtQuota(e.big_package_daily_limit)) : "-") + '</div>';
-        }
-        html += '</div><span class="badge ' + (acc.ok ? "badge-success" : "badge-danger") + '">' + (acc.ok ? "正常" : "异常") + '</span></div>';
+
+    // Always-visible account small cards
+    html += '<div class="acc-grid">';
+    for (let i = 0; i < accounts.length; i++) {
+      const acc = accounts[i];
+      const idx = acc.index !== undefined && acc.index !== null ? Number(acc.index) : i;
+      const lbl = acc.account_label || acc.account_key || ("账号 " + (i + 1));
+      const busyOne = state.checkinBusy || (state.singleCheckinKey !== "" && state.singleCheckinKey === acc.account_key);
+      const removing = state.removingIdx === idx;
+
+      html += '<div class="acc-card' + (acc.ok ? '' : ' acc-err') + '">';
+      html += '<div>';
+      html += '<div class="row between" style="flex-wrap:nowrap;gap:6px">';
+      html += '<div class="row" style="gap:4px;min-width:0;flex:1;flex-wrap:nowrap">';
+      html += '<strong class="clamp-1" title="' + esc(lbl) + '">' + esc(lbl) + '</strong>';
+      if (i === 0) html += '<span class="badge badge-blue">主</span>';
+      if (acc.ok && acc.entitlements && acc.entitlements.level_name) {
+        html += '<span class="badge">Lv.' + esc(acc.entitlements.level) + '</span>';
+      }
+      if (acc.in_risk_cooldown) html += '<span class="badge badge-warning">冷却</span>';
+      html += '</div>';
+      html += '<span class="badge ' + (acc.ok ? "badge-success" : "badge-danger") + '">' + (acc.ok ? "正常" : "异常") + '</span>';
+      html += '</div>';
+
+      if (!acc.ok) {
+        html += '<div style="color:#ef4444;margin-top:4px" class="clamp-1" title="' + esc(acc.error || "不可用") + '">' + esc(acc.error || "登录已失效") + '</div>';
+      } else {
+        const e = acc.entitlements;
+        html += '<div class="muted" style="margin-top:4px">积分 <strong>' + esc(acc.points ?? "-") + '</strong> · 普通余 '
+          + (e ? esc(fmtQuota(e.unlock_daily_remaining) + "/" + fmtQuota(e.unlock_daily_limit)) : "-")
+          + ' · 大包余 '
+          + (e ? esc(fmtQuota(e.big_package_daily_remaining) + "/" + fmtQuota(e.big_package_daily_limit)) : "-")
+          + '</div>';
       }
       html += '</div>';
+
+      html += '<div class="row between" style="gap:4px;padding-top:4px;border-top:1px solid var(--border)">';
+      if (acc.ok) {
+        html += acc.checked_in_today
+          ? '<span class="badge badge-success">今日已签</span>'
+          : '<span class="badge badge-warning">今日未签</span>';
+      } else {
+        html += '<span class="muted" style="font-size:10.5px">需重新登录</span>';
+      }
+      html += '<div class="row" style="gap:4px">';
+      if (acc.ok) {
+        html += '<button class="btn btn-xs" data-act="checkin-one" data-key="' + esc(acc.account_key) + '" ' + (busyOne ? "disabled" : "") + '>' + (busyOne ? "签到中" : "签到") + '</button>';
+      }
+      html += '<button class="btn btn-xs" data-act="relogin-account" data-idx="' + esc(idx) + '" ' + (removing ? "disabled" : "") + '>重登</button>';
+      html += '<button class="btn btn-xs btn-danger" data-act="remove-account" data-idx="' + esc(idx) + '" ' + (removing ? "disabled" : "") + '>' + (removing ? "移除中" : "移除") + '</button>';
+      html += '</div></div>';
+      html += '</div>';
     }
+    html += '<button type="button" class="acc-add-card" data-act="open-add-account">+ 添加颠影账号</button>';
+    html += '</div>';
     html += '</div>';
     return html;
   }
 
+  function renderNoAccountPrompt() {
+    return '<div class="empty">'
+      + '<div style="font-size:13px;font-weight:600;color:var(--fg);margin-bottom:6px">尚未登录颠影账号</div>'
+      + '<div style="margin-bottom:14px">点击下方按钮弹窗填写邮箱与密码登录，支持添加多个账号卡片自动分摊每日解锁额度。</div>'
+      + '<button class="btn btn-primary" data-act="open-add-account">+ 添加颠影账号</button>'
+      + '</div>';
+  }
+
   function renderBigPackages() {
+    if (!state.entLoading && state.entitlements && getAccounts().length === 0) {
+      return renderNoAccountPrompt();
+    }
     if (state.bpDetailLoading) return '<div class="empty">正在加载大包详情与分享版本...</div>';
     if (state.bpDetail) {
       const r = state.bpDetail.resource || {};
@@ -736,6 +1218,9 @@
   }
 
   function renderCollections() {
+    if (!state.entLoading && state.entitlements && getAccounts().length === 0) {
+      return renderNoAccountPrompt();
+    }
     if (state.colDetailLoading) return '<div class="empty">正在加载片单详情与条目...</div>';
     if (state.colDetail) {
       const col = state.colDetail.collection || {};
@@ -866,46 +1351,17 @@
     return html;
   }
 
-  function renderModal() {
-    const u = state.unlockConfirm;
-    if (!u) return "";
-    const accounts = (state.entitlements && Array.isArray(state.entitlements.accounts)) ? state.entitlements.accounts : [];
-    let html = '<div class="modal-backdrop"><div class="modal">';
-    html += '<div style="font-size:14px;font-weight:600;margin-bottom:4px">' + (u.isBigPackage ? "确认解锁大包资源" : "确认消耗积分解锁") + '</div>';
-    html += '<div class="muted" style="font-size:11px;margin-bottom:10px">解锁成功后会缓存到本地，同一分享再次使用不会重复扣分。</div>';
-    html += '<div class="quota-box" style="margin-top:0;margin-bottom:10px"><div style="font-weight:600">' + esc(u.title) + '</div><div class="row" style="margin-top:6px">';
-    html += '<span class="badge badge-warning">消耗 ' + esc(u.cost) + ' 积分</span>';
-    if (u.isBigPackage) html += '<span class="badge badge-blue">消耗 1 次今日大包额度</span>';
-    html += '</div></div>';
-    if (u.isBigPackage) {
-      html += '<div class="warn-banner" style="margin-bottom:10px">大包解锁同时占用 1 次今日普通解锁次数与 1 次今日大包解锁额度（多数账号每日大包仅 1 次，网页/API/TG 共享）。</div>';
-    }
-    if (accounts.length > 1) {
-      html += '<div style="margin-bottom:12px"><div style="font-size:11px;font-weight:500;margin-bottom:4px">执行解锁的账号</div>';
-      html += '<select class="select" style="width:100%" id="pref-acc"><option value="">自动负载均衡选择（推荐，自动避开额度耗尽账号）</option>';
-      for (const acc of accounts) {
-        const rem = u.isBigPackage
-          ? "大包余 " + fmtQuota(acc.entitlements && acc.entitlements.big_package_daily_remaining)
-          : "普通余 " + fmtQuota(acc.entitlements && acc.entitlements.unlock_daily_remaining);
-        html += '<option value="' + esc(acc.account_key) + '" ' + (!acc.ok ? "disabled" : "") + (state.preferredAccount === acc.account_key ? " selected" : "") + '>' + esc(acc.account_label + " · 积分 " + (acc.points ?? "-") + " · " + rem) + '</option>';
-      }
-      html += '</select></div>';
-    }
-    html += '<div class="row" style="justify-content:flex-end"><button class="btn" data-act="unlock-cancel">取消</button>';
-    html += '<button class="btn btn-primary" data-act="unlock-confirm">确认解锁' + (u.mode === "transfer" ? "并转存 115" : "并复制") + '</button></div>';
-    html += '</div></div>';
-    return html;
-  }
-
   function opts(list, cur) {
     return list.map(([v, l]) => '<option value="' + esc(v) + '"' + (cur === v ? " selected" : "") + '>' + esc(l) + '</option>').join("");
   }
 
   function render() {
     const app = document.getElementById("app");
+    const accounts = getAccounts();
+    const availCnt = accounts.filter(a => a.ok).length;
     let html = '<div class="header"><div class="row between"><div>';
     html += '<h1 class="title">颠影资源与权益</h1>';
-    html += '<p class="sub">实时同步号池每日解锁与大包额度 · 浏览大包专区手动转存 · 片单一键批量导入订阅</p>';
+    html += '<p class="sub">多账号小卡片实时看板 · 弹窗登录与一键全签 · 大包专区转存与公开片单批量订阅</p>';
     html += '</div><div class="row">';
     if (state.storages.length > 0) {
       html += '<label class="row muted" style="gap:6px"><span>115 目标</span><select class="select" id="storage-sel">';
@@ -914,6 +1370,9 @@
       }
       html += '</select></label>';
     }
+    html += '<button class="btn btn-primary" data-act="open-add-account">+ 添加账号</button>';
+    html += '<button class="btn btn-success" ' + (state.checkinBusy || availCnt === 0 ? "disabled" : "") + ' data-act="checkin-all">'
+      + (state.checkinBusy ? "签到中..." : (accounts.length > 1 ? "全号签到" : "一键签到")) + '</button>';
     html += '<button class="btn" ' + (state.entLoading ? "disabled" : "") + ' data-act="refresh-ent">' + (state.entLoading ? "刷新中..." : "刷新额度") + '</button>';
     html += '</div></div>';
     html += renderQuota();
@@ -922,7 +1381,6 @@
     html += '<button class="tab ' + (state.tab === "collections" ? "active" : "") + '" data-act="tab" data-tab="collections">公开片单' + (state.colTotal > 0 ? " (" + state.colTotal + ")" : "") + '</button>';
     html += '</div></div>';
     html += '<div class="body">' + (state.tab === "big_packages" ? renderBigPackages() : renderCollections()) + '</div>';
-    html += renderModal();
     app.innerHTML = html;
     bindEvents();
   }
@@ -962,12 +1420,6 @@
         state.searchImmediately = Boolean(e.target.checked);
       });
     }
-    const prefAcc = document.getElementById("pref-acc");
-    if (prefAcc) {
-      prefAcc.addEventListener("change", e => {
-        state.preferredAccount = e.target.value;
-      });
-    }
     document.querySelectorAll("[data-filter]").forEach(el => {
       el.addEventListener("change", e => {
         const key = el.getAttribute("data-filter");
@@ -986,9 +1438,27 @@
         const act = el.getAttribute("data-act");
         if (act === "refresh-ent") {
           loadEntitlements(true);
-        } else if (act === "toggle-accounts") {
-          state.accountsExpanded = !state.accountsExpanded;
-          render();
+        } else if (act === "open-add-account") {
+          openAddAccountDialog();
+        } else if (act === "checkin-all") {
+          handleCheckin("");
+        } else if (act === "checkin-one") {
+          const key = el.getAttribute("data-key") || "";
+          if (key) handleCheckin(key);
+        } else if (act === "relogin-account") {
+          const idx = Number(el.getAttribute("data-idx"));
+          const acc = getAccounts().find((a, i) => (a.index !== undefined ? Number(a.index) : i) === idx);
+          const presetEmail = acc && acc.account_key && acc.account_key.includes("@")
+            ? acc.account_key
+            : (acc && acc.account_label && acc.account_label.includes("@") ? acc.account_label : "");
+          openAddAccountDialog({
+            title: "重新登录颠影账号",
+            email: presetEmail,
+          });
+        } else if (act === "remove-account") {
+          const idx = Number(el.getAttribute("data-idx"));
+          const acc = getAccounts().find((a, i) => (a.index !== undefined ? Number(a.index) : i) === idx);
+          if (acc) openRemoveDialog(acc);
         } else if (act === "tab") {
           const next = el.getAttribute("data-tab");
           state.tab = next;
@@ -1059,15 +1529,6 @@
             } : undefined;
             requestShareAction(it, { isBigPackage: false, mode, mediaHint });
           }
-        } else if (act === "unlock-cancel") {
-          state.unlockConfirm = null;
-          render();
-        } else if (act === "unlock-confirm") {
-          const target = state.unlockConfirm;
-          const acc = state.preferredAccount;
-          state.unlockConfirm = null;
-          render();
-          if (target) executeUnlockAndAction(target, acc);
         } else if (act === "open-url") {
           const url = el.getAttribute("data-url");
           if (url) callBridge("open_url", { url }).catch(() => {});
@@ -1076,13 +1537,15 @@
     });
   }
 
-  function bootstrap() {
+  async function bootstrap() {
     if (state.initialized) return;
     state.initialized = true;
     render();
-    loadEntitlements(false);
+    const accounts = await loadEntitlements(false);
     loadMetaAndSubs();
-    loadBigPackages(1);
+    if (accounts.length > 0) {
+      loadBigPackages(1);
+    }
   }
 
   window.addEventListener("message", event => {
