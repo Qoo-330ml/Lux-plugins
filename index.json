@@ -215,6 +215,41 @@
       ]
     },
     {
+      "id": "org.hexgate.hdhaven",
+      "name": "栖影 HDHaven",
+      "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持 TMDB 检索、免费/限额积分解锁、每日签到与内置 OAuth 授权辅助）",
+      "type": "vfs_source",
+      "category": "SOURCE",
+      "version": "0.1.0",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [
+        "hdhaven"
+      ],
+      "compatibleEditions": [
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "vfs.source"
+      ],
+      "manifestUrl": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/hdhaven/manifest.json",
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.1.0-linux-x86_64.zip",
+          "sha256": "fb4178fa57067e218a237bfe75ad2e3a82a2921a8ea103e667ad906ec122879d"
+        },
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.1.0-linux-aarch64.zip",
+          "sha256": "6302ee9d4d7df1040e0df3e87a998bdfcc3c1873a04c17035a5f72bb8a8f9f5f"
+        }
+      ]
+    },
+    {
       "id": "org.hexgate.openlist",
       "name": "OpenList / AList",
       "description": "OpenList / AList 聚合存储驱动（支持原生 Token 登录、自动续签与直链 302 播放）",

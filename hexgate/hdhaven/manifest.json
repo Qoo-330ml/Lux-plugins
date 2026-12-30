@@ -1,0 +1,30 @@
+{
+  "schema": "hexgate.plugin.v1",
+  "id": "hdhaven",
+  "unified_id": "org.hexgate.hdhaven",
+  "category": "source",
+  "display_name": "栖影 HDHaven",
+  "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持 TMDB 检索、免费/限额积分解锁、每日签到与内置 OAuth 授权辅助）",
+  "version": "0.1.0",
+  "protocol": "lux-uds.v1",
+  "api_version": "vfs.v1",
+  "transport": "uds-http",
+  "binary": "hexgate-source-hdhaven",
+  "compatibleEditions": [
+    "lux-hexgate"
+  ],
+  "artifacts": {
+    "linux/amd64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.1.0-linux-x86_64.zip",
+      "sha256": "fb4178fa57067e218a237bfe75ad2e3a82a2921a8ea103e667ad906ec122879d",
+      "size": 6179207,
+      "released_at": "2026-12-30T02:27:40Z"
+    },
+    "linux/arm64": {
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.1.0-linux-aarch64.zip",
+      "sha256": "6302ee9d4d7df1040e0df3e87a998bdfcc3c1873a04c17035a5f72bb8a8f9f5f",
+      "size": 5894560,
+      "released_at": "2026-12-30T02:27:40Z"
+    }
+  }
+}
