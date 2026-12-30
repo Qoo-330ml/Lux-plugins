@@ -15,8 +15,8 @@ use hexgate_vfs_sdk::sources_ext::{
     dispatch_downloader_submit,
 };
 use hexgate_vfs_sdk::{
-    HEXGATE_EDITION_TAG, PluginBackend, VFS_API_VERSION, effective_proxy_from_instance, extra_str,
-    instance_not_configured, parse_instance_config,
+    HEXGATE_EDITION_TAG, PluginBackend, VFS_API_VERSION, catalog_plugin_version,
+    effective_proxy_from_instance, extra_str, instance_not_configured, parse_instance_config,
 };
 use serde_json::{Value, json};
 
@@ -46,7 +46,7 @@ impl PluginBackend for TransmissionPlugin {
     }
 
     fn manifest(&self) -> Value {
-        let ver = env!("CARGO_PKG_VERSION");
+        let ver = catalog_plugin_version(self.plugin_id());
         json!({
             "id": "transmission",
             "category": "downloader",

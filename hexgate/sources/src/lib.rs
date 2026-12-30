@@ -21,8 +21,9 @@ use hexgate_vfs_sdk::sources_ext::{
     PluginSourcePayloadRequest, PluginSourceSearchRequest, SourcePluginBackend,
 };
 use hexgate_vfs_sdk::{
-    HEXGATE_EDITION_TAG, PluginBackend, VFS_API_VERSION, effective_proxy_from_instance, extra_bool,
-    extra_str, extra_u64, extra_vec_str, instance_not_configured, parse_instance_config,
+    HEXGATE_EDITION_TAG, PluginBackend, VFS_API_VERSION, catalog_plugin_version,
+    effective_proxy_from_instance, extra_bool, extra_str, extra_u64, extra_vec_str,
+    instance_not_configured, parse_instance_config,
 };
 use serde_json::{Value, json};
 
@@ -57,7 +58,7 @@ impl SourceKind {
     }
 
     pub fn manifest(self) -> Value {
-        let ver = env!("CARGO_PKG_VERSION");
+        let ver = catalog_plugin_version(self.id());
         match self {
             Self::PanSou => json!({
                 "id": "pansou",
@@ -136,7 +137,7 @@ impl SourceKind {
                 ],
                 "config_schema": {
                     "fields": [
-                        { "key": "base_url", "label": "站点地址", "type": "url", "default": "https://m.dian115.com", "help": "保存实例后，点击「颠影资源与权益」面板中的「+ 添加账号」弹窗登录一个或多个颠影账号（无需在此常驻填写账号密码）" },
+                        { "key": "base_url", "label": "站点地址", "type": "url", "default": "https://m.dian115.com", "help": "可在上方「已登录账号」卡片区点击「+ 添加账号」弹窗登录一个或多个颠影账号，也可在「颠影资源与权益」面板中管理" },
                         { "key": "auto_unlock_paid", "label": "订阅自动消耗积分解锁", "type": "boolean", "default": false },
                         { "key": "daily_point_budget", "label": "每日自动解锁积分预算", "type": "number", "default": 30 },
                         { "key": "auto_signin", "label": "每日自动签到", "type": "boolean", "default": false },
@@ -337,7 +338,7 @@ impl SourceKind {
                 ],
                 "config_schema": {
                     "fields": [
-                        { "key": "base_url", "label": "栖影站点地址", "type": "url", "default": HDHAVEN_DEFAULT_BASE_URL, "placeholder": HDHAVEN_DEFAULT_BASE_URL, "help": "支持通过上方「栖影 OAuth 一键授权」或在「栖影资源与权益」面板中点击「+ 添加账号」添加与管理多个栖影账号" },
+                        { "key": "base_url", "label": "栖影站点地址", "type": "url", "default": HDHAVEN_DEFAULT_BASE_URL, "placeholder": HDHAVEN_DEFAULT_BASE_URL, "help": "可在上方「已登录账号」卡片区通过 OAuth 一键授权或粘贴回调链接/Token 添加与管理多个栖影账号" },
                         { "key": "max_unlock_points", "label": "自动解锁积分上限", "type": "number", "default": 0, "help": "0 表示只解锁免费/已解锁资源；设为正数才允许消费积分自动解锁" },
                         { "key": "auto_signin", "label": "每日自动签到", "type": "boolean", "default": false },
                         { "key": "access_token", "label": "主账号授权 Token（由 OAuth 自动写入）", "type": "password", "secret": true, "advanced": true, "help": "无需手动填写；使用 OAuth 授权或在面板「+ 添加账号」时会自动维护" },

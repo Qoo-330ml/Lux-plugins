@@ -3492,7 +3492,7 @@ fn build_http_client(
         .timeout(Duration::from_secs(timeout_sec.max(5)))
         .user_agent(format!(
             "Hexgate-hdhaven-source/{}",
-            env!("CARGO_PKG_VERSION")
+            hexgate_vfs_sdk::catalog_plugin_version(HDHAVEN_PLUGIN_ID)
         ));
     if insecure_tls {
         builder = builder.danger_accept_invalid_certs(true);

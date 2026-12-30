@@ -52,6 +52,34 @@ pub const LUX_PLUGIN_MAGIC_VALUE: &str = "lux.uds.v1";
 /// Edition tag declared by all Hexgate `vfs.v1` plugins.
 pub const HEXGATE_EDITION_TAG: &str = "lux-hexgate";
 
+/// Returns the catalog release version declared for `plugin_id` in `hexgate/plugins.json`,
+/// falling back to `CARGO_PKG_VERSION` if the plugin ID is absent from the embedded catalog.
+pub fn catalog_plugin_version(plugin_id: &str) -> &'static str {
+    static VERSIONS: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    let map = VERSIONS.get_or_init(|| {
+        const RAW_CATALOG: &str = include_str!("../../plugins.json");
+        let Ok(entries) = serde_json::from_str::<Vec<Value>>(RAW_CATALOG) else {
+            return HashMap::new();
+        };
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let id = entry.get("id")?.as_str()?.trim().to_ascii_lowercase();
+                let ver = entry.get("version")?.as_str()?.trim().to_owned();
+                if id.is_empty() || ver.is_empty() {
+                    None
+                } else {
+                    Some((id, ver))
+                }
+            })
+            .collect()
+    });
+    let key = plugin_id.trim().to_ascii_lowercase();
+    map.get(&key)
+        .map(String::as_str)
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 /// Parsed command-line options for a `vfs.v1` plugin process.
 #[derive(Debug, Clone)]
 pub struct PluginCliArgs {
@@ -1773,5 +1801,24 @@ mod tests {
         assert_eq!(upload.status(), StatusCode::OK);
 
         server.abort();
+    }
+
+    #[test]
+    fn catalog_plugin_version_reads_real_versions_from_plugins_json() {
+        let hdhaven_ver = catalog_plugin_version("hdhaven");
+        assert_ne!(hdhaven_ver, "0.1.0");
+        assert!(!hdhaven_ver.is_empty());
+        assert_eq!(
+            catalog_plugin_version("HDHAVEN"),
+            hdhaven_ver,
+            "lookup should be case-insensitive"
+        );
+        assert_ne!(catalog_plugin_version("dian115"), "0.1.0");
+        assert_ne!(catalog_plugin_version("webdav"), "0.1.0");
+        assert_ne!(catalog_plugin_version("transmission"), "0.1.0");
+        assert_eq!(
+            catalog_plugin_version("nonexistent-plugin-id"),
+            env!("CARGO_PKG_VERSION")
+        );
     }
 }

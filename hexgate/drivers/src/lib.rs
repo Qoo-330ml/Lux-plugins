@@ -18,7 +18,8 @@ use hexgate_drivers::{
 };
 use hexgate_vfs_sdk::{
     HEXGATE_EDITION_TAG, PluginBackend, StorageInstanceHandle, StoragePluginBackend,
-    VFS_API_VERSION, effective_proxy_from_instance, instance_not_configured, parse_instance_config,
+    VFS_API_VERSION, catalog_plugin_version, effective_proxy_from_instance,
+    instance_not_configured, parse_instance_config,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -49,7 +50,7 @@ impl StorageDriverKind {
     }
 
     pub fn manifest(self) -> Value {
-        let ver = env!("CARGO_PKG_VERSION");
+        let ver = catalog_plugin_version(self.id());
         match self {
             Self::WebDav => json!({
                 "id": "webdav",
