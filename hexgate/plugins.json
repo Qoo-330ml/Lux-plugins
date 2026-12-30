@@ -115,7 +115,7 @@
     "display_name": "栖影 HDHaven",
     "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持原生 OAuth 一键授权、TMDB 检索、免费/限额积分解锁、每日签到与专属 Web UI 面板）",
     "binary": "hexgate-source-hdhaven",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "compatibleEditions": [
       "lux-hexgate"
     ]

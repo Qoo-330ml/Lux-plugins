@@ -304,6 +304,26 @@
     return "";
   }
 
+  function formatLevelBadge(a) {
+    if (!a || typeof a !== "object") return "";
+    let lvNum = "";
+    let lvName = typeof a.level_name === "string" ? a.level_name.trim() : "";
+    const lv = a.level;
+    if (lv && typeof lv === "object") {
+      if (!lvName && typeof lv.name === "string") lvName = lv.name.trim();
+      const rawNum = lv.level ?? lv.id ?? lv.rank;
+      if (rawNum !== null && rawNum !== undefined && rawNum !== "") {
+        lvNum = String(rawNum);
+      }
+    } else if (lv !== null && lv !== undefined && lv !== "") {
+      lvNum = String(lv);
+    }
+    if (lvNum && lvName) return "Lv." + lvNum + " " + lvName;
+    if (lvName) return lvName;
+    if (lvNum) return "Lv." + lvNum;
+    return "";
+  }
+
   function formatDailyQuota(q) {
     if (q === null || q === undefined) return "";
     if (typeof q === "number") return q < 0 ? "不限" : String(q) + " 次/日";
@@ -751,15 +771,19 @@
     }
     const a = state.account;
     if (!a) return "";
-    const quotaText = formatDailyQuota(a.daily_quota);
+    const effectiveQuota = a.daily_quota != null
+      ? a.daily_quota
+      : (a.level && typeof a.level === "object" ? a.level.api_daily_limit : null);
+    const quotaText = formatDailyQuota(effectiveQuota);
+    const levelText = formatLevelBadge(a);
     let html = '<div class="quota-box"><div class="row between"><div class="row">';
     html += '<span class="badge"><strong>#' + esc(a.user_number) + ' ' + esc(a.nickname || "栖影用户") + '</strong></span>';
     html += '<span class="badge badge-blue">积分 <strong>' + esc(a.points) + '</strong></span>';
     if (a.is_member) {
       html += '<span class="badge badge-success">会员' + (a.member_type ? ' · ' + esc(a.member_type) : '') + '</span>';
     }
-    if (a.level_name || a.level) {
-      html += '<span class="badge">' + (a.level ? 'Lv.' + esc(a.level) + ' ' : '') + esc(a.level_name || "") + '</span>';
+    if (levelText) {
+      html += '<span class="badge">' + esc(levelText) + '</span>';
     }
     html += '<span class="badge ' + (a.checkin_today ? "badge-success" : "badge-warning") + '">' + (a.checkin_today ? "今日已签到" : "今日未签到") + '</span>';
     if (quotaText) {
@@ -1294,6 +1318,13 @@
       state.instanceId = String(p.instance_id || "");
       applyTheme(p.theme);
       bootstrap();
+    }
+  });
+
+  window.addEventListener("error", event => {
+    const app = document.getElementById("app");
+    if (app && !app.innerHTML.trim()) {
+      app.innerHTML = '<div style="padding:16px"><div class="err-banner">界面渲染异常：' + esc((event && event.message) || "未知脚本错误") + '</div></div>';
     }
   });
 
