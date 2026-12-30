@@ -97,10 +97,10 @@ impl SourceKind {
                 "default_policy": { "api_qps": 0.8, "min_interval_sec": 1.0, "jitter_ratio": 0.2, "max_concurrent": 2 },
                 "scheduled_actions": [
                     {
-                        "id": "auto_signin",
-                        "action_id": "checkin",
+                        "id": "daily_signin",
+                        "action_id": "daily_signin",
                         "title": "自动签到",
-                        "default_cron": "0 5 8 * * *",
+                        "default_cron": "5 8 * * *",
                         "enable_extra_key": "auto_signin",
                         "mode_extra_key": "signin_mode",
                         "catchup_after_hour": 8

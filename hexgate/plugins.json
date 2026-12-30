@@ -82,7 +82,7 @@
     "display_name": "颠影（MADREEL）115 影视库",
     "description": "点115 / MADREEL 协议源（支持多账号小卡片弹窗登录、自动负载均衡、Turnstile、积分预算护栏、大包/公开合集与专属 Web UI 面板）",
     "binary": "hexgate-source-dian115",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "compatibleEditions": [
       "lux-hexgate"
     ]
@@ -115,7 +115,7 @@
     "display_name": "栖影 HDHaven",
     "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持多账号小卡片与弹窗授权添加、单实例自动负载均衡与故障转移、TMDB 检索、免费/限额积分解锁、全号批量签到与专属 Web UI 面板）",
     "binary": "hexgate-source-hdhaven",
-    "version": "0.3.2",
+    "version": "0.3.3",
     "compatibleEditions": [
       "lux-hexgate"
     ]

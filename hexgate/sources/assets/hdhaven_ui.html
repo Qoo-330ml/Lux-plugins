@@ -445,6 +445,9 @@
     // Account & storage
     account: null,
     accLoading: false,
+    accRefreshing: false,
+    accFromCache: false,
+    accUpdatedAt: 0,
     accError: "",
     checkinBusy: false,
     singleCheckinBusyIdx: -1,
@@ -769,13 +772,30 @@
     }
   }
 
+  function applyCachedAccount(cached) {
+    if (!cached || typeof cached !== "object") return false;
+    const payload = cached.data && typeof cached.data === "object" ? cached.data : null;
+    if (!payload) return false;
+    state.account = payload;
+    state.accFromCache = true;
+    state.accUpdatedAt = Number(cached.updated_at || 0);
+    return true;
+  }
+
   async function loadAccount() {
-    state.accLoading = true;
+    const hasExisting = Boolean(state.account);
+    if (hasExisting) {
+      state.accRefreshing = true;
+    } else {
+      state.accLoading = true;
+    }
     state.accError = "";
     render();
     try {
       const { data } = await callAction("account_info", {});
       state.account = data;
+      state.accFromCache = false;
+      state.accUpdatedAt = Date.now();
       const pool = Array.isArray(data && data.accounts) ? data.accounts : [];
       if (state.selectedUnlockAccount !== "") {
         const idx = Number(state.selectedUnlockAccount);
@@ -786,9 +806,10 @@
       return pool;
     } catch (err) {
       state.accError = err.message || "获取栖影账号信息失败";
-      return [];
+      return getPoolAccounts();
     } finally {
       state.accLoading = false;
+      state.accRefreshing = false;
       render();
     }
   }
@@ -1111,9 +1132,12 @@
     if (a.using_borrowed_app) {
       html += '<span class="badge">内置借用应用</span>';
     }
+    if (state.accRefreshing) {
+      html += '<span class="badge badge-blue">' + (state.accFromCache ? "缓存已显示 · 后台刷新中..." : "刷新中...") + '</span>';
+    }
     html += '</div>';
     if (state.accError) {
-      html += '<span style="color:#ef4444">' + esc(state.accError) + '</span>';
+      html += '<span style="color:#ef4444" title="' + esc(state.accError) + '">' + (state.accFromCache ? "后台刷新失败（当前显示缓存）：" : "") + esc(state.accError) + '</span>';
     }
     html += '</div>';
 
@@ -1451,7 +1475,7 @@
       html += '<button class="btn btn-sm" data-act="checkin" ' + (state.checkinBusy || availCnt === 0 ? "disabled" : "") + '>'
         + esc(checkinLabel) + '</button>';
     }
-    html += '<button class="btn btn-sm" data-act="refresh-account" ' + (state.accLoading ? "disabled" : "") + '>刷新状态</button>';
+    html += '<button class="btn btn-sm" data-act="refresh-account" ' + (state.accLoading || state.accRefreshing ? "disabled" : "") + '>' + (state.accLoading || state.accRefreshing ? "刷新中..." : "刷新状态") + '</button>';
     html += '</div></div>';
 
     html += renderAccountBar();
@@ -1597,8 +1621,12 @@
     state.initialized = true;
     render();
     loadMetaAndSubs();
+    const cachedPool = getPoolAccounts();
+    if (cachedPool.length > 0) {
+      loadResources(1);
+    }
     const pool = await loadAccount();
-    if (pool.length > 0) {
+    if (cachedPool.length === 0 && pool.length > 0 && state.items.length === 0 && !state.loading) {
       loadResources(1);
     }
   }
@@ -1623,6 +1651,12 @@
       const p = msg.payload || {};
       state.instanceId = String(p.instance_id || "");
       applyTheme(p.theme);
+      if (!state.account && p.cached_actions && typeof p.cached_actions === "object") {
+        const cached = p.cached_actions.account_info || p.cached_actions.account_status;
+        if (applyCachedAccount(cached)) {
+          render();
+        }
+      }
       bootstrap();
     }
   });

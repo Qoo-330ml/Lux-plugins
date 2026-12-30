@@ -416,6 +416,9 @@
     // Accounts & quota
     entitlements: null,
     entLoading: false,
+    entRefreshing: false,
+    entFromCache: false,
+    entUpdatedAt: 0,
     entError: "",
     checkinBusy: false,
     singleCheckinKey: "",
@@ -706,19 +709,37 @@
     }
   }
 
+  function applyCachedEntitlements(cached) {
+    if (!cached || typeof cached !== "object") return false;
+    const payload = cached.data && typeof cached.data === "object" ? cached.data : null;
+    if (!payload || !Array.isArray(payload.accounts)) return false;
+    state.entitlements = payload;
+    state.entFromCache = true;
+    state.entUpdatedAt = Number(cached.updated_at || 0);
+    return true;
+  }
+
   async function loadEntitlements(force = false) {
-    state.entLoading = true;
+    const hasExisting = Boolean(state.entitlements);
+    if (hasExisting) {
+      state.entRefreshing = true;
+    } else {
+      state.entLoading = true;
+    }
     state.entError = "";
     render();
     try {
       const { data } = await callAction("entitlements", { force });
       state.entitlements = data;
+      state.entFromCache = false;
+      state.entUpdatedAt = Date.now();
       return Array.isArray(data && data.accounts) ? data.accounts : [];
     } catch (err) {
       state.entError = err.message || "获取每日额度失败";
-      return [];
+      return getAccounts();
     } finally {
       state.entLoading = false;
+      state.entRefreshing = false;
       render();
     }
   }
@@ -734,8 +755,9 @@
     render();
     try {
       const params = accountKey ? { account: accountKey } : {};
-      const { message } = await callAction("checkin", params);
-      notify(message || "签到完成", "success");
+      const { message, data } = await callAction("checkin", params);
+      const hasFail = Number((data && data.failed_count) || 0) > 0;
+      notify(message || "签到完成", hasFail ? "warning" : "success");
       await loadEntitlements(true);
     } catch (err) {
       notify(err.message || "签到失败", "error");
@@ -1044,9 +1066,12 @@
       html += '<span class="muted">自动订阅单号预留 ' + esc(ent.daily_unlock_reserve) + ' 次</span>';
     }
     html += '<span class="muted">每日 00:00 重置</span>';
+    if (state.entRefreshing) {
+      html += '<span class="badge badge-blue">' + (state.entFromCache ? "缓存已显示 · 后台刷新中..." : "刷新中...") + '</span>';
+    }
     html += '</div>';
     if (state.entError) {
-      html += '<span style="color:#ef4444">' + esc(state.entError) + '</span>';
+      html += '<span style="color:#ef4444" title="' + esc(state.entError) + '">' + (state.entFromCache ? "后台刷新失败（当前显示缓存）：" : "") + esc(state.entError) + '</span>';
     }
     html += '</div>';
 
@@ -1087,14 +1112,15 @@
 
       html += '<div class="row between" style="gap:4px;padding-top:4px;border-top:1px solid var(--border)">';
       if (acc.ok) {
+        const ckTip = acc.last_checkin_result ? (' title="' + esc(acc.last_checkin_result) + '"') : "";
         html += acc.checked_in_today
-          ? '<span class="badge badge-success">今日已签</span>'
-          : '<span class="badge badge-warning">今日未签</span>';
+          ? '<span class="badge badge-success"' + ckTip + '>✓ 今日已签</span>'
+          : '<span class="badge badge-warning">○ 今日未签</span>';
       } else {
         html += '<span class="muted" style="font-size:10.5px">需重新登录</span>';
       }
       html += '<div class="row" style="gap:4px">';
-      if (acc.ok) {
+      if (acc.ok && !acc.checked_in_today) {
         html += '<button class="btn btn-xs" data-act="checkin-one" data-key="' + esc(acc.account_key) + '" ' + (busyOne ? "disabled" : "") + '>' + (busyOne ? "签到中" : "签到") + '</button>';
       }
       html += '<button class="btn btn-xs" data-act="relogin-account" data-idx="' + esc(idx) + '" ' + (removing ? "disabled" : "") + '>重登</button>';
@@ -1359,6 +1385,13 @@
     const app = document.getElementById("app");
     const accounts = getAccounts();
     const availCnt = accounts.filter(a => a.ok).length;
+    const checkedCnt = accounts.filter(a => a.ok && a.checked_in_today).length;
+    const allChecked = availCnt > 0 && checkedCnt >= availCnt;
+    const checkinLabel = state.checkinBusy
+      ? "签到中..."
+      : accounts.length > 1
+        ? (allChecked ? "全员已签 (" + checkedCnt + "/" + availCnt + ")" : "一键全签 (" + checkedCnt + "/" + availCnt + ")")
+        : (allChecked ? "今日已签" : "一键签到");
     let html = '<div class="header"><div class="row between"><div>';
     html += '<h1 class="title">颠影资源与权益</h1>';
     html += '<p class="sub">多账号小卡片实时看板 · 弹窗登录与一键全签 · 大包专区转存与公开片单批量订阅</p>';
@@ -1371,9 +1404,9 @@
       html += '</select></label>';
     }
     html += '<button class="btn btn-primary" data-act="open-add-account">+ 添加账号</button>';
-    html += '<button class="btn btn-success" ' + (state.checkinBusy || availCnt === 0 ? "disabled" : "") + ' data-act="checkin-all">'
-      + (state.checkinBusy ? "签到中..." : (accounts.length > 1 ? "全号签到" : "一键签到")) + '</button>';
-    html += '<button class="btn" ' + (state.entLoading ? "disabled" : "") + ' data-act="refresh-ent">' + (state.entLoading ? "刷新中..." : "刷新额度") + '</button>';
+    html += '<button class="btn btn-success" ' + (state.checkinBusy || availCnt === 0 || allChecked ? "disabled" : "") + ' data-act="checkin-all">'
+      + esc(checkinLabel) + '</button>';
+    html += '<button class="btn" ' + (state.entLoading || state.entRefreshing ? "disabled" : "") + ' data-act="refresh-ent">' + (state.entLoading || state.entRefreshing ? "刷新中..." : "刷新额度") + '</button>';
     html += '</div></div>';
     html += renderQuota();
     html += '<div class="tabs">';
@@ -1541,9 +1574,13 @@
     if (state.initialized) return;
     state.initialized = true;
     render();
-    const accounts = await loadEntitlements(false);
     loadMetaAndSubs();
-    if (accounts.length > 0) {
+    const cachedAccounts = getAccounts();
+    if (cachedAccounts.length > 0) {
+      loadBigPackages(1);
+    }
+    const accounts = await loadEntitlements(false);
+    if (cachedAccounts.length === 0 && accounts.length > 0 && state.bpItems.length === 0 && !state.bpLoading) {
       loadBigPackages(1);
     }
   }
@@ -1568,6 +1605,12 @@
       const p = msg.payload || {};
       state.instanceId = String(p.instance_id || "");
       applyTheme(p.theme);
+      if (!state.entitlements && p.cached_actions && typeof p.cached_actions === "object") {
+        const cached = p.cached_actions.entitlements || p.cached_actions.account_info || p.cached_actions.account_status;
+        if (applyCachedEntitlements(cached)) {
+          render();
+        }
+      }
       bootstrap();
     }
   });
