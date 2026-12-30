@@ -1239,3 +1239,49 @@ async fn rejects_a_malformed_secret() -> Result<(), Box<dyn std::error::Error>> 
     assert_log_has_no_credentials(&stderr);
     Ok(())
 }
+
+#[tokio::test]
+async fn sends_news_article_when_image_url_is_provided() -> Result<(), Box<dyn std::error::Error>> {
+    let upstream = Upstream::default();
+    let app = Router::new()
+        .route("/cgi-bin/gettoken", upstream.token_handler(TOKEN_ONE))
+        .route(
+            "/cgi-bin/message/send",
+            upstream.send_handler(json!({"errcode": 0, "msgid": "msg-news-1"})),
+        );
+    let (base, server) = spawn_server(app).await?;
+    let mut plugin = Plugin::start().await?;
+
+    let mut params = send_params(api_base_config(&base), json!(TEST_SECRET));
+    params["event"]["eventType"] = json!("CLOUD_SUBSCRIPTION");
+    params["event"]["data"] = json!({
+        "title": "订阅追更命中",
+        "content": "已转存《三体》第 8 集并触发 STRM 更新",
+        "imageUrl": "https://image.tmdb.org/t/p/w500/poster.jpg",
+        "detailUrl": "https://lux.example.com/admin/discover",
+    });
+
+    let result = plugin.send("news-card", params).await?;
+    let stderr = plugin.finish().await?;
+    server.abort();
+
+    assert_eq!(result.status, NotificationSendStatus::Delivered);
+    assert_eq!(result.provider_request_id.as_deref(), Some("msg-news-1"));
+    let requests = upstream.send_requests();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0]["body"];
+    assert_eq!(body["msgtype"], "news");
+    let article = &body["news"]["articles"][0];
+    assert_eq!(article["title"], "订阅追更命中");
+    assert_eq!(
+        article["description"],
+        "已转存《三体》第 8 集并触发 STRM 更新"
+    );
+    assert_eq!(
+        article["picurl"],
+        "https://image.tmdb.org/t/p/w500/poster.jpg"
+    );
+    assert_eq!(article["url"], "https://lux.example.com/admin/discover");
+    assert_log_has_no_credentials(&stderr);
+    Ok(())
+}

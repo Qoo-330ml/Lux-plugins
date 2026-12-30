@@ -43,6 +43,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// WeCom text messages are truncated by the upstream API at 2048 bytes.
 const WECOM_TEXT_MAX_BYTES: usize = 2_048;
+/// WeCom news article limits documented by the upstream API.
+const WECOM_NEWS_TITLE_MAX_BYTES: usize = 128;
+const WECOM_NEWS_DESC_MAX_BYTES: usize = 512;
 /// A cached access token is refreshed this long before WeCom expires it.
 const TOKEN_REFRESH_MARGIN_SECONDS: i64 = 300;
 /// WeCom issues tokens for 7200 seconds; anything longer is treated as hostile input.
@@ -110,7 +113,7 @@ async fn deliver(request: NotificationSendRpcRequest) -> NotificationSendRpcResu
     // The host decides whether the destination may be private; the plugin never widens it.
     let allow_private = allowed_private_network(&request.target);
     let (title, body) = render_event_text(&request.event);
-    let content = compose_text(&title, &body);
+    let message = build_wecom_message(&title, &body, &request.event);
     let cache_key = token_cache_key(&config, &secret);
     // Set once a `message/send` request may have reached WeCom, which decides whether a budget
     // expiry may be retried.
@@ -122,7 +125,7 @@ async fn deliver(request: NotificationSendRpcRequest) -> NotificationSendRpcResu
             &config,
             &secret,
             cache_key,
-            &content,
+            &message,
             allow_private,
             &dispatched,
         ),
@@ -166,7 +169,7 @@ async fn run_delivery(
     config: &WecomAppConfig,
     secret: &str,
     cache_key: TokenCacheKey,
-    content: &str,
+    message: &WecomOutboundMessage,
     allow_private: bool,
     dispatched: &AtomicBool,
 ) -> Delivery {
@@ -190,7 +193,7 @@ async fn run_delivery(
         Err(_) => return Delivery::plain(retryable(ERROR_NETWORK)),
     };
     match send_message(
-        &client, config, secret, cache_key, content, false, dispatched,
+        &client, config, secret, cache_key, message, false, dispatched,
     )
     .await
     {
@@ -201,7 +204,7 @@ async fn run_delivery(
             dispatched.store(false, Ordering::SeqCst);
             evict_token(cache_key, &rejected_token);
             match send_message(
-                &client, config, secret, cache_key, content, true, dispatched,
+                &client, config, secret, cache_key, message, true, dispatched,
             )
             .await
             {
@@ -246,7 +249,7 @@ async fn send_message(
     config: &WecomAppConfig,
     secret: &str,
     cache_key: TokenCacheKey,
-    content: &str,
+    message: &WecomOutboundMessage,
     force_refresh: bool,
     dispatched: &AtomicBool,
 ) -> Attempt {
@@ -259,12 +262,7 @@ async fn send_message(
     };
     url.query_pairs_mut()
         .append_pair("access_token", &access_token);
-    let payload = json!({
-        "touser": config.to_user,
-        "msgtype": "text",
-        "agentid": config.agent_id,
-        "text": {"content": content},
-    });
+    let payload = message.to_payload(config);
     // From this point on WeCom may deliver the message even if this attempt never completes.
     dispatched.store(true, Ordering::SeqCst);
     let exchange =
@@ -497,6 +495,105 @@ fn api_url(base: &Url, segments: &[&str]) -> Option<Url> {
     Some(url)
 }
 
+enum WecomOutboundMessage {
+    Text {
+        content: String,
+    },
+    News {
+        title: String,
+        description: String,
+        url: String,
+        picurl: String,
+    },
+}
+
+impl WecomOutboundMessage {
+    fn to_payload(&self, config: &WecomAppConfig) -> Value {
+        match self {
+            Self::Text { content } => json!({
+                "touser": config.to_user,
+                "msgtype": "text",
+                "agentid": config.agent_id,
+                "text": {"content": content},
+            }),
+            Self::News {
+                title,
+                description,
+                url,
+                picurl,
+            } => json!({
+                "touser": config.to_user,
+                "msgtype": "news",
+                "agentid": config.agent_id,
+                "news": {
+                    "articles": [{
+                        "title": title,
+                        "description": description,
+                        "url": url,
+                        "picurl": picurl,
+                    }]
+                }
+            }),
+        }
+    }
+}
+
+fn build_wecom_message(title: &str, body: &str, event: &Value) -> WecomOutboundMessage {
+    let data = event.get("data").and_then(Value::as_object);
+    let image = data
+        .and_then(|map| map.get("image").or_else(|| map.get("imageUrl")))
+        .and_then(Value::as_str)
+        .and_then(valid_http_url);
+    if let Some(picurl) = image {
+        let link = data
+            .and_then(|map| map.get("link").or_else(|| map.get("detailUrl")))
+            .and_then(Value::as_str)
+            .and_then(valid_http_url)
+            .unwrap_or_else(|| picurl.clone());
+        let card_title = truncate_utf8_bytes(
+            if title.trim().is_empty() {
+                "Lux 通知"
+            } else {
+                title.trim()
+            },
+            WECOM_NEWS_TITLE_MAX_BYTES,
+        );
+        let card_desc = truncate_utf8_bytes(body.trim(), WECOM_NEWS_DESC_MAX_BYTES);
+        return WecomOutboundMessage::News {
+            title: card_title,
+            description: card_desc,
+            url: link,
+            picurl,
+        };
+    }
+    WecomOutboundMessage::Text {
+        content: compose_text(title, body),
+    }
+}
+
+fn valid_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_CONFIG_TEXT_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| trimmed.to_owned())
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
 /// Joins the already rendered notification title and body into one WeCom text message.
 fn compose_text(title: &str, body: &str) -> String {
     let title = title.trim();
@@ -508,14 +605,7 @@ fn compose_text(title: &str, body: &str) -> String {
     } else {
         format!("{title}\n\n{body}")
     };
-    if combined.len() <= WECOM_TEXT_MAX_BYTES {
-        return combined;
-    }
-    let mut end = WECOM_TEXT_MAX_BYTES;
-    while end > 0 && !combined.is_char_boundary(end) {
-        end -= 1;
-    }
-    combined[..end].to_owned()
+    truncate_utf8_bytes(&combined, WECOM_TEXT_MAX_BYTES)
 }
 
 /// The non-secret destination settings of one WeCom app target.
