@@ -28,7 +28,8 @@ use serde_json::{Value, json};
 
 use crate::hdhaven::{
     HDHAVEN_DEFAULT_BASE_URL, HDHAVEN_DEFAULT_REDIRECT_URI, HDHAVEN_DEFAULT_SCOPE,
-    HDHAVEN_PLUGIN_ID, HdhavenSource, build_oauth_authorize_action, exchange_oauth_code_action,
+    HDHAVEN_PLUGIN_ID, HdhavenOAuthStore, HdhavenSource, build_oauth_authorize_action,
+    exchange_oauth_code_action,
 };
 
 const DIAN115_UI_HTML: &[u8] = include_bytes!("../assets/dian115_ui.html");
@@ -218,7 +219,7 @@ impl SourceKind {
                 "version": ver,
                 "api_version": VFS_API_VERSION,
                 "compatibleEditions": [HEXGATE_EDITION_TAG],
-                "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持 TMDB 检索、免费/限额积分解锁、每日签到与内置 OAuth 授权辅助）",
+                "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持原生 OAuth 一键授权、TMDB 检索、免费/限额积分解锁、每日签到与专属 Web UI 面板）",
                 "capabilities": [
                     "source_search",
                     "source_detail",
@@ -247,8 +248,23 @@ impl SourceKind {
                     "height": 720,
                     "permissions": ["action", "dispatch_source", "read_subscriptions", "read_search_meta", "create_subscription"]
                 },
-                "auth_flows": [],
+                "auth_flows": [
+                    {
+                        "id": "oauth",
+                        "title": "栖影 OAuth 一键授权",
+                        "kind": "oauth",
+                        "description": "点击按钮前往栖影网页完成登录与授权；授权页请务必手动勾选「解锁资源」权限，同意后会自动跳回并填入 access_token（若未自动跳回，可在弹窗底部手动粘贴回调链接）。",
+                        "callback_action": "complete_oauth_callback",
+                        "auth_check_fields": ["access_token", "oauth_account_label"],
+                        "account_label_field": "oauth_account_label"
+                    }
+                ],
                 "actions": [
+                    {
+                        "id": "complete_oauth_callback",
+                        "title": "完成 OAuth 回调换取 Token",
+                        "description": "接收栖影 OAuth 回调参数或手动粘贴的回调链接，换取长期 hdt_ Token 并自动回填实例配置"
+                    },
                     {
                         "id": "search_resources",
                         "title": "检索栖影资源",
@@ -303,7 +319,8 @@ impl SourceKind {
                 "config_schema": {
                     "fields": [
                         { "key": "base_url", "label": "栖影站点地址", "type": "url", "default": HDHAVEN_DEFAULT_BASE_URL, "placeholder": HDHAVEN_DEFAULT_BASE_URL },
-                        { "key": "access_token", "label": "用户授权 Token (hdt_)", "type": "password", "secret": true, "required": true, "placeholder": "hdt_...", "help": "可通过插件动作 oauth_authorize_url 与 oauth_exchange_code 获取，也可手动粘贴" },
+                        { "key": "access_token", "label": "用户授权 Token (hdt_)", "type": "password", "secret": true, "required": true, "placeholder": "hdt_...", "help": "推荐使用上方「栖影 OAuth 一键授权」自动获取并填入，也可手动粘贴 hdt_ Token" },
+                        { "key": "oauth_account_label", "label": "已授权栖影账号（自动记录）", "type": "text", "advanced": true, "help": "完成 OAuth 一键授权后自动写入，用于显示当前授权账号" },
                         { "key": "app_key", "label": "应用凭证 X-HDHaven-App-Key（可选）", "type": "password", "secret": true, "placeholder": "hda_...", "help": "留空默认使用内置第三方应用凭证（借用 TTD 的栖影应用身份）；填了自己的应用凭证则优先用自己的" },
                         { "key": "client_id", "label": "自有应用 client_id（可选）", "type": "text", "advanced": true, "help": "仅使用自有栖影应用发起 OAuth 时填写" },
                         { "key": "use_borrowed_app", "label": "允许回落内置借用应用凭证", "type": "boolean", "default": true, "advanced": true },
@@ -346,6 +363,7 @@ pub struct ResourceSourcePlugin {
     kind: SourceKind,
     state_dir: PathBuf,
     instances: DashMap<String, LiveSource>,
+    hdhaven_oauth: HdhavenOAuthStore,
 }
 
 impl ResourceSourcePlugin {
@@ -354,6 +372,7 @@ impl ResourceSourcePlugin {
             kind,
             state_dir,
             instances: DashMap::new(),
+            hdhaven_oauth: HdhavenOAuthStore::new(),
         }
     }
 
@@ -599,9 +618,48 @@ impl PluginBackend for ResourceSourcePlugin {
         Err(HexError::NotFound(format!("ui asset not found: {path}")))
     }
 
+    async fn start_auth_flow(&self, flow: &str, params: Value) -> Result<Value> {
+        match (self.kind, flow.trim().to_ascii_lowercase().as_str()) {
+            (SourceKind::Hdhaven, "oauth" | "hdhaven_oauth") => {
+                let fallback = params
+                    .get("instance_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|id| {
+                        self.instances
+                            .get(id)
+                            .and_then(|entry| match entry.value() {
+                                LiveSource::Hdhaven(src) => Some(src.clone()),
+                                _ => None,
+                            })
+                    });
+                self.hdhaven_oauth.start_flow(&params, fallback.as_deref())
+            }
+            _ => Err(HexError::Unsupported(format!(
+                "auth flow not supported: {flow}"
+            ))),
+        }
+    }
+
+    async fn poll_auth_flow(&self, flow: &str, session_id: &str) -> Result<Value> {
+        match (self.kind, flow.trim().to_ascii_lowercase().as_str()) {
+            (SourceKind::Hdhaven, "oauth" | "hdhaven_oauth") => {
+                Ok(self.hdhaven_oauth.poll_flow(session_id))
+            }
+            _ => Err(HexError::Unsupported(format!(
+                "auth flow not supported: {flow}"
+            ))),
+        }
+    }
+
     async fn execute_plugin_action(&self, action: &str, params: Value) -> Result<Value> {
         match (self.kind, action.trim().to_ascii_lowercase().as_str()) {
             (SourceKind::Pt, "list_site_catalog") => Ok(Self::pt_catalog_response()),
+            (SourceKind::Hdhaven, "complete_oauth_callback") => {
+                let resp = self.hdhaven_oauth.complete_callback(&params).await?;
+                Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
+            }
             (SourceKind::Hdhaven, "oauth_authorize_url") => {
                 let resp = build_oauth_authorize_action(&params)?;
                 Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
@@ -634,6 +692,15 @@ impl PluginBackend for ResourceSourcePlugin {
         }
         if matches!(self.kind, SourceKind::Pt) && act == "list_site_catalog" {
             return Ok(Self::pt_catalog_response());
+        }
+        if matches!(self.kind, SourceKind::Hdhaven) && act == "complete_oauth_callback" {
+            let mut merged = params;
+            if let Some(obj) = merged.as_object_mut() {
+                obj.entry("instance_id".to_owned())
+                    .or_insert_with(|| json!(id));
+            }
+            let resp = self.hdhaven_oauth.complete_callback(&merged).await?;
+            return Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })));
         }
 
         let live = self.get_instance(id)?;
@@ -810,5 +877,38 @@ mod tests {
 
         let missing = plugin.ui_asset("missing.js").await;
         assert!(missing.is_err());
+
+        // Verify native Lux OAuth auth_flows declaration + start/poll lifecycle.
+        let flows = manifest["auth_flows"].as_array().unwrap();
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0]["id"], json!("oauth"));
+        assert_eq!(flows[0]["kind"], json!("oauth"));
+        assert_eq!(
+            flows[0]["callback_action"],
+            json!("complete_oauth_callback")
+        );
+        assert_eq!(
+            flows[0]["account_label_field"],
+            json!("oauth_account_label")
+        );
+
+        let started = plugin
+            .start_auth_flow(
+                "oauth",
+                json!({ "callback_origin": "http://127.0.0.1:2084" }),
+            )
+            .await
+            .unwrap();
+        let sid = started["session_id"].as_str().unwrap();
+        assert_eq!(started["status"], json!("pending"));
+        assert!(
+            started["auth_url"]
+                .as_str()
+                .unwrap()
+                .contains("api%2Fplugins%2Fhdhaven%2Foauth%2Fcallback%2F")
+        );
+
+        let polled = plugin.poll_auth_flow("oauth", sid).await.unwrap();
+        assert_eq!(polled["status"], json!("pending"));
     }
 }

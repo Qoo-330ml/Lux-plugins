@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use dashmap::DashMap;
 use hexgate_core::config::PluginInstanceConfig;
 use hexgate_core::{HexError, Result};
 use hexgate_sources::{
@@ -44,6 +45,8 @@ const DEFAULT_MIN_GAP: Duration = Duration::from_millis(1200);
 const DEFAULT_TIMEOUT_SEC: u64 = 30;
 const MAX_COOLDOWN_SEC: u64 = 600;
 const DEFAULT_COOLDOWN_SEC: u64 = 30;
+const OAUTH_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_OAUTH_SESSIONS: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct HdhavenConfig {
@@ -1205,6 +1208,634 @@ pub async fn exchange_oauth_code_action(params: &Value) -> Result<SourceActionRe
     })
 }
 
+#[derive(Debug, Clone)]
+enum HdhavenOAuthStatus {
+    Pending,
+    Completed { message: String, data: Value },
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct HdhavenOAuthSession {
+    state: String,
+    instance_id: String,
+    base_url: String,
+    app_key: String,
+    redirect_uri: String,
+    proxy_url: Option<String>,
+    insecure_tls: bool,
+    timeout_sec: u64,
+    created_at: Instant,
+    status: HdhavenOAuthStatus,
+}
+
+/// 栖影原生 OAuth 会话管理器（支撑 Lux `auth_flows` 一键授权、自动回调与手动粘贴回调）。
+#[derive(Default)]
+pub struct HdhavenOAuthStore {
+    sessions: DashMap<String, HdhavenOAuthSession>,
+}
+
+impl HdhavenOAuthStore {
+    pub fn new() -> Self {
+        Self {
+            sessions: DashMap::new(),
+        }
+    }
+
+    fn prune(&self) {
+        let now = Instant::now();
+        self.sessions
+            .retain(|_, s| now.saturating_duration_since(s.created_at) < OAUTH_SESSION_TTL);
+
+        if self.sessions.len() >= MAX_OAUTH_SESSIONS {
+            let mut entries: Vec<(String, Instant)> = self
+                .sessions
+                .iter()
+                .map(|e| (e.key().clone(), e.value().created_at))
+                .collect();
+            entries.sort_by_key(|(_, created)| *created);
+            let remove_count = entries.len().saturating_sub(MAX_OAUTH_SESSIONS - 1);
+            for (k, _) in entries.into_iter().take(remove_count) {
+                self.sessions.remove(&k);
+            }
+        }
+    }
+
+    pub fn start_flow(&self, params: &Value, fallback: Option<&HdhavenSource>) -> Result<Value> {
+        self.prune();
+
+        let raw_base = params
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback.map(|s| s.base_url.as_str()))
+            .unwrap_or(HDHAVEN_DEFAULT_BASE_URL);
+        let base_url = normalize_base_url(raw_base)?;
+
+        let use_borrowed = params
+            .get("use_borrowed_app")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let own_client_id = params
+            .get("client_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback
+                    .map(|s| s.client_id.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("");
+        let client_id = resolve_effective_client_id(own_client_id, use_borrowed);
+        if client_id.is_empty() {
+            return Err(HexError::InvalidInput(
+                "缺少 client_id（若已关闭内置借用应用，请填写自有栖影应用的 client_id）".into(),
+            ));
+        }
+
+        let own_app_key = params
+            .get("app_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback
+                    .map(|s| s.app_key.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("");
+        let app_key = resolve_effective_app_key(own_app_key, use_borrowed);
+        if app_key.is_empty() {
+            return Err(HexError::InvalidInput(
+                "缺少应用凭证 app_key（hda_），无法发起 OAuth 授权".into(),
+            ));
+        }
+
+        let session_id = format!("hdh_{}", Uuid::new_v4().simple());
+        let state = session_id.clone();
+
+        let explicit_redirect = params
+            .get("redirect_uri")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+        let callback_origin = params
+            .get("callback_origin")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+
+        let redirect_uri = if let Some(redir) = explicit_redirect {
+            redir.to_owned()
+        } else if let Some(origin) = callback_origin {
+            format!("{origin}/api/plugins/{HDHAVEN_PLUGIN_ID}/oauth/callback/{session_id}")
+        } else {
+            HDHAVEN_DEFAULT_REDIRECT_URI.to_owned()
+        };
+
+        let scope = params
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(HDHAVEN_DEFAULT_SCOPE)
+            .to_owned();
+
+        let mut url = Url::parse(&format!("{base_url}{OAUTH_AUTHORIZE_PATH}"))
+            .map_err(|e| HexError::InvalidInput(format!("构造栖影授权链接失败: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("scope", &scope)
+            .append_pair("state", &state);
+        let authorize_url = url.to_string();
+
+        let instance_id = params
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let proxy_url = params
+            .get("proxy_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| fallback.and_then(|s| s.proxy_url.clone()));
+        let insecure_tls = params
+            .get("insecure_tls")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| fallback.map(|s| s.insecure_tls).unwrap_or(false));
+        let timeout_sec = params
+            .get("timeout_sec")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                fallback
+                    .map(|s| s.timeout_sec)
+                    .unwrap_or(DEFAULT_TIMEOUT_SEC)
+            })
+            .max(5);
+
+        self.sessions.insert(
+            session_id.clone(),
+            HdhavenOAuthSession {
+                state: state.clone(),
+                instance_id,
+                base_url,
+                app_key,
+                redirect_uri: redirect_uri.clone(),
+                proxy_url,
+                insecure_tls,
+                timeout_sec,
+                created_at: Instant::now(),
+                status: HdhavenOAuthStatus::Pending,
+            },
+        );
+
+        Ok(json!({
+            "session_id": session_id,
+            "status": "pending",
+            "auth_url": authorize_url,
+            "authorize_url": authorize_url,
+            "redirect_uri": redirect_uri,
+            "client_id": client_id,
+            "scope": scope,
+            "state": state,
+            "message": "请点击「前往网页授权」登录栖影；授权页务必手动勾选「解锁资源」权限后再点「同意授权」"
+        }))
+    }
+
+    pub fn poll_flow(&self, session_id: &str) -> Value {
+        self.prune();
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return json!({
+                "session_id": "",
+                "status": "expired",
+                "message": "缺少授权会话标识 session_id"
+            });
+        }
+
+        let Some(entry) = self.sessions.get(sid) else {
+            return json!({
+                "session_id": sid,
+                "status": "expired",
+                "message": "授权会话不存在或已过期，请关闭后重新发起授权"
+            });
+        };
+
+        match &entry.status {
+            HdhavenOAuthStatus::Pending => json!({
+                "session_id": sid,
+                "status": "pending",
+                "message": "等待在栖影网页完成授权（请务必手动勾选「解锁资源」后再点同意）"
+            }),
+            HdhavenOAuthStatus::Completed { message, data } => json!({
+                "session_id": sid,
+                "status": "completed",
+                "message": message,
+                "result": data
+            }),
+            HdhavenOAuthStatus::Failed(err) => json!({
+                "session_id": sid,
+                "status": "failed",
+                "message": err
+            }),
+        }
+    }
+
+    pub async fn complete_callback(&self, params: &Value) -> Result<SourceActionResponse> {
+        self.prune();
+
+        let callback_raw = params
+            .get("callback_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let parsed_cb = parse_oauth_callback_input(callback_raw);
+
+        let sid_hint = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| parsed_cb.session_id.clone())
+            .unwrap_or_default();
+
+        let state_param = params
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| parsed_cb.state.clone())
+            .unwrap_or_default();
+
+        let session_key = if !sid_hint.is_empty() && self.sessions.contains_key(&sid_hint) {
+            Some(sid_hint.clone())
+        } else if !state_param.is_empty() && self.sessions.contains_key(&state_param) {
+            Some(state_param.clone())
+        } else {
+            None
+        };
+
+        let existing_session = session_key
+            .as_deref()
+            .and_then(|k| self.sessions.get(k).map(|e| e.value().clone()));
+
+        if let Some(ref sess) = existing_session
+            && let HdhavenOAuthStatus::Completed {
+                ref message,
+                ref data,
+            } = sess.status
+        {
+            return Ok(SourceActionResponse {
+                ok: true,
+                message: message.clone(),
+                data: data.clone(),
+            });
+        }
+
+        let err_code = params
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| parsed_cb.error.clone());
+        let err_desc = params
+            .get("error_description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| parsed_cb.error_description.clone());
+        if let Some(code_str) = err_code {
+            let msg = match err_desc {
+                Some(desc) => format!("栖影拒绝或取消了授权（{code_str}）: {desc}"),
+                None => format!("栖影拒绝或取消了授权（{code_str}）"),
+            };
+            if let Some(ref key) = session_key
+                && let Some(mut entry) = self.sessions.get_mut(key)
+            {
+                entry.status = HdhavenOAuthStatus::Failed(msg.clone());
+            }
+            return Err(HexError::InvalidInput(msg));
+        }
+
+        if let Some(ref sess) = existing_session
+            && !state_param.is_empty()
+            && !sess.state.is_empty()
+            && state_param != sess.state
+        {
+            let msg = "OAuth state 校验不匹配，请关闭后重新发起授权".to_owned();
+            if let Some(ref key) = session_key
+                && let Some(mut entry) = self.sessions.get_mut(key)
+            {
+                entry.status = HdhavenOAuthStatus::Failed(msg.clone());
+            }
+            return Err(HexError::InvalidInput(msg));
+        }
+
+        let explicit_code = params
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let code = explicit_code.or(parsed_cb.code).ok_or_else(|| {
+            HexError::InvalidInput("回调链接中缺少授权码 code，请确认粘贴了完整的跳转地址".into())
+        })?;
+
+        let base_url = if let Some(ref sess) = existing_session {
+            sess.base_url.clone()
+        } else {
+            normalize_base_url(
+                params
+                    .get("base_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or(HDHAVEN_DEFAULT_BASE_URL),
+            )?
+        };
+
+        let use_borrowed = params
+            .get("use_borrowed_app")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let app_key = if let Some(ref sess) = existing_session {
+            sess.app_key.clone()
+        } else {
+            resolve_effective_app_key(
+                params.get("app_key").and_then(Value::as_str).unwrap_or(""),
+                use_borrowed,
+            )
+        };
+        if app_key.is_empty() {
+            return Err(HexError::InvalidInput(
+                "缺少应用凭证 app_key（hda_），无法换取 Token".into(),
+            ));
+        }
+
+        let redirect_uri = if let Some(ref sess) = existing_session {
+            sess.redirect_uri.clone()
+        } else {
+            params
+                .get("redirect_uri")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(parsed_cb.redirect_uri)
+                .unwrap_or_else(|| HDHAVEN_DEFAULT_REDIRECT_URI.to_owned())
+        };
+
+        let proxy_url = existing_session
+            .as_ref()
+            .and_then(|s| s.proxy_url.clone())
+            .or_else(|| {
+                params
+                    .get("proxy_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let insecure_tls = existing_session
+            .as_ref()
+            .map(|s| s.insecure_tls)
+            .unwrap_or_else(|| {
+                params
+                    .get("insecure_tls")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            });
+        let timeout_sec = existing_session
+            .as_ref()
+            .map(|s| s.timeout_sec)
+            .unwrap_or_else(|| {
+                params
+                    .get("timeout_sec")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_TIMEOUT_SEC)
+                    .max(5)
+            });
+        let instance_id = existing_session
+            .as_ref()
+            .map(|s| s.instance_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                params
+                    .get("instance_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+
+        let code_verifier = params
+            .get("code_verifier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let tok = match exchange_oauth_token(
+            &base_url,
+            &app_key,
+            &code,
+            &redirect_uri,
+            code_verifier,
+            proxy_url.as_deref(),
+            insecure_tls,
+            timeout_sec,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(err) => {
+                if let Some(ref key) = session_key
+                    && let Some(mut entry) = self.sessions.get_mut(key)
+                {
+                    entry.status = HdhavenOAuthStatus::Failed(err.to_string());
+                }
+                return Err(err);
+            }
+        };
+
+        // Best-effort /me lookup so Lux UI shows nickname + user number.
+        let mut nickname = String::new();
+        let mut user_number = tok.user_number;
+        if let Ok(mut client) = HdhavenClient::new(
+            &base_url,
+            &app_key,
+            &tok.access_token,
+            proxy_url.as_deref(),
+            insecure_tls,
+            timeout_sec.min(15),
+        ) {
+            client.min_gap = Duration::ZERO;
+            if let Ok(me) = client
+                .do_json::<HdhavenMe>(reqwest::Method::GET, "/me", &[], None)
+                .await
+            {
+                let trimmed = me.nickname.trim();
+                if !trimmed.is_empty() {
+                    nickname = trimmed.to_owned();
+                }
+                if me.user_number > 0 {
+                    user_number = me.user_number;
+                }
+            }
+        }
+
+        let account_label = if !nickname.is_empty() && user_number > 0 {
+            format!("{nickname} (#{user_number})")
+        } else if !nickname.is_empty() {
+            nickname.clone()
+        } else if user_number > 0 {
+            format!("用户 #{user_number}")
+        } else {
+            "栖影账号".to_owned()
+        };
+
+        let has_unlock = tok
+            .scope
+            .split_whitespace()
+            .any(|s| s == "resources:unlock");
+        let message = if has_unlock {
+            format!("栖影授权成功（{account_label}），凭据已自动填入。")
+        } else {
+            format!(
+                "栖影授权成功（{account_label}），但未包含「解锁资源」权限（resources:unlock），无法解锁分享链接；建议重新授权并在栖影网页手动勾选「解锁资源」。"
+            )
+        };
+
+        let data = json!({
+            "access_token": tok.access_token,
+            "oauth_account_label": account_label,
+            "account": account_label,
+            "nickname": nickname,
+            "user_number": user_number,
+            "token_type": tok.token_type,
+            "scope": tok.scope,
+            "has_unlock_scope": has_unlock,
+            "instance_id": instance_id,
+            "persist_extra": {
+                "access_token": tok.access_token,
+                "oauth_account_label": account_label,
+            }
+        });
+
+        if let Some(ref key) = session_key
+            && let Some(mut entry) = self.sessions.get_mut(key)
+        {
+            entry.status = HdhavenOAuthStatus::Completed {
+                message: message.clone(),
+                data: data.clone(),
+            };
+        }
+
+        Ok(SourceActionResponse {
+            ok: true,
+            message,
+            data,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedCallbackInput {
+    code: Option<String>,
+    state: Option<String>,
+    session_id: Option<String>,
+    redirect_uri: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+fn parse_oauth_callback_input(raw: &str) -> ParsedCallbackInput {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ParsedCallbackInput::default();
+    }
+
+    let (parsed_url, is_absolute) =
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            (Url::parse(trimmed).ok(), true)
+        } else if trimmed.starts_with('/') {
+            (
+                Url::parse(&format!("https://placeholder.invalid{trimmed}")).ok(),
+                false,
+            )
+        } else if trimmed.starts_with('?') {
+            (
+                Url::parse(&format!("https://placeholder.invalid/{trimmed}")).ok(),
+                false,
+            )
+        } else if trimmed.contains("code=") || trimmed.contains("error=") {
+            (
+                Url::parse(&format!("https://placeholder.invalid/?{trimmed}")).ok(),
+                false,
+            )
+        } else {
+            return ParsedCallbackInput {
+                code: Some(trimmed.to_owned()),
+                ..Default::default()
+            };
+        };
+
+    let Some(url) = parsed_url else {
+        return ParsedCallbackInput {
+            code: Some(trimmed.to_owned()),
+            ..Default::default()
+        };
+    };
+
+    let mut out = ParsedCallbackInput::default();
+    for (k, v) in url.query_pairs() {
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.as_ref() {
+            "code" => out.code = Some(val.to_owned()),
+            "state" => out.state = Some(val.to_owned()),
+            "session_id" => out.session_id = Some(val.to_owned()),
+            "error" => out.error = Some(val.to_owned()),
+            "error_description" => out.error_description = Some(val.to_owned()),
+            _ => {}
+        }
+    }
+
+    if out.session_id.is_none()
+        && let Some(segs) = url.path_segments()
+    {
+        let parts: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+        if let Some(pos) = parts.iter().position(|s| *s == "callback")
+            && let Some(sid) = parts.get(pos + 1)
+            && !sid.trim().is_empty()
+        {
+            out.session_id = Some((*sid).to_owned());
+        }
+    }
+
+    if is_absolute {
+        let mut base = url.clone();
+        base.set_query(None);
+        base.set_fragment(None);
+        out.redirect_uri = Some(base.to_string());
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn exchange_oauth_token(
     base_url: &str,
@@ -2051,5 +2682,158 @@ mod tests {
         assert_eq!(detail_resp.data["resource"]["slug"], "dune-4k");
         assert_eq!(detail_resp.data["resource"]["media_title"], "沙丘");
         assert_eq!(detail_resp.data["resource"]["douban_rating"], 7.7);
+    }
+
+    #[tokio::test]
+    async fn oauth_flow_store_supports_auto_callback_polling_and_manual_paste() {
+        let app = Router::new()
+            .route(
+                "/api/openapi/oauth/token",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(
+                        headers.get("x-hdhaven-app-key").unwrap(),
+                        HDHAVEN_BORROWED_APP_KEY
+                    );
+                    assert_eq!(body["grant_type"], "authorization_code");
+                    let code = body["code"].as_str().unwrap();
+                    let redir = body["redirect_uri"].as_str().unwrap();
+                    assert!(
+                        redir.starts_with(
+                            "https://lux.example.com/api/plugins/hdhaven/oauth/callback/hdh_"
+                        ),
+                        "unexpected redirect_uri: {redir}"
+                    );
+                    Json(json!({
+                        "access_token": format!("hdt_for_{code}"),
+                        "token_type": "Bearer",
+                        "scope": "account:read checkin:write resources:read resources:unlock",
+                        "user_number": 11135
+                    }))
+                }),
+            )
+            .route(
+                "/api/openapi/v1/me",
+                get(|headers: HeaderMap| async move {
+                    assert!(
+                        headers
+                            .get("authorization")
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with("Bearer hdt_for_")
+                    );
+                    Json(json!({
+                        "success": true,
+                        "data": {
+                            "user_number": 11135,
+                            "nickname": "pdz",
+                            "points": 88,
+                            "is_member": false,
+                            "checkin_today": true
+                        }
+                    }))
+                }),
+            );
+        let base_url = spawn_mock_server(app).await;
+        let store = HdhavenOAuthStore::new();
+
+        // 1. Automatic callback flow (relative callback_url from Lux server)
+        let started = store
+            .start_flow(
+                &json!({
+                    "instance_id": "hdhaven-1",
+                    "callback_origin": "https://lux.example.com",
+                    "base_url": base_url,
+                    "proxy_url": "direct"
+                }),
+                None,
+            )
+            .unwrap();
+        let sid = started["session_id"].as_str().unwrap().to_owned();
+        assert!(sid.starts_with("hdh_"));
+        assert_eq!(started["status"], "pending");
+        let auth_url = started["auth_url"].as_str().unwrap();
+        assert!(auth_url.contains(HDHAVEN_BORROWED_CLIENT_ID));
+        assert!(auth_url.contains("api%2Fplugins%2Fhdhaven%2Foauth%2Fcallback%2F"));
+        assert_eq!(store.poll_flow(&sid)["status"], "pending");
+
+        let cb_res = store
+            .complete_callback(&json!({
+                "session_id": sid,
+                "code": "hdc_auto",
+                "state": sid,
+                "callback_url": format!("/api/plugins/hdhaven/oauth/callback/{sid}?code=hdc_auto&state={sid}")
+            }))
+            .await
+            .unwrap();
+        assert!(cb_res.ok);
+        assert_eq!(cb_res.data["access_token"], "hdt_for_hdc_auto");
+        assert_eq!(cb_res.data["oauth_account_label"], "pdz (#11135)");
+        assert_eq!(cb_res.data["account"], "pdz (#11135)");
+        assert_eq!(cb_res.data["instance_id"], "hdhaven-1");
+        assert_eq!(
+            cb_res.data["persist_extra"]["access_token"],
+            "hdt_for_hdc_auto"
+        );
+        assert_eq!(
+            cb_res.data["persist_extra"]["oauth_account_label"],
+            "pdz (#11135)"
+        );
+
+        // Polling returns completed result; repeated callback is idempotent.
+        let polled = store.poll_flow(&sid);
+        assert_eq!(polled["status"], "completed");
+        assert_eq!(polled["result"]["access_token"], "hdt_for_hdc_auto");
+        let repeated = store
+            .complete_callback(&json!({ "session_id": sid, "code": "hdc_auto" }))
+            .await
+            .unwrap();
+        assert_eq!(repeated.data["access_token"], "hdt_for_hdc_auto");
+
+        // 2. Manual callback paste flow (only session_id + full callback_url)
+        let started2 = store
+            .start_flow(
+                &json!({
+                    "callback_origin": "https://lux.example.com",
+                    "base_url": base_url,
+                    "proxy_url": "direct"
+                }),
+                None,
+            )
+            .unwrap();
+        let sid2 = started2["session_id"].as_str().unwrap().to_owned();
+        let manual_res = store
+            .complete_callback(&json!({
+                "session_id": sid2,
+                "callback_url": format!("https://lux.example.com/api/plugins/hdhaven/oauth/callback/{sid2}?code=hdc_manual&state={sid2}")
+            }))
+            .await
+            .unwrap();
+        assert!(manual_res.ok);
+        assert_eq!(manual_res.data["access_token"], "hdt_for_hdc_manual");
+        assert_eq!(store.poll_flow(&sid2)["status"], "completed");
+
+        // 3. Error callback marks session failed; unknown session is expired.
+        let started3 = store
+            .start_flow(
+                &json!({
+                    "callback_origin": "https://lux.example.com",
+                    "base_url": base_url,
+                    "proxy_url": "direct"
+                }),
+                None,
+            )
+            .unwrap();
+        let sid3 = started3["session_id"].as_str().unwrap().to_owned();
+        let err = store
+            .complete_callback(&json!({
+                "session_id": sid3,
+                "error": "access_denied",
+                "error_description": "user cancelled"
+            }))
+            .await;
+        assert!(err.is_err());
+        assert_eq!(store.poll_flow(&sid3)["status"], "failed");
+        assert_eq!(store.poll_flow("hdh_nonexistent")["status"], "expired");
     }
 }
