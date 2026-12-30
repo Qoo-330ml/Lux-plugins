@@ -1,0 +1,59 @@
+{
+  "formatVersion": 1,
+  "id": "org.lux.p115-void",
+  "name": "115 虚空库工作台",
+  "description": "基于 115 分享链接免全量转存生成整理后的 STRM 媒体库，播放时按需临时转存并解析直链，内置整理与账本工作台。",
+  "version": "__VERSION__",
+  "apiVersion": 3,
+  "runtime": {
+    "kind": "process",
+    "entrypoint": "__ENTRYPOINT__",
+    "transport": "uds-http"
+  },
+  "type": "general",
+  "category": "INTEGRATION",
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
+  "capabilities": [
+    "strm.resolve",
+    "ui.panel"
+  ],
+  "uiPanel": {
+    "title": "115 虚空库工作台",
+    "entryPath": "/"
+  },
+  "configFields": [
+    {
+      "key": "cookie",
+      "label": "115 Cookie（可选，也可在工作台设置）",
+      "type": "password",
+      "sensitive": true,
+      "required": false,
+      "description": "包含 UID / CID / SEID 的 115 登录 Cookie，仅保存在插件私有状态与加密配置中。"
+    },
+    {
+      "key": "tempDirCid",
+      "label": "隔离临时目录 CID（可选，也可在工作台一键创建）",
+      "type": "text",
+      "required": false,
+      "description": "播放按需转存使用的专用 115 目录 CID（禁止根目录 0）。"
+    }
+  ],
+  "permissions": {
+    "network": [
+      "115cdn.com",
+      "webapi.115.com",
+      "proapi.115.com",
+      "my.115.com"
+    ],
+    "filesystem": [],
+    "hostApi": [
+      "catalog.read",
+      "metadata.read",
+      "strm.write"
+    ]
+  },
+  "files": []
+}

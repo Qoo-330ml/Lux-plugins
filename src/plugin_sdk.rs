@@ -337,8 +337,8 @@ fn plugin_response_to_http(response: PluginResponse) -> Response {
     (StatusCode::OK, Json(json!({ "result": result }))).into_response()
 }
 
-fn build_uds_router(state: UdsServerState) -> Router {
-    Router::new()
+fn build_uds_router(state: UdsServerState, ui_router: Option<Router>) -> Router {
+    let mut router = Router::new()
         .route("/v1/health", get(handle_health))
         .route("/v1/manifest", get(handle_manifest))
         .route("/v1/lifecycle/hello", post(handle_lifecycle_hello))
@@ -348,8 +348,11 @@ fn build_uds_router(state: UdsServerState) -> Router {
         )
         .route("/v1/lifecycle/shutdown", post(handle_lifecycle_shutdown))
         .route("/v1/rpc/{method}", post(handle_rpc))
-        .layer(DefaultBodyLimit::max(MAX_UDS_REQUEST_BODY_BYTES))
-        .with_state(state)
+        .with_state(state);
+    if let Some(ui) = ui_router {
+        router = router.nest_service("/ui", ui);
+    }
+    router.layer(DefaultBodyLimit::max(MAX_UDS_REQUEST_BODY_BYTES))
 }
 
 async fn handle_health(State(st): State<UdsServerState>, headers: HeaderMap) -> Response {
@@ -479,6 +482,34 @@ where
     F: Fn(PluginRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = PluginResponse> + Send + 'static,
 {
+    serve_uds_rpc_inner(args, handler, None).await
+}
+
+/// Starts the unified `lux-uds.v1` HTTP/1.1 server over Unix Domain Socket, mounting `ui_router`
+/// under `/ui` for plugins declaring the `ui.panel` capability (ADR-057).
+#[cfg(unix)]
+pub async fn serve_uds_rpc_with_ui<F, Fut>(
+    args: UdsCliArgs,
+    handler: F,
+    ui_router: Router,
+) -> io::Result<()>
+where
+    F: Fn(PluginRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = PluginResponse> + Send + 'static,
+{
+    serve_uds_rpc_inner(args, handler, Some(ui_router)).await
+}
+
+#[cfg(unix)]
+async fn serve_uds_rpc_inner<F, Fut>(
+    args: UdsCliArgs,
+    handler: F,
+    ui_router: Option<Router>,
+) -> io::Result<()>
+where
+    F: Fn(PluginRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = PluginResponse> + Send + 'static,
+{
     validate_magic_env(args.allow_standalone).map_err(io::Error::other)?;
     if let Some(parent) = args.socket_path.parent()
         && !parent.as_os_str().is_empty()
@@ -503,7 +534,7 @@ where
         boot_id: generate_boot_id(),
         shutdown: Arc::clone(&shutdown),
     };
-    let router = build_uds_router(state);
+    let router = build_uds_router(state, ui_router);
     let shutdown_fut = wait_for_shutdown(args.watch_stdin, shutdown);
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_fut)
@@ -704,5 +735,83 @@ mod tests {
             .expect("join ok")
             .expect("serve ok");
         assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn uds_rpc_server_with_ui_routes_root_and_subpaths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("sdk-ui-test.sock");
+        let args = UdsCliArgs {
+            socket_path: sock_path.clone(),
+            state_dir: dir.path().join("state"),
+            watch_stdin: false,
+            allow_standalone: true,
+            host_socket: None,
+        };
+        let ui_router = Router::new()
+            .route("/", get(|| async { "ui-root" }))
+            .route("/api/ping", get(|| async { Json(json!({ "pong": true })) }));
+
+        let server = tokio::spawn(serve_uds_rpc_with_ui(
+            args,
+            |req: PluginRequest| async move {
+                PluginResponse {
+                    id: req.id,
+                    result: Some(json!({ "accepted": true })),
+                    error: None,
+                }
+            },
+            ui_router,
+        ));
+
+        for _ in 0..50 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let client = reqwest::Client::builder()
+            .unix_socket(sock_path.clone())
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let bare = client
+            .get("http://localhost/ui")
+            .send()
+            .await
+            .expect("bare ui");
+        assert_eq!(bare.status(), StatusCode::OK);
+        assert_eq!(bare.text().await.expect("bare text"), "ui-root");
+
+        let slash = client
+            .get("http://localhost/ui/")
+            .send()
+            .await
+            .expect("slash ui");
+        assert_eq!(slash.status(), StatusCode::OK);
+        assert_eq!(slash.text().await.expect("slash text"), "ui-root");
+
+        let ping: Value = client
+            .get("http://localhost/ui/api/ping")
+            .send()
+            .await
+            .expect("ping")
+            .json()
+            .await
+            .expect("ping json");
+        assert_eq!(ping["pong"], true);
+
+        let _ = client
+            .post("http://localhost/v1/lifecycle/shutdown")
+            .json(&json!({}))
+            .send()
+            .await;
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("server exited")
+            .expect("join ok")
+            .expect("serve ok");
     }
 }

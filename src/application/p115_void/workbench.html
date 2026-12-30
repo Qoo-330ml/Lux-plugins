@@ -1,0 +1,1115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <!--LUX_UI_BASE_META-->
+  <title>115 虚空库工作台 · Lux Plugin</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #162033;
+      --panel-2: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-hover: #818cf8;
+      --good: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+      --radius: 10px;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --panel: #ffffff;
+        --panel-2: #f1f5f9;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #64748b;
+        --accent: #4f46e5;
+        --accent-hover: #4338ca;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .shell { max-width: 1320px; margin: 0 auto; padding: 18px 20px 40px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 16px;
+    }
+    .title-wrap h1 { margin: 0; font-size: 18px; font-weight: 600; }
+    .title-wrap .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .stats-row { display: flex; flex-wrap: wrap; gap: 10px; }
+    .stat-pill {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 12px; font-size: 12px; display: flex; align-items: center; gap: 6px;
+    }
+    .stat-pill strong { font-size: 14px; }
+    .tabs {
+      display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+      overflow-x: auto;
+    }
+    .tab-btn {
+      background: transparent; border: none; color: var(--muted); padding: 9px 16px;
+      font-size: 13px; font-weight: 500; cursor: pointer; border-bottom: 2px solid transparent;
+      white-space: nowrap;
+    }
+    .tab-btn.active { color: var(--text); border-bottom-color: var(--accent); }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 16px; margin-bottom: 14px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    input[type="text"], input[type="number"], input[type="password"], select, textarea {
+      width: 100%; background: var(--panel-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px;
+      font-size: 13px; font-family: inherit;
+    }
+    textarea { min-height: 92px; resize: vertical; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 13px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--panel-2); color: var(--text); font-size: 12.5px; font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.primary:hover { background: var(--accent-hover); }
+    .btn.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.45); color: #fca5a5; }
+    .btn.sm { padding: 4px 9px; font-size: 12px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .row-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .badge {
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; white-space: nowrap;
+    }
+    .badge.good { background: rgba(34,197,94,.16); color: var(--good); }
+    .badge.warn { background: rgba(245,158,11,.16); color: var(--warn); }
+    .badge.bad { background: rgba(239,68,68,.16); color: var(--bad); }
+    .badge.muted { background: rgba(148,163,184,.16); color: var(--muted); }
+    .toast {
+      padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 12.5px;
+      border: 1px solid var(--border); display: none;
+    }
+    .toast.show { display: block; }
+    .toast.ok { background: rgba(34,197,94,.12); border-color: rgba(34,197,94,.4); }
+    .toast.err { background: rgba(239,68,68,.12); border-color: rgba(239,68,68,.4); }
+    .toast.info { background: rgba(99,102,241,.12); border-color: rgba(99,102,241,.4); }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+    th { background: var(--panel-2); color: var(--muted); font-weight: 600; white-space: nowrap; }
+    td input[type="text"], td input[type="number"], td select { padding: 4px 6px; font-size: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; }
+    .path-preview { color: var(--accent-hover); word-break: break-all; max-width: 340px; }
+    .group-bar {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; margin-bottom: 10px; display: flex; flex-wrap: wrap;
+      align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2,6,23,.7); display: none;
+      align-items: center; justify-content: center; z-index: 50; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 680px; max-height: 86vh; overflow-y: auto;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px;
+    }
+    .candidate-card {
+      border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+      margin-top: 8px; display: flex; justify-content: space-between; gap: 10px; align-items: center;
+      background: var(--panel-2);
+    }
+    .hint { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+    .checkbox-inline { display: inline-flex; align-items: center; gap: 6px; color: var(--text); margin: 0; cursor: pointer; }
+  </style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="title-wrap">
+      <h1>115 虚空库工作台</h1>
+      <div class="sub">免转存建库 · TMDB 智能整理 · 按需单文件转存播放（可随时卸载零残留）</div>
+    </div>
+    <div class="stats-row" id="stats-row">
+      <div class="stat-pill">虚空 STRM <strong id="stat-records">0</strong></div>
+      <div class="stat-pill">分享批次 <strong id="stat-batches">0</strong></div>
+      <div class="stat-pill">临时缓存 <strong id="stat-cache">0</strong></div>
+    </div>
+  </div>
+
+  <div id="global-toast" class="toast"></div>
+
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="import">导入与整理</button>
+    <button class="tab-btn" data-tab="ledger">虚空账本</button>
+    <button class="tab-btn" data-tab="templates">命名模板</button>
+    <button class="tab-btn" data-tab="settings">账号与策略</button>
+  </div>
+
+  <!-- Tab 1: Import & Organize -->
+  <section class="tab-pane active" id="tab-import">
+    <div class="card">
+      <h2>① 粘贴 115 分享链接并选择目标媒体库</h2>
+      <div class="grid-2">
+        <div>
+          <label for="links-input">115 分享链接（支持批量粘贴多行，自动识别访问码/提取码）</label>
+          <textarea id="links-input" placeholder="例如：&#10;https://115cdn.com/s/sw3xxxxxxx?password=abcd&#10;https://115.com/s/sw3yyyyyyy 访问码：1234"></textarea>
+        </div>
+        <div>
+          <label for="target-library">写入目标 Lux 媒体库</label>
+          <select id="target-library"></select>
+          <div class="hint" id="library-hint">将严格写入所选媒体库目录，并仅生成 lux-plugin://org.lux.p115-void/v1/... 句柄</div>
+          <div class="row" style="margin-top:12px;">
+            <label class="checkbox-inline"><input type="checkbox" id="opt-auto-tmdb" checked> 自动调用 Lux 刮削器匹配 TMDB</label>
+            <label class="checkbox-inline">最大目录深度 <input type="number" id="opt-max-depth" value="4" min="1" max="8" style="width:64px;"></label>
+          </div>
+          <div class="row" style="margin-top:12px;">
+            <button class="btn primary" id="btn-preview">解析分享并 Dry-Run 预览</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="preview-card" style="display:none;">
+      <div class="row-between" style="margin-bottom:10px;">
+        <h2 style="margin:0;">② 识别预览与人工纠偏（尚未写入磁盘）</h2>
+        <div class="row">
+          <button class="btn sm" id="btn-select-all">全选有效项</button>
+          <button class="btn sm" id="btn-rerender">刷新路径预览</button>
+          <label class="checkbox-inline"><input type="checkbox" id="opt-trigger-scan" checked> 写入后自动增量扫描</label>
+          <button class="btn primary" id="btn-commit">写入 STRM 并入库</button>
+        </div>
+      </div>
+      <div id="preview-warnings" class="hint" style="margin-bottom:8px;color:var(--warn);"></div>
+      <div id="preview-groups"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>选</th>
+              <th>状态</th>
+              <th>原始文件</th>
+              <th>类型</th>
+              <th>标准片名 / 年份 / TMDB</th>
+              <th>季 / 集 / 版本</th>
+              <th>目标 STRM 相对路径</th>
+              <th>选项</th>
+            </tr>
+          </thead>
+          <tbody id="preview-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 2: Void Ledger -->
+  <section class="tab-pane" id="tab-ledger">
+    <div class="card">
+      <div class="row-between" style="margin-bottom:10px;">
+        <h2 style="margin:0;">分享批次与虚空 STRM 账本</h2>
+        <div class="row">
+          <input type="text" id="ledger-search" placeholder="搜索片名 / 路径 / share_code" style="width:220px;">
+          <select id="ledger-lib-filter" style="width:160px;"><option value="">全部媒体库</option></select>
+          <button class="btn sm" id="btn-refresh-ledger">刷新</button>
+          <button class="btn sm danger" id="btn-batch-delete">删除勾选 STRM</button>
+        </div>
+      </div>
+      <div id="batches-container" style="margin-bottom:12px;"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th><input type="checkbox" id="ledger-check-all"></th>
+              <th>状态</th>
+              <th>媒体库</th>
+              <th>片名 / TMDB</th>
+              <th>STRM 相对路径</th>
+              <th>分享源 / 大小</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="ledger-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 3: Naming Templates -->
+  <section class="tab-pane" id="tab-templates">
+    <div class="card">
+      <h2>命名与整理模板</h2>
+      <div class="hint" style="margin-bottom:10px;">
+        支持变量：<span class="mono">{title} {original_title} {year} {tmdb_id} {season} {season:02} {episode} {episode:02} {resolution} {edition} {edition_tag} {raw_stem} {share_title} {rel_dir}</span>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label for="tpl-movie">电影模板</label>
+          <input type="text" id="tpl-movie" class="mono">
+        </div>
+        <div>
+          <label for="tpl-series">剧集模板</label>
+          <input type="text" id="tpl-series" class="mono">
+        </div>
+        <div>
+          <label for="tpl-special">特别篇 / OVA (Season 00) 模板</label>
+          <input type="text" id="tpl-special" class="mono">
+        </div>
+        <div>
+          <label for="tpl-fallback">待整理兜底模板（仅手动开启时使用）</label>
+          <input type="text" id="tpl-fallback" class="mono">
+        </div>
+      </div>
+      <div class="grid-3" style="margin-top:12px;">
+        <div>
+          <label for="tpl-exts">视频扩展名白名单（逗号分隔）</label>
+          <input type="text" id="tpl-exts" class="mono">
+        </div>
+        <div>
+          <label for="tpl-min-mb">最小视频体积阈值 (MB)</label>
+          <input type="number" id="tpl-min-mb" min="0" max="100000">
+        </div>
+        <div>
+          <label for="tpl-lang">刮削优先语言</label>
+          <input type="text" id="tpl-lang" value="zh-CN">
+        </div>
+      </div>
+      <div class="row" style="margin-top:14px;">
+        <button class="btn primary" id="btn-save-templates">保存模板</button>
+        <button class="btn" id="btn-reset-templates">恢复默认模板</button>
+      </div>
+      <div class="card" style="margin-top:14px;background:var(--panel-2);margin-bottom:0;">
+        <h2>实时路径示例</h2>
+        <div class="mono" id="template-samples"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 4: Account & Strategy -->
+  <section class="tab-pane" id="tab-settings">
+    <div class="card">
+      <h2>115 账号凭据与隔离临时目录</h2>
+      <div class="grid-2">
+        <div>
+          <label for="set-cookie">115 Cookie（仅写入保存，界面永不明文回显）</label>
+          <input type="password" id="set-cookie" placeholder="UID=...; CID=...; SEID=...">
+          <div class="hint" id="cookie-status">尚未配置</div>
+        </div>
+        <div>
+          <label for="set-temp-cid">隔离临时目录 CID（严禁填根目录 0）</label>
+          <div class="row">
+            <input type="text" id="set-temp-cid" placeholder="例如：2938475610293" style="flex:1;">
+            <button class="btn sm" id="btn-create-temp-dir" title="在 115 根目录自动新建名为 LuxVoidTemp 的隔离目录">一键创建</button>
+          </div>
+          <div class="hint">播放时仅向此目录单文件转存并按策略清理，绝不触碰你的其他网盘目录</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>转存清理策略与直链缓存</h2>
+      <div class="grid-3">
+        <div>
+          <label for="set-policy">临时文件清理策略</label>
+          <select id="set-policy">
+            <option value="LRU_POOL">LRU 缓存池（推荐默认：拖动/重播秒开）</option>
+            <option value="DELAYED_DELETE">延迟删除（保留 N 分钟后自动清理）</option>
+            <option value="IMMEDIATE_DELETE">播后即删（拿到直链立刻移入回收站）</option>
+          </select>
+        </div>
+        <div>
+          <label for="set-lru-items">LRU 最大保留文件数</label>
+          <input type="number" id="set-lru-items" min="1" max="500">
+        </div>
+        <div>
+          <label for="set-lru-gb">LRU 最大占用上限 (GB，0=不限)</label>
+          <input type="number" id="set-lru-gb" min="0" max="100000">
+        </div>
+        <div>
+          <label for="set-delay-min">延迟删除时间 (分钟)</label>
+          <input type="number" id="set-delay-min" min="1" max="10080">
+        </div>
+        <div>
+          <label for="set-url-ttl">同 UA 直链缓存时间 (秒)</label>
+          <input type="number" id="set-url-ttl" min="30" max="3600">
+        </div>
+        <div>
+          <label for="set-rb-pwd">回收站清理密码（可选，留空表示不设）</label>
+          <input type="password" id="set-rb-pwd" placeholder="仅启用清空回收站时需要">
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <label class="checkbox-inline"><input type="checkbox" id="set-clean-rb"> 删除临时文件时同步清空 115 回收站</label>
+      </div>
+      <div class="row" style="margin-top:14px;">
+        <button class="btn primary" id="btn-save-settings">保存配置</button>
+        <button class="btn" id="btn-test-conn">测试 115 连通性</button>
+        <button class="btn danger" id="btn-purge-cache">立即清空临时缓存池</button>
+      </div>
+      <div class="hint" id="conn-test-result" style="margin-top:8px;"></div>
+    </div>
+  </section>
+</div>
+
+<!-- TMDB Search Modal -->
+<div class="modal-backdrop" id="search-modal">
+  <div class="modal">
+    <div class="row-between" style="margin-bottom:10px;">
+      <h2 style="margin:0;">搜索 TMDB / Lux 元数据并绑定</h2>
+      <button class="btn sm" id="btn-close-modal">关闭</button>
+    </div>
+    <div class="row">
+      <input type="text" id="modal-query" placeholder="输入片名或剧名" style="flex:2;">
+      <input type="number" id="modal-year" placeholder="年份" style="width:90px;">
+      <select id="modal-type" style="width:100px;">
+        <option value="MOVIE">电影</option>
+        <option value="SERIES">剧集</option>
+      </select>
+      <button class="btn primary sm" id="btn-modal-search">搜索</button>
+    </div>
+    <div id="modal-results" style="margin-top:10px;"></div>
+  </div>
+</div>
+
+<!-- Reorganize Modal -->
+<div class="modal-backdrop" id="reorg-modal">
+  <div class="modal">
+    <div class="row-between" style="margin-bottom:10px;">
+      <h2 style="margin:0;">重新整理 / 重命名 STRM</h2>
+      <button class="btn sm" id="btn-close-reorg">关闭</button>
+    </div>
+    <input type="hidden" id="reorg-record-id">
+    <div class="grid-2">
+      <div><label>片名</label><input type="text" id="reorg-title"></div>
+      <div><label>年份</label><input type="number" id="reorg-year"></div>
+      <div><label>TMDB ID</label><input type="text" id="reorg-tmdb"></div>
+      <div>
+        <label>类型</label>
+        <select id="reorg-kind">
+          <option value="MOVIE">电影</option>
+          <option value="SERIES">剧集</option>
+          <option value="SPECIAL">特别篇 (S00)</option>
+        </select>
+      </div>
+      <div><label>季</label><input type="number" id="reorg-season" min="0"></div>
+      <div><label>集</label><input type="number" id="reorg-episode" min="0"></div>
+    </div>
+    <div style="margin-top:10px;">
+      <label>自定义相对路径（留空则按命名模板自动生成）</label>
+      <input type="text" id="reorg-path" class="mono">
+    </div>
+    <div class="row" style="margin-top:14px;">
+      <button class="btn primary" id="btn-submit-reorg">保存并重命名 STRM</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const baseMeta = document.querySelector('meta[name="lux-ui-base"]');
+  const computeBase = () => {
+    const raw = (baseMeta && baseMeta.content || '').trim();
+    if (raw) return raw.replace(/\/+$/, '');
+    const p = window.location.pathname.replace(/\/+$/, '');
+    return p || '';
+  };
+  const UI_BASE = computeBase();
+
+  const getCsrfToken = () => {
+    const m = document.cookie.match(/(?:^|;\s*)lux_csrf=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : '';
+  };
+
+  async function api(path, opts = {}) {
+    const method = (opts.method || 'GET').toUpperCase();
+    const headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      const csrf = getCsrfToken();
+      if (csrf) headers['X-CSRF-Token'] = csrf;
+    }
+    const resp = await fetch(UI_BASE + path, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await resp.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    if (!resp.ok) {
+      const msg = (data && data.error && data.error.message) || data.message || ('HTTP ' + resp.status);
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  const toastEl = document.getElementById('global-toast');
+  function showToast(msg, kind = 'info') {
+    toastEl.textContent = msg;
+    toastEl.className = 'toast show ' + kind;
+  }
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+    return (n / Math.pow(1024, i)).toFixed(i >= 2 ? 2 : 0) + ' ' + units[i];
+  }
+
+  const state = {
+    libraries: [],
+    preview: null,
+    ledger: { batches: [], records: [] },
+    searchTarget: null,
+  };
+
+  // Tabs
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+      if (btn.dataset.tab === 'ledger') loadLedger();
+    });
+  });
+
+  function updateStats(stats) {
+    if (!stats) return;
+    document.getElementById('stat-records').textContent = stats.recordCount ?? 0;
+    document.getElementById('stat-batches').textContent = stats.batchCount ?? 0;
+    document.getElementById('stat-cache').textContent =
+      (stats.tempCacheCount ?? 0) + ' (' + formatBytes(stats.tempCacheBytes || 0) + ')';
+  }
+
+  function fillTemplates(tpl, samples) {
+    document.getElementById('tpl-movie').value = tpl.movie || '';
+    document.getElementById('tpl-series').value = tpl.series || '';
+    document.getElementById('tpl-special').value = tpl.special || '';
+    document.getElementById('tpl-fallback').value = tpl.fallback || '';
+    document.getElementById('tpl-exts').value = (tpl.videoExtensions || []).join(',');
+    document.getElementById('tpl-min-mb').value = tpl.minSizeMb ?? 50;
+    document.getElementById('tpl-lang').value = tpl.language || 'zh-CN';
+    if (samples) {
+      document.getElementById('template-samples').innerHTML =
+        '<div>电影：' + esc(samples.movie) + '</div>' +
+        '<div>剧集：' + esc(samples.series) + '</div>' +
+        '<div>特别篇：' + esc(samples.special) + '</div>' +
+        '<div>兜底：' + esc(samples.fallback) + '</div>';
+    }
+  }
+
+  function fillSettings(s) {
+    document.getElementById('cookie-status').textContent = s.cookieConfigured
+      ? '已保存：' + s.cookieMasked
+      : '尚未配置 115 Cookie';
+    document.getElementById('set-cookie').value = '';
+    document.getElementById('set-temp-cid').value = s.tempDirCid || '';
+    document.getElementById('set-policy').value = s.cleanupPolicy || 'LRU_POOL';
+    document.getElementById('set-lru-items').value = s.lruMaxItems ?? 20;
+    document.getElementById('set-lru-gb').value = s.lruMaxGb ?? 100;
+    document.getElementById('set-delay-min').value = s.delayedDeleteMinutes ?? 30;
+    document.getElementById('set-url-ttl').value = s.urlCacheTtlSecs ?? 300;
+    document.getElementById('set-clean-rb').checked = !!s.cleanRecycleBin;
+    document.getElementById('set-rb-pwd').value = '';
+  }
+
+  async function bootstrap() {
+    try {
+      const data = await api('/api/bootstrap');
+      state.libraries = data.libraries || [];
+      const sel = document.getElementById('target-library');
+      const flt = document.getElementById('ledger-lib-filter');
+      sel.innerHTML = '';
+      flt.innerHTML = '<option value="">全部媒体库</option>';
+      if (state.libraries.length === 0) {
+        sel.innerHTML = '<option value="">（未获取到媒体库，请确认已授权 catalog.read）</option>';
+      } else {
+        state.libraries.forEach(lib => {
+          const opt = document.createElement('option');
+          opt.value = lib.id;
+          opt.textContent = lib.name + ' [' + lib.libraryType + ']';
+          sel.appendChild(opt);
+          const opt2 = opt.cloneNode(true);
+          flt.appendChild(opt2);
+        });
+      }
+      if (data.libraryError) {
+        showToast('读取 Lux 媒体库列表失败：' + data.libraryError, 'err');
+      }
+      updateStats(data.stats);
+      fillSettings(data.settings);
+      fillTemplates(data.settings.templates || {}, data.samplePreviews);
+    } catch (err) {
+      showToast('初始化失败：' + err.message, 'err');
+    }
+  }
+
+  // Preview rendering
+  function statusBadge(st) {
+    if (st === 'MATCHED') return '<span class="badge good">✅ 自动匹配</span>';
+    if (st === 'NEEDS_CONFIRM') return '<span class="badge warn">⚠️ 待确认</span>';
+    if (st === 'CONFLICT') return '<span class="badge bad">⛔ 路径冲突</span>';
+    return '<span class="badge muted">➖ 跳过</span>';
+  }
+
+  function renderPreviewUI() {
+    const pv = state.preview;
+    const card = document.getElementById('preview-card');
+    if (!pv) { card.style.display = 'none'; return; }
+    card.style.display = 'block';
+    document.getElementById('preview-warnings').textContent = (pv.warnings || []).join('；');
+
+    const groupsEl = document.getElementById('preview-groups');
+    groupsEl.innerHTML = '';
+    (pv.groups || []).forEach(g => {
+      const div = document.createElement('div');
+      div.className = 'group-bar';
+      div.innerHTML =
+        '<div><strong>' + esc(g.title || g.shareTitle || g.shareCode) + '</strong> ' +
+        (g.year ? '(' + esc(g.year) + ') ' : '') +
+        (g.tmdbId ? '<span class="badge good">TMDB:' + esc(g.tmdbId) + '</span> ' : '<span class="badge warn">未匹配 TMDB</span> ') +
+        '<span class="hint">共 ' + g.itemCount + ' 项 · 分享 ' + esc(g.shareCode) + '</span></div>' +
+        '<div class="row">' +
+        '<button class="btn sm" data-action="search-group" data-group="' + esc(g.groupKey) + '">搜索匹配 TMDB</button>' +
+        '<button class="btn sm" data-action="set-season" data-group="' + esc(g.groupKey) + '">批量设季号</button>' +
+        '<button class="btn sm" data-action="offset-ep" data-group="' + esc(g.groupKey) + '">集号偏移</button>' +
+        '<button class="btn sm" data-action="toggle-fallback" data-group="' + esc(g.groupKey) + '">切换兜底模板</button>' +
+        '</div>';
+      groupsEl.appendChild(div);
+    });
+
+    const tbody = document.getElementById('preview-tbody');
+    tbody.innerHTML = '';
+    (pv.items || []).forEach((it, idx) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML =
+        '<td><input type="checkbox" data-idx="' + idx + '" data-field="selected" ' + (it.selected ? 'checked' : '') + '></td>' +
+        '<td>' + statusBadge(it.status) + (it.reason ? '<div class="hint">' + esc(it.reason) + '</div>' : '') + '</td>' +
+        '<td><div>' + esc(it.fileName) + '</div><div class="hint">' + esc(it.relDir || '/') + ' · ' + formatBytes(it.size) + '</div></td>' +
+        '<td><select data-idx="' + idx + '" data-field="mediaKind">' +
+          '<option value="MOVIE"' + (it.mediaKind === 'MOVIE' ? ' selected' : '') + '>电影</option>' +
+          '<option value="SERIES"' + (it.mediaKind === 'SERIES' ? ' selected' : '') + '>剧集</option>' +
+          '<option value="SPECIAL"' + (it.mediaKind === 'SPECIAL' ? ' selected' : '') + '>特别篇</option>' +
+        '</select></td>' +
+        '<td>' +
+          '<input type="text" data-idx="' + idx + '" data-field="title" value="' + esc(it.title) + '" placeholder="片名" style="margin-bottom:4px;">' +
+          '<div class="row" style="gap:4px;">' +
+            '<input type="number" data-idx="' + idx + '" data-field="year" value="' + esc(it.year ?? '') + '" placeholder="年份" style="width:74px;">' +
+            '<input type="text" data-idx="' + idx + '" data-field="tmdbId" value="' + esc(it.tmdbId ?? '') + '" placeholder="TMDB ID" style="width:92px;">' +
+          '</div>' +
+        '</td>' +
+        '<td>' +
+          '<div class="row" style="gap:4px;margin-bottom:4px;">' +
+            '<input type="number" data-idx="' + idx + '" data-field="season" value="' + esc(it.season ?? '') + '" placeholder="季" style="width:54px;">' +
+            '<input type="number" data-idx="' + idx + '" data-field="episode" value="' + esc(it.episode ?? '') + '" placeholder="集" style="width:58px;">' +
+          '</div>' +
+          '<input type="text" data-idx="' + idx + '" data-field="edition" value="' + esc(it.edition ?? '') + '" placeholder="版本标签">' +
+        '</td>' +
+        '<td class="mono path-preview">' + esc(it.relativePath || '-') + '</td>' +
+        '<td>' +
+          '<label class="checkbox-inline" style="font-size:11.5px;"><input type="checkbox" data-idx="' + idx + '" data-field="overwrite" ' + (it.overwrite ? 'checked' : '') + '>覆盖</label><br>' +
+          '<label class="checkbox-inline" style="font-size:11.5px;"><input type="checkbox" data-idx="' + idx + '" data-field="useFallback" ' + (it.useFallback ? 'checked' : '') + '>兜底</label>' +
+        '</td>';
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function rerenderPreviewPaths() {
+    if (!state.preview) return;
+    try {
+      const res = await api('/api/preview/render', {
+        method: 'POST',
+        body: { libraryId: state.preview.libraryId, items: state.preview.items },
+      });
+      state.preview.items = res.items;
+      renderPreviewUI();
+    } catch (err) {
+      showToast('刷新路径失败：' + err.message, 'err');
+    }
+  }
+
+  document.getElementById('preview-tbody').addEventListener('change', async (ev) => {
+    const el = ev.target;
+    if (!el.dataset || el.dataset.idx === undefined || !state.preview) return;
+    const item = state.preview.items[Number(el.dataset.idx)];
+    if (!item) return;
+    const field = el.dataset.field;
+    if (el.type === 'checkbox') {
+      item[field] = el.checked;
+    } else if (field === 'year' || field === 'season' || field === 'episode') {
+      const v = el.value.trim();
+      item[field] = v === '' ? null : Number(v);
+    } else {
+      item[field] = el.value.trim() || null;
+      if (field === 'title') item.title = el.value.trim();
+    }
+    await rerenderPreviewPaths();
+  });
+
+  document.getElementById('preview-groups').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button[data-action]');
+    if (!btn || !state.preview) return;
+    const action = btn.dataset.action;
+    const groupKey = btn.dataset.group;
+    const group = state.preview.groups.find(g => g.groupKey === groupKey);
+    if (!group) return;
+
+    if (action === 'search-group') {
+      state.searchTarget = { mode: 'group', groupKey };
+      document.getElementById('modal-query').value = group.title || '';
+      document.getElementById('modal-year').value = group.year || '';
+      document.getElementById('modal-type').value = group.mediaKind === 'MOVIE' ? 'MOVIE' : 'SERIES';
+      document.getElementById('modal-results').innerHTML = '';
+      document.getElementById('search-modal').classList.add('open');
+      runMetadataSearch();
+    } else if (action === 'set-season') {
+      const raw = prompt('将该分组所有条目的季号设为（输入 0 表示特别篇 Season 00）：', '1');
+      if (raw === null) return;
+      const num = parseInt(raw, 10);
+      if (Number.isNaN(num) || num < 0) return;
+      state.preview.items.forEach(it => {
+        if (it.groupKey === groupKey && it.status !== 'SKIPPED') {
+          it.season = num;
+          it.mediaKind = num === 0 ? 'SPECIAL' : 'SERIES';
+        }
+      });
+      await rerenderPreviewPaths();
+    } else if (action === 'offset-ep') {
+      const raw = prompt('输入集号偏移量（例如 -12 或 +1）：', '0');
+      if (raw === null) return;
+      const delta = parseInt(raw, 10);
+      if (Number.isNaN(delta) || delta === 0) return;
+      state.preview.items.forEach(it => {
+        if (it.groupKey === groupKey && typeof it.episode === 'number') {
+          it.episode = Math.max(1, it.episode + delta);
+        }
+      });
+      await rerenderPreviewPaths();
+    } else if (action === 'toggle-fallback') {
+      const items = state.preview.items.filter(it => it.groupKey === groupKey);
+      const next = !items.every(it => it.useFallback);
+      items.forEach(it => { it.useFallback = next; });
+      await rerenderPreviewPaths();
+    }
+  });
+
+  document.getElementById('btn-preview').addEventListener('click', async () => {
+    const linksText = document.getElementById('links-input').value.trim();
+    const libraryId = document.getElementById('target-library').value;
+    if (!linksText) return showToast('请先粘贴至少一个 115 分享链接', 'err');
+    if (!libraryId) return showToast('请先选择目标媒体库', 'err');
+    const btn = document.getElementById('btn-preview');
+    btn.disabled = true;
+    showToast('正在读取 115 分享目录并匹配元数据...', 'info');
+    try {
+      state.preview = await api('/api/shares/preview', {
+        method: 'POST',
+        body: {
+          linksText,
+          libraryId,
+          maxDepth: Number(document.getElementById('opt-max-depth').value || 4),
+          autoMatchMetadata: document.getElementById('opt-auto-tmdb').checked,
+        },
+      });
+      renderPreviewUI();
+      showToast('预览完成：共发现 ' + state.preview.items.length + ' 个文件，请核对后点击写入', 'ok');
+    } catch (err) {
+      showToast('解析失败：' + err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btn-select-all').addEventListener('click', () => {
+    if (!state.preview) return;
+    state.preview.items.forEach(it => {
+      if (it.status !== 'SKIPPED') it.selected = true;
+    });
+    renderPreviewUI();
+  });
+
+  document.getElementById('btn-rerender').addEventListener('click', rerenderPreviewPaths);
+
+  document.getElementById('btn-commit').addEventListener('click', async () => {
+    if (!state.preview) return;
+    const selected = state.preview.items.filter(it => it.selected && it.relativePath);
+    if (selected.length === 0) return showToast('请至少勾选 1 个有效条目', 'err');
+    const btn = document.getElementById('btn-commit');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/shares/commit', {
+        method: 'POST',
+        body: {
+          libraryId: state.preview.libraryId,
+          libraryName: state.preview.libraryName,
+          triggerScan: document.getElementById('opt-trigger-scan').checked,
+          items: selected.map(it => ({
+            shareCode: it.shareCode,
+            receiveCode: it.receiveCode,
+            shareTitle: it.shareTitle,
+            fileId: it.fileId,
+            fileName: it.fileName,
+            relPath: it.relPath,
+            size: it.size,
+            sha1: it.sha1,
+            mediaKind: it.mediaKind,
+            title: it.title,
+            originalTitle: it.originalTitle,
+            year: it.year,
+            tmdbId: it.tmdbId,
+            season: it.season,
+            episode: it.episode,
+            resolution: it.resolution,
+            edition: it.edition,
+            relativePath: it.relativePath,
+            overwrite: it.overwrite,
+          })),
+        },
+      });
+      const failText = res.failed && res.failed.length ? ('，失败 ' + res.failed.length + ' 项') : '';
+      showToast('写入完成：新建 ' + res.createdCount + '，更新 ' + res.updatedCount + failText, res.failed.length ? 'err' : 'ok');
+      await bootstrap();
+      await rerenderPreviewPaths();
+    } catch (err) {
+      showToast('写入失败：' + err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // TMDB Search Modal
+  async function runMetadataSearch() {
+    const query = document.getElementById('modal-query').value.trim();
+    const yearRaw = document.getElementById('modal-year').value.trim();
+    const itemType = document.getElementById('modal-type').value;
+    const container = document.getElementById('modal-results');
+    if (!query) return;
+    container.innerHTML = '<div class="hint">正在调用 Lux 刮削器搜索...</div>';
+    try {
+      const res = await api('/api/metadata/search', {
+        method: 'POST',
+        body: { query, itemType, year: yearRaw ? Number(yearRaw) : null, limit: 10 },
+      });
+      const items = res.items || [];
+      if (items.length === 0) {
+        container.innerHTML = '<div class="hint">未搜索到匹配条目，请尝试更换中英文关键词。</div>';
+        return;
+      }
+      container.innerHTML = '';
+      items.forEach(m => {
+        const card = document.createElement('div');
+        card.className = 'candidate-card';
+        card.innerHTML =
+          '<div><strong>' + esc(m.title) + '</strong> ' +
+          (m.year ? '(' + esc(m.year) + ') ' : '') +
+          '<span class="badge good">ID: ' + esc(m.providerId) + '</span>' +
+          (m.originalTitle ? '<div class="hint">' + esc(m.originalTitle) + '</div>' : '') +
+          (m.overview ? '<div class="hint">' + esc(m.overview.slice(0, 120)) + '</div>' : '') +
+          '</div>';
+        const pick = document.createElement('button');
+        pick.className = 'btn primary sm';
+        pick.textContent = '应用到整组';
+        pick.addEventListener('click', async () => {
+          if (state.searchTarget && state.searchTarget.mode === 'group' && state.preview) {
+            const gk = state.searchTarget.groupKey;
+            const grp = state.preview.groups.find(g => g.groupKey === gk);
+            if (grp) {
+              grp.title = m.title;
+              grp.originalTitle = m.originalTitle || null;
+              grp.year = m.year || grp.year;
+              grp.tmdbId = m.providerId || null;
+            }
+            state.preview.items.forEach(it => {
+              if (it.groupKey === gk) {
+                it.title = m.title;
+                it.originalTitle = m.originalTitle || null;
+                it.year = m.year || it.year;
+                it.tmdbId = m.providerId || null;
+              }
+            });
+            document.getElementById('search-modal').classList.remove('open');
+            await rerenderPreviewPaths();
+          }
+        });
+        card.appendChild(pick);
+        container.appendChild(card);
+      });
+    } catch (err) {
+      container.innerHTML = '<div class="hint" style="color:var(--bad);">搜索失败：' + esc(err.message) + '</div>';
+    }
+  }
+  document.getElementById('btn-modal-search').addEventListener('click', runMetadataSearch);
+  document.getElementById('btn-close-modal').addEventListener('click', () => {
+    document.getElementById('search-modal').classList.remove('open');
+  });
+
+  // Tab 2: Ledger
+  async function loadLedger() {
+    const q = document.getElementById('ledger-search').value.trim();
+    const lib = document.getElementById('ledger-lib-filter').value;
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (lib) params.set('libraryId', lib);
+    try {
+      const data = await api('/api/ledger' + (params.toString() ? '?' + params.toString() : ''));
+      state.ledger = data;
+      updateStats(data.stats);
+      const bWrap = document.getElementById('batches-container');
+      bWrap.innerHTML = '';
+      (data.batches || []).forEach(b => {
+        const div = document.createElement('div');
+        div.className = 'group-bar';
+        div.innerHTML =
+          '<div><strong>' + esc(b.shareTitle || b.shareCode) + '</strong> ' +
+          (b.status === 'ACTIVE' ? '<span class="badge good">有效</span>' : '<span class="badge bad">已失效</span>') +
+          ' <span class="hint">分享码 ' + esc(b.shareCode) + ' · 库 ' + esc(b.libraryName) + '</span></div>' +
+          '<div class="row">' +
+            '<button class="btn sm" data-batch-check="' + esc(b.batchId) + '">检测有效性</button>' +
+            '<button class="btn sm danger" data-batch-del="' + esc(b.batchId) + '">删除整批</button>' +
+          '</div>';
+        bWrap.appendChild(div);
+      });
+
+      const tbody = document.getElementById('ledger-tbody');
+      tbody.innerHTML = '';
+      (data.records || []).forEach(r => {
+        const tr = document.createElement('tr');
+        tr.innerHTML =
+          '<td><input type="checkbox" class="ledger-cb" value="' + esc(r.recordId) + '"></td>' +
+          '<td>' + (r.status === 'ACTIVE' ? '<span class="badge good">有效</span>' : '<span class="badge bad">失效</span>') + '</td>' +
+          '<td>' + esc(r.libraryName) + '</td>' +
+          '<td><div><strong>' + esc(r.title) + '</strong> ' + (r.year ? '(' + esc(r.year) + ')' : '') + '</div>' +
+          '<div class="hint">' + (r.tmdbId ? 'TMDB:' + esc(r.tmdbId) : '未绑定 TMDB') + '</div></td>' +
+          '<td class="mono path-preview">' + esc(r.relativePath) + '</td>' +
+          '<td class="hint">' + esc(r.shareCode) + '<br>' + formatBytes(r.size) + '</td>' +
+          '<td><div class="row">' +
+            '<button class="btn sm" data-reorg="' + esc(r.recordId) + '">重整理</button>' +
+            '<button class="btn sm danger" data-del-rec="' + esc(r.recordId) + '">删除</button>' +
+          '</div></td>';
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      showToast('加载账本失败：' + err.message, 'err');
+    }
+  }
+
+  document.getElementById('btn-refresh-ledger').addEventListener('click', loadLedger);
+  document.getElementById('ledger-lib-filter').addEventListener('change', loadLedger);
+  document.getElementById('ledger-check-all').addEventListener('change', (ev) => {
+    document.querySelectorAll('.ledger-cb').forEach(cb => { cb.checked = ev.target.checked; });
+  });
+
+  document.getElementById('batches-container').addEventListener('click', async (ev) => {
+    const chk = ev.target.closest('button[data-batch-check]');
+    if (chk) {
+      try {
+        const res = await api('/api/ledger/check', { method: 'POST', body: { batchId: chk.dataset.batchCheck } });
+        showToast('分享检测完成：' + res.status, res.status === 'ACTIVE' ? 'ok' : 'err');
+        loadLedger();
+      } catch (err) { showToast('检测失败：' + err.message, 'err'); }
+      return;
+    }
+    const del = ev.target.closest('button[data-batch-del]');
+    if (del && confirm('确认删除该分享批次对应的全部虚空 STRM 文件及账本记录？')) {
+      try {
+        const res = await api('/api/ledger/delete', { method: 'POST', body: { batchId: del.dataset.batchDel } });
+        showToast('已删除 ' + res.deletedCount + ' 条虚空 STRM', 'ok');
+        loadLedger();
+      } catch (err) { showToast('删除失败：' + err.message, 'err'); }
+    }
+  });
+
+  document.getElementById('ledger-tbody').addEventListener('click', async (ev) => {
+    const del = ev.target.closest('button[data-del-rec]');
+    if (del) {
+      if (!confirm('确认删除这条 STRM 及账本记录？')) return;
+      try {
+        await api('/api/ledger/delete', { method: 'POST', body: { recordIds: [del.dataset.delRec] } });
+        showToast('已删除 STRM', 'ok');
+        loadLedger();
+      } catch (err) { showToast('删除失败：' + err.message, 'err'); }
+      return;
+    }
+    const reorg = ev.target.closest('button[data-reorg]');
+    if (reorg) {
+      const rec = (state.ledger.records || []).find(r => r.recordId === reorg.dataset.reorg);
+      if (!rec) return;
+      document.getElementById('reorg-record-id').value = rec.recordId;
+      document.getElementById('reorg-title').value = rec.title || '';
+      document.getElementById('reorg-year').value = rec.year ?? '';
+      document.getElementById('reorg-tmdb').value = rec.tmdbId || '';
+      document.getElementById('reorg-kind').value = rec.mediaKind || 'MOVIE';
+      document.getElementById('reorg-season').value = rec.season ?? '';
+      document.getElementById('reorg-episode').value = rec.episode ?? '';
+      document.getElementById('reorg-path').value = '';
+      document.getElementById('reorg-modal').classList.add('open');
+    }
+  });
+
+  document.getElementById('btn-close-reorg').addEventListener('click', () => {
+    document.getElementById('reorg-modal').classList.remove('open');
+  });
+
+  document.getElementById('btn-submit-reorg').addEventListener('click', async () => {
+    const recordId = document.getElementById('reorg-record-id').value;
+    const yearVal = document.getElementById('reorg-year').value.trim();
+    const sVal = document.getElementById('reorg-season').value.trim();
+    const eVal = document.getElementById('reorg-episode').value.trim();
+    const pathVal = document.getElementById('reorg-path').value.trim();
+    try {
+      const res = await api('/api/ledger/reorganize', {
+        method: 'POST',
+        body: {
+          items: [{
+            recordId,
+            mediaKind: document.getElementById('reorg-kind').value,
+            title: document.getElementById('reorg-title').value.trim(),
+            year: yearVal ? Number(yearVal) : null,
+            tmdbId: document.getElementById('reorg-tmdb').value.trim() || null,
+            season: sVal !== '' ? Number(sVal) : null,
+            episode: eVal !== '' ? Number(eVal) : null,
+            relativePath: pathVal || null,
+            overwrite: true,
+          }],
+        },
+      });
+      document.getElementById('reorg-modal').classList.remove('open');
+      showToast('重整理完成（重命名 ' + res.renamedCount + ' 项）', 'ok');
+      loadLedger();
+    } catch (err) {
+      showToast('重整理失败：' + err.message, 'err');
+    }
+  });
+
+  document.getElementById('btn-batch-delete').addEventListener('click', async () => {
+    const ids = Array.from(document.querySelectorAll('.ledger-cb:checked')).map(c => c.value);
+    if (ids.length === 0) return showToast('请先勾选要删除的条目', 'err');
+    if (!confirm('确认删除选中的 ' + ids.length + ' 条 STRM？')) return;
+    try {
+      const res = await api('/api/ledger/delete', { method: 'POST', body: { recordIds: ids } });
+      showToast('已删除 ' + res.deletedCount + ' 条 STRM', 'ok');
+      loadLedger();
+    } catch (err) {
+      showToast('批量删除失败：' + err.message, 'err');
+    }
+  });
+
+  // Tab 3: Templates
+  document.getElementById('btn-save-templates').addEventListener('click', async () => {
+    const body = {
+      movie: document.getElementById('tpl-movie').value.trim(),
+      series: document.getElementById('tpl-series').value.trim(),
+      special: document.getElementById('tpl-special').value.trim(),
+      fallback: document.getElementById('tpl-fallback').value.trim(),
+      videoExtensions: document.getElementById('tpl-exts').value.split(',').map(s => s.trim()).filter(Boolean),
+      minSizeMb: Number(document.getElementById('tpl-min-mb').value || 0),
+      language: document.getElementById('tpl-lang').value.trim() || 'zh-CN',
+    };
+    try {
+      const res = await api('/api/templates', { method: 'PUT', body });
+      fillTemplates(res.templates, res.samplePreviews);
+      showToast('命名模板已保存', 'ok');
+    } catch (err) { showToast('保存失败：' + err.message, 'err'); }
+  });
+
+  document.getElementById('btn-reset-templates').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/templates', { method: 'PUT', body: {} });
+      fillTemplates(res.templates, res.samplePreviews);
+      showToast('已恢复默认模板', 'ok');
+    } catch (err) { showToast('恢复失败：' + err.message, 'err'); }
+  });
+
+  // Tab 4: Settings
+  document.getElementById('btn-save-settings').addEventListener('click', async () => {
+    const body = {
+      cookie: document.getElementById('set-cookie').value.trim() || null,
+      tempDirCid: document.getElementById('set-temp-cid').value.trim(),
+      cleanupPolicy: document.getElementById('set-policy').value,
+      lruMaxItems: Number(document.getElementById('set-lru-items').value || 20),
+      lruMaxGb: Number(document.getElementById('set-lru-gb').value || 100),
+      delayedDeleteMinutes: Number(document.getElementById('set-delay-min').value || 30),
+      urlCacheTtlSecs: Number(document.getElementById('set-url-ttl').value || 300),
+      cleanRecycleBin: document.getElementById('set-clean-rb').checked,
+    };
+    const rbPwd = document.getElementById('set-rb-pwd').value.trim();
+    if (rbPwd) body.recyclePassword = rbPwd;
+    try {
+      const res = await api('/api/settings', { method: 'PUT', body });
+      fillSettings(res.settings);
+      showToast('账号与策略配置已保存', 'ok');
+    } catch (err) { showToast('保存失败：' + err.message, 'err'); }
+  });
+
+  document.getElementById('btn-create-temp-dir').addEventListener('click', async () => {
+    const name = prompt('请输入要在 115 根目录创建的隔离临时目录名称：', 'LuxVoidTemp');
+    if (!name || !name.trim()) return;
+    try {
+      const res = await api('/api/settings', {
+        method: 'PUT',
+        body: {
+          cookie: document.getElementById('set-cookie').value.trim() || null,
+          createTempDirName: name.trim(),
+        },
+      });
+      fillSettings(res.settings);
+      showToast('已创建并绑定隔离临时目录 CID: ' + res.settings.tempDirCid, 'ok');
+    } catch (err) { showToast('创建失败：' + err.message, 'err'); }
+  });
+
+  document.getElementById('btn-test-conn').addEventListener('click', async () => {
+    const el = document.getElementById('conn-test-result');
+    el.textContent = '正在测试 115 连通性...';
+    try {
+      const res = await api('/api/settings/test', { method: 'POST' });
+      const who = res.profile ? (res.profile.userName + ' (' + res.profile.levelName + ') · ') : '';
+      el.textContent = who + res.message;
+      showToast(res.message, res.ok && res.tempDirReadable ? 'ok' : 'err');
+    } catch (err) {
+      el.textContent = '测试失败：' + err.message;
+      showToast('测试失败：' + err.message, 'err');
+    }
+  });
+
+  document.getElementById('btn-purge-cache').addEventListener('click', async () => {
+    if (!confirm('确认立即清空隔离临时目录中的所有缓存文件？')) return;
+    try {
+      const res = await api('/api/cache/purge', { method: 'POST' });
+      updateStats(res.stats);
+      showToast('已清理 ' + res.purgedCount + ' 个临时缓存文件', 'ok');
+    } catch (err) { showToast('清理失败：' + err.message, 'err'); }
+  });
+
+  bootstrap();
+})();
+</script>
+</body>
+</html>
