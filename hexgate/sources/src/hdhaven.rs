@@ -1,10 +1,12 @@
 //! 栖影 HDHaven 官方 OPENAPI 资源源实现。
 //!
 //! 鉴权方式（双头）：
-//! - `Authorization: Bearer hdt_…`（用户 OAuth 授权 Token）
+//! - `Authorization: Bearer hdt_…`（用户 OAuth 授权 Token；支持单实例多账号池）
 //! - `X-HDHaven-App-Key: hda_…`（应用凭证；留空时默认回落内置第三方借用应用身份）
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,11 +18,12 @@ use hexgate_sources::{
     SourceItem, SourceItemsResponse, SourcePayload,
 };
 use hexgate_subscription::CandidateInput;
-use hexgate_vfs_sdk::{extra_bool, extra_str, extra_u64};
+use hexgate_vfs_sdk::{extra_bool, extra_str, extra_u64, extra_vec_str};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use url::Url;
 use uuid::Uuid;
 
@@ -56,10 +59,19 @@ pub struct HdhavenConfig {
     pub app_key: String,
     pub use_borrowed_app: bool,
     pub access_token: String,
+    pub oauth_account_label: String,
+    pub accounts_raw: String,
     pub max_unlock_points: i32,
     pub proxy_url: Option<String>,
     pub insecure_tls: bool,
     pub timeout_sec: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HdhavenAccountEntry {
+    pub label: String,
+    pub access_token: String,
+    pub is_primary: bool,
 }
 
 impl HdhavenConfig {
@@ -102,6 +114,16 @@ impl HdhavenConfig {
             }
         };
 
+        let oauth_account_label = extra_str(cfg, "oauth_account_label");
+        let accounts_raw = {
+            let raw = extra_str(cfg, "accounts");
+            if !raw.is_empty() {
+                raw
+            } else {
+                extra_vec_str(cfg, "accounts").join("\n")
+            }
+        };
+
         let use_borrowed_app = extra_bool(cfg, "use_borrowed_app", true);
         let max_unlock_points = extra_u64(cfg, "max_unlock_points", 0).min(i32::MAX as u64) as i32;
         let timeout_sec = extra_u64(cfg, "timeout_sec", DEFAULT_TIMEOUT_SEC).max(5);
@@ -114,6 +136,8 @@ impl HdhavenConfig {
             app_key,
             use_borrowed_app,
             access_token,
+            oauth_account_label,
+            accounts_raw,
             max_unlock_points,
             proxy_url,
             insecure_tls,
@@ -128,6 +152,134 @@ impl HdhavenConfig {
     pub fn effective_app_key(&self) -> String {
         resolve_effective_app_key(&self.app_key, self.use_borrowed_app)
     }
+}
+
+fn strip_bearer_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .or_else(|| trimmed.strip_prefix("BEARER "))
+    {
+        rest.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_account_line(raw_line: &str) -> Option<(Option<String>, String)> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+        return None;
+    }
+
+    // Bare token or `Bearer hdt_...`
+    let stripped = strip_bearer_prefix(line);
+    if stripped.to_ascii_lowercase().starts_with("hdt_") && !stripped.contains(char::is_whitespace)
+    {
+        return Some((None, stripped.to_owned()));
+    }
+
+    // Explicit `label|token`, `label\ttoken`, or `label=token`
+    for sep in ['|', '\t', '='] {
+        if let Some((left, right)) = line.split_once(sep) {
+            let tok = strip_bearer_prefix(right);
+            if !tok.is_empty() && !tok.contains(char::is_whitespace) {
+                let lbl = left.trim();
+                let label = if lbl.is_empty() {
+                    None
+                } else {
+                    Some(lbl.to_owned())
+                };
+                return Some((label, tok.to_owned()));
+            }
+        }
+    }
+
+    // `label:token` (split at last `:` so labels like `pdz(#11135):hdt_...` or `号1:主:hdt_...` work)
+    if let Some((left, right)) = line.rsplit_once(':') {
+        let tok = strip_bearer_prefix(right);
+        if !tok.is_empty() && !tok.contains(char::is_whitespace) {
+            let lbl = left.trim();
+            let label = if lbl.is_empty() {
+                None
+            } else {
+                Some(lbl.to_owned())
+            };
+            return Some((label, tok.to_owned()));
+        }
+    }
+
+    if !stripped.is_empty() {
+        return Some((None, stripped.to_owned()));
+    }
+    None
+}
+
+/// 解析主 `access_token` 与多行 `accounts` 账号池并按 Token 自动去重。
+/// 返回 `(去重后的账号列表, 来自 accounts 字段的有效条目数)`。
+pub fn parse_hdhaven_accounts(
+    primary_token: &str,
+    primary_label: &str,
+    accounts_raw: &str,
+) -> (Vec<HdhavenAccountEntry>, usize) {
+    let mut entries: Vec<HdhavenAccountEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let primary_tok = strip_bearer_prefix(primary_token);
+    if !primary_tok.is_empty() {
+        let label = {
+            let l = primary_label.trim();
+            if l.is_empty() {
+                "主账号".to_owned()
+            } else {
+                l.to_owned()
+            }
+        };
+        seen.insert(primary_tok.to_owned());
+        entries.push(HdhavenAccountEntry {
+            label,
+            access_token: primary_tok.to_owned(),
+            is_primary: true,
+        });
+    }
+
+    let mut extra_valid_count = 0usize;
+    for raw_line in accounts_raw.lines() {
+        let Some((opt_label, tok)) = parse_account_line(raw_line) else {
+            continue;
+        };
+        extra_valid_count += 1;
+        if seen.contains(&tok) {
+            // 若主账号用的是默认标签且多账号行给了自定义别名，顺便升级展示别名
+            if let Some(custom_lbl) = opt_label
+                && let Some(existing) = entries.iter_mut().find(|e| e.access_token == tok)
+                && existing.label == "主账号"
+            {
+                existing.label = custom_lbl;
+            }
+            continue;
+        }
+        seen.insert(tok.clone());
+        let label = opt_label.unwrap_or_else(|| format!("账号 #{}", entries.len() + 1));
+        entries.push(HdhavenAccountEntry {
+            label,
+            access_token: tok,
+            is_primary: false,
+        });
+    }
+
+    (entries, extra_valid_count)
+}
+
+fn mask_token_hint(token: &str) -> String {
+    let chars: Vec<char> = token.trim().chars().collect();
+    if chars.len() <= 14 {
+        return "••••".to_owned();
+    }
+    let head: String = chars.iter().take(8).collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
 }
 
 pub fn resolve_effective_client_id(own: &str, use_borrowed: bool) -> String {
@@ -194,21 +346,22 @@ impl HdhavenClient {
         self
     }
 
-    async fn throttle(&self) {
+    async fn throttle(&self) -> Result<()> {
         loop {
             let wait = {
                 let mut st = self.throttle.lock().await;
                 let now = Instant::now();
-                let mut need = Duration::ZERO;
                 if let Some(until) = st.cooldown_until {
                     if now < until {
-                        need = until.saturating_duration_since(now);
-                    } else {
-                        st.cooldown_until = None;
+                        let rem = until.saturating_duration_since(now).as_secs().max(1);
+                        return Err(HexError::RateLimited(format!(
+                            "栖影账号限流冷却中（剩余 {rem} 秒）"
+                        )));
                     }
+                    st.cooldown_until = None;
                 }
-                if need.is_zero()
-                    && !self.min_gap.is_zero()
+                let mut need = Duration::ZERO;
+                if !self.min_gap.is_zero()
                     && let Some(last) = st.last_req_at
                 {
                     let elapsed = now.saturating_duration_since(last);
@@ -218,7 +371,7 @@ impl HdhavenClient {
                 }
                 if need.is_zero() {
                     st.last_req_at = Some(now);
-                    return;
+                    return Ok(());
                 }
                 need
             };
@@ -234,6 +387,18 @@ impl HdhavenClient {
         };
         let mut st = self.throttle.lock().await;
         st.cooldown_until = Some(Instant::now() + Duration::from_secs(clamped));
+    }
+
+    pub async fn cooldown_remaining_secs(&self) -> u64 {
+        let mut st = self.throttle.lock().await;
+        if let Some(until) = st.cooldown_until {
+            let now = Instant::now();
+            if now < until {
+                return until.saturating_duration_since(now).as_secs().max(1);
+            }
+            st.cooldown_until = None;
+        }
+        0
     }
 
     async fn do_json<T: DeserializeOwned>(
@@ -266,7 +431,7 @@ impl HdhavenClient {
             ));
         }
 
-        self.throttle().await;
+        self.throttle().await?;
 
         let mut url = Url::parse(&format!("{}{}{}", self.base_url, API_PATH_PREFIX, path))
             .map_err(|e| HexError::InvalidInput(format!("栖影请求地址无效: {e}")))?;
@@ -506,6 +671,62 @@ pub struct HdhavenTokenResponse {
     pub user_number: i64,
 }
 
+struct HdhavenAccountSlot {
+    index: usize,
+    label: String,
+    is_primary: bool,
+    token_hint: String,
+    client: HdhavenClient,
+    cached_points: Mutex<Option<i64>>,
+    cached_checkin_today: Mutex<Option<bool>>,
+    cached_user_number: Mutex<Option<i64>>,
+    cached_nickname: Mutex<Option<String>>,
+}
+
+impl HdhavenAccountSlot {
+    async fn display_label(&self) -> String {
+        let trimmed = self.label.trim();
+        let is_generic = trimmed.is_empty() || trimmed == "主账号" || trimmed.starts_with("账号 #");
+        if is_generic {
+            let nick = self
+                .cached_nickname
+                .lock()
+                .await
+                .clone()
+                .unwrap_or_default();
+            let num = self.cached_user_number.lock().await.unwrap_or(0);
+            if !nick.is_empty() && num > 0 {
+                return format!("{nick} (#{num})");
+            }
+            if !nick.is_empty() {
+                return nick;
+            }
+            if num > 0 {
+                return format!("用户 #{num}");
+            }
+        }
+        self.label.clone()
+    }
+
+    async fn record_me(&self, me: &HdhavenMe) {
+        *self.cached_points.lock().await = Some(me.points);
+        *self.cached_checkin_today.lock().await = Some(me.checkin_today);
+        if me.user_number > 0 {
+            *self.cached_user_number.lock().await = Some(me.user_number);
+        }
+        let nick = me.nickname.trim();
+        if !nick.is_empty() {
+            *self.cached_nickname.lock().await = Some(nick.to_owned());
+        }
+    }
+
+    async fn record_points_left(&self, points_left: Option<i64>) {
+        if let Some(pts) = points_left {
+            *self.cached_points.lock().await = Some(pts);
+        }
+    }
+}
+
 pub struct HdhavenSource {
     id: String,
     base_url: String,
@@ -515,7 +736,9 @@ pub struct HdhavenSource {
     proxy_url: Option<String>,
     insecure_tls: bool,
     timeout_sec: u64,
-    client: HdhavenClient,
+    accounts: Vec<Arc<HdhavenAccountSlot>>,
+    extra_accounts_count: usize,
+    rr_cursor: AtomicUsize,
 }
 
 impl HdhavenSource {
@@ -526,22 +749,44 @@ impl HdhavenSource {
                 "缺少栖影应用凭证（app_key / hda_），且已关闭内置借用应用回落".into(),
             ));
         }
-        if cfg.access_token.trim().is_empty() {
+
+        let (entries, extra_accounts_count) = parse_hdhaven_accounts(
+            &cfg.access_token,
+            &cfg.oauth_account_label,
+            &cfg.accounts_raw,
+        );
+        if entries.is_empty() {
             return Err(HexError::InvalidInput(
-                "缺少栖影用户授权 Token（hdt_），请先通过 oauth_authorize_url / oauth_exchange_code 动作完成 OAuth 授权".into(),
+                "缺少栖影用户授权 Token（hdt_），请通过「栖影 OAuth 一键授权」完成授权，或在「多账号池」中至少填写一个 hdt_ Token".into(),
             ));
         }
 
         let base_url = normalize_base_url(&cfg.base_url)?;
         let client_id = cfg.effective_client_id();
-        let client = HdhavenClient::new(
-            &base_url,
-            &app_key,
-            &cfg.access_token,
-            cfg.proxy_url.as_deref(),
-            cfg.insecure_tls,
-            cfg.timeout_sec,
-        )?;
+
+        let mut accounts = Vec::with_capacity(entries.len());
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let client = HdhavenClient::new(
+                &base_url,
+                &app_key,
+                &entry.access_token,
+                cfg.proxy_url.as_deref(),
+                cfg.insecure_tls,
+                cfg.timeout_sec,
+            )?;
+            let token_hint = mask_token_hint(&entry.access_token);
+            accounts.push(Arc::new(HdhavenAccountSlot {
+                index: idx,
+                label: entry.label,
+                is_primary: entry.is_primary,
+                token_hint,
+                client,
+                cached_points: Mutex::new(None),
+                cached_checkin_today: Mutex::new(None),
+                cached_user_number: Mutex::new(None),
+                cached_nickname: Mutex::new(None),
+            }));
+        }
 
         Ok(Self {
             id: cfg.id,
@@ -552,7 +797,9 @@ impl HdhavenSource {
             proxy_url: cfg.proxy_url,
             insecure_tls: cfg.insecure_tls,
             timeout_sec: cfg.timeout_sec,
-            client,
+            accounts,
+            extra_accounts_count,
+            rr_cursor: AtomicUsize::new(0),
         })
     }
 
@@ -572,10 +819,139 @@ impl HdhavenSource {
         &self.client_id
     }
 
+    pub fn account_count(&self) -> usize {
+        self.accounts.len()
+    }
+
     #[cfg(test)]
     fn with_min_gap(mut self, gap: Duration) -> Self {
-        self.client = self.client.with_min_gap(gap);
+        self.accounts = self
+            .accounts
+            .into_iter()
+            .map(|slot| {
+                let mut inner = Arc::into_inner(slot).expect("unique slot during test setup");
+                inner.client = inner.client.with_min_gap(gap);
+                Arc::new(inner)
+            })
+            .collect();
         self
+    }
+
+    async fn ordered_read_accounts(&self) -> Vec<Arc<HdhavenAccountSlot>> {
+        let n = self.accounts.len();
+        if n <= 1 {
+            return self.accounts.clone();
+        }
+        let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let mut ranked: Vec<(u8, u64, usize, Arc<HdhavenAccountSlot>)> = Vec::with_capacity(n);
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let slot = Arc::clone(&self.accounts[idx]);
+            let cd = slot.client.cooldown_remaining_secs().await;
+            let bucket = if cd == 0 { 0 } else { 1 };
+            ranked.push((bucket, cd, offset, slot));
+        }
+        ranked.sort_by_key(|(bucket, cd, offset, _)| (*bucket, *cd, *offset));
+        ranked.into_iter().map(|(_, _, _, s)| s).collect()
+    }
+
+    async fn resolve_pinned_account(
+        &self,
+        account_index: Option<usize>,
+        account_label: Option<&str>,
+    ) -> Result<Option<Arc<HdhavenAccountSlot>>> {
+        if let Some(idx) = account_index {
+            let slot = self.accounts.get(idx).ok_or_else(|| {
+                HexError::InvalidInput(format!(
+                    "指定的账号索引 #{idx} 超出范围（当前共 {} 个账号）",
+                    self.accounts.len()
+                ))
+            })?;
+            return Ok(Some(Arc::clone(slot)));
+        }
+        if let Some(raw_lbl) = account_label {
+            let target = raw_lbl.trim();
+            if !target.is_empty() {
+                for slot in &self.accounts {
+                    if slot.label.eq_ignore_ascii_case(target)
+                        || slot.display_label().await.eq_ignore_ascii_case(target)
+                    {
+                        return Ok(Some(Arc::clone(slot)));
+                    }
+                }
+                return Err(HexError::InvalidInput(format!(
+                    "未在栖影账号池中找到名为「{target}」的账号"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn ordered_unlock_accounts(
+        &self,
+        max_points: i32,
+        pinned: Option<Arc<HdhavenAccountSlot>>,
+    ) -> Vec<Arc<HdhavenAccountSlot>> {
+        if let Some(slot) = pinned {
+            return vec![slot];
+        }
+        let n = self.accounts.len();
+        if n <= 1 {
+            return self.accounts.clone();
+        }
+        let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let mut ranked: Vec<(u8, i64, u64, usize, Arc<HdhavenAccountSlot>)> = Vec::with_capacity(n);
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let slot = Arc::clone(&self.accounts[idx]);
+            let cd = slot.client.cooldown_remaining_secs().await;
+            let known_pts = *slot.cached_points.lock().await;
+            let (bucket, neg_pts_order) = if cd > 0 {
+                (3u8, 0i64)
+            } else if max_points > 0 {
+                match known_pts {
+                    Some(p) if p >= i64::from(max_points) => (0u8, 0i64),
+                    None => (1u8, 0i64),
+                    Some(p) => (2u8, -p),
+                }
+            } else {
+                (0u8, 0i64)
+            };
+            ranked.push((bucket, neg_pts_order, cd, offset, slot));
+        }
+        ranked.sort_by_key(|(b, pts, cd, off, _)| (*b, *pts, *cd, *off));
+        ranked.into_iter().map(|(_, _, _, _, s)| s).collect()
+    }
+
+    async fn do_read_json_with_meta<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<(T, Option<ApiMeta>)> {
+        let candidates = self.ordered_read_accounts().await;
+        let mut last_err: Option<HexError> = None;
+        let total = candidates.len();
+
+        for (attempt, slot) in candidates.into_iter().enumerate() {
+            match slot
+                .client
+                .do_json_with_meta::<T>(reqwest::Method::GET, path, query, None)
+                .await
+            {
+                Ok(ok) => return Ok(ok),
+                Err(err) => {
+                    let can_failover = should_failover_read(&err) && attempt + 1 < total;
+                    if !can_failover {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| HexError::Upstream {
+            code: 502,
+            message: "栖影账号池无可用账号".into(),
+        }))
     }
 
     pub async fn search_with_providers(
@@ -615,10 +991,8 @@ impl HdhavenSource {
         params.push(("page", "1".to_owned()));
         params.push(("page_size", page_size.to_string()));
 
-        let data: Vec<HdhavenResource> = self
-            .client
-            .do_json(reqwest::Method::GET, "/resources", &params, None)
-            .await?;
+        let (data, _): (Vec<HdhavenResource>, Option<ApiMeta>) =
+            self.do_read_json_with_meta("/resources", &params).await?;
 
         let provider_filter: HashSet<String> = providers
             .iter()
@@ -650,10 +1024,8 @@ impl HdhavenSource {
     pub async fn fetch_detail(&self, external_id: &str, detail_url: &str) -> Result<SourceItem> {
         let slug = resolve_slug(external_id, detail_url)?;
         let path = build_resource_path(&slug, None)?;
-        let res: HdhavenResource = self
-            .client
-            .do_json(reqwest::Method::GET, &path, &[], None)
-            .await?;
+        let (res, _): (HdhavenResource, Option<ApiMeta>) =
+            self.do_read_json_with_meta(&path, &[]).await?;
         let provider = normalize_pan_provider(&res.pan_type);
         Ok(resource_to_source_item(&self.base_url, res, provider))
     }
@@ -668,49 +1040,289 @@ impl HdhavenSource {
         } else {
             0
         };
-        self.unlock_with_max_points(external_id, max_points)
+        self.unlock_with_max_points(external_id, max_points, None)
             .await
-            .map(|(payload, _, _)| payload)
+            .map(|out| out.payload)
     }
 
     async fn unlock_with_max_points(
         &self,
         external_id: &str,
         max_points: i32,
-    ) -> Result<(SourcePayload, Option<i64>, Vec<String>)> {
+        pinned: Option<Arc<HdhavenAccountSlot>>,
+    ) -> Result<HdhavenUnlockOutcome> {
         let slug = resolve_slug(external_id, "")?;
         let path = build_resource_path(&slug, Some("unlock"))?;
-        let body = json!({ "max_points": max_points.max(0) });
-        let unlock: HdhavenUnlockResponse = self
-            .client
-            .do_json(reqwest::Method::POST, &path, &[], Some(&body))
-            .await?;
+        let effective_max = max_points.max(0);
+        let body = json!({ "max_points": effective_max });
 
-        let lines = split_non_empty_lines(&unlock.url);
-        let first = lines.first().cloned().unwrap_or_default();
-        if first.is_empty() {
-            return Err(HexError::Upstream {
-                code: 502,
-                message: "栖影解锁成功但未返回分享地址".into(),
+        let is_pinned = pinned.is_some();
+        let candidates = self.ordered_unlock_accounts(effective_max, pinned).await;
+        let total = candidates.len();
+        let mut last_err: Option<HexError> = None;
+
+        for (attempt, slot) in candidates.into_iter().enumerate() {
+            match slot
+                .client
+                .do_json::<HdhavenUnlockResponse>(reqwest::Method::POST, &path, &[], Some(&body))
+                .await
+            {
+                Ok(unlock) => {
+                    let lines = split_non_empty_lines(&unlock.url);
+                    let first = lines.first().cloned().unwrap_or_default();
+                    if first.is_empty() {
+                        return Err(HexError::Upstream {
+                            code: 502,
+                            message: "栖影解锁成功但未返回分享地址".into(),
+                        });
+                    }
+                    slot.record_points_left(unlock.points_left).await;
+                    let kind = payload_kind_for_url(&first).to_owned();
+                    let magnet = if kind == "magnet" {
+                        first.clone()
+                    } else {
+                        String::new()
+                    };
+                    let payload = SourcePayload {
+                        kind,
+                        magnet,
+                        url: first,
+                        receive_code: unlock.access_code.trim().to_owned(),
+                        already_unlocked: unlock.already_owned,
+                        cost_points: unlock.points_spent.unwrap_or(0).max(0),
+                        ..Default::default()
+                    };
+                    let account_label = slot.display_label().await;
+                    return Ok(HdhavenUnlockOutcome {
+                        payload,
+                        points_left: unlock.points_left,
+                        urls: lines,
+                        account_index: slot.index,
+                        account_label,
+                    });
+                }
+                Err(err) => {
+                    let can_failover =
+                        !is_pinned && should_failover_unlock(&err) && attempt + 1 < total;
+                    if !can_failover {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| HexError::Upstream {
+            code: 502,
+            message: "栖影账号池无可用账号完成解锁".into(),
+        }))
+    }
+
+    async fn fetch_all_accounts_status(&self) -> Vec<AccountStatusSnapshot> {
+        let mut join_set = JoinSet::new();
+        for slot in &self.accounts {
+            let slot = Arc::clone(slot);
+            join_set.spawn(async move {
+                let res = slot
+                    .client
+                    .do_json::<HdhavenMe>(reqwest::Method::GET, "/me", &[], None)
+                    .await;
+                let cooldown = slot.client.cooldown_remaining_secs().await;
+                match res {
+                    Ok(me) => {
+                        slot.record_me(&me).await;
+                        let display_label = slot.display_label().await;
+                        AccountStatusSnapshot {
+                            index: slot.index,
+                            label: slot.label.clone(),
+                            display_label,
+                            is_primary: slot.is_primary,
+                            token_hint: slot.token_hint.clone(),
+                            in_cooldown: cooldown > 0,
+                            cooldown_remaining_sec: cooldown,
+                            me: Ok(me),
+                        }
+                    }
+                    Err(err) => {
+                        let display_label = slot.display_label().await;
+                        AccountStatusSnapshot {
+                            index: slot.index,
+                            label: slot.label.clone(),
+                            display_label,
+                            is_primary: slot.is_primary,
+                            token_hint: slot.token_hint.clone(),
+                            in_cooldown: cooldown > 0,
+                            cooldown_remaining_sec: cooldown,
+                            me: Err(err.to_string()),
+                        }
+                    }
+                }
             });
         }
 
-        let kind = payload_kind_for_url(&first).to_owned();
-        let magnet = if kind == "magnet" {
-            first.clone()
-        } else {
-            String::new()
+        let mut snapshots = Vec::with_capacity(self.accounts.len());
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(snap) = joined {
+                snapshots.push(snap);
+            }
+        }
+        snapshots.sort_by_key(|s| s.index);
+        snapshots
+    }
+
+    async fn batch_checkin(
+        &self,
+        pinned: Option<Arc<HdhavenAccountSlot>>,
+    ) -> Result<SourceActionResponse> {
+        let targets: Vec<Arc<HdhavenAccountSlot>> = match pinned {
+            Some(slot) => vec![slot],
+            None => self.accounts.clone(),
         };
-        let payload = SourcePayload {
-            kind,
-            magnet,
-            url: first,
-            receive_code: unlock.access_code.trim().to_owned(),
-            already_unlocked: unlock.already_owned,
-            cost_points: unlock.points_spent.unwrap_or(0).max(0),
-            ..Default::default()
-        };
-        Ok((payload, unlock.points_left, lines))
+        let is_single_target = targets.len() == 1;
+
+        let mut join_set = JoinSet::new();
+        for slot in targets {
+            join_set.spawn(async move {
+                let res = slot
+                    .client
+                    .do_json::<Value>(reqwest::Method::POST, "/checkin", &[], Some(&json!({})))
+                    .await;
+                let label = slot.display_label().await;
+                match res {
+                    Ok(data) => {
+                        *slot.cached_checkin_today.lock().await = Some(true);
+                        if let Some(pts_left) = extract_points_left_from_checkin(&data) {
+                            *slot.cached_points.lock().await = Some(pts_left);
+                        }
+                        let gained = extract_points_gained_from_checkin(&data);
+                        let already = data
+                            .get("already_checked_in")
+                            .or_else(|| data.get("already_signed"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        CheckinAccountResult {
+                            index: slot.index,
+                            label,
+                            ok: true,
+                            already_checked_in: already,
+                            points_gained: gained,
+                            message: if already {
+                                "今日已签到".into()
+                            } else if gained > 0 {
+                                format!("签到成功，+{gained} 积分")
+                            } else {
+                                "签到成功".into()
+                            },
+                            error: String::new(),
+                            raw: data,
+                        }
+                    }
+                    Err(err) => {
+                        if is_already_checked_in_error(&err) {
+                            *slot.cached_checkin_today.lock().await = Some(true);
+                            CheckinAccountResult {
+                                index: slot.index,
+                                label,
+                                ok: true,
+                                already_checked_in: true,
+                                points_gained: 0,
+                                message: "今日已签到".into(),
+                                error: String::new(),
+                                raw: json!({ "already_checked_in": true }),
+                            }
+                        } else {
+                            CheckinAccountResult {
+                                index: slot.index,
+                                label,
+                                ok: false,
+                                already_checked_in: false,
+                                points_gained: 0,
+                                message: String::new(),
+                                error: err.to_string(),
+                                raw: Value::Null,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+        results.sort_by_key(|r| r.index);
+
+        let account_count = results.len();
+        let newly_checked = results
+            .iter()
+            .filter(|r| r.ok && !r.already_checked_in)
+            .count();
+        let already_count = results
+            .iter()
+            .filter(|r| r.ok && r.already_checked_in)
+            .count();
+        let failed_count = results.iter().filter(|r| !r.ok).count();
+        let total_points_gained: i64 = results.iter().map(|r| r.points_gained).sum();
+
+        if is_single_target && let Some(first) = results.first() {
+            if !first.ok {
+                return Err(HexError::Upstream {
+                    code: 502,
+                    message: first.error.clone(),
+                });
+            }
+            let mut data = if first.raw.is_object() {
+                first.raw.clone()
+            } else {
+                json!({ "result": first.raw })
+            };
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("account_index".into(), json!(first.index));
+                obj.insert("account_label".into(), json!(first.label));
+                obj.insert("already_checked_in".into(), json!(first.already_checked_in));
+                obj.insert("points_gained".into(), json!(first.points_gained));
+                obj.insert("results".into(), json!([first.to_json()]));
+            }
+            let msg = if first.already_checked_in {
+                format!("{} 今日已签到", first.label)
+            } else if first.points_gained > 0 {
+                format!("{} 签到成功（+{} 积分）", first.label, first.points_gained)
+            } else {
+                format!("{} 每日签到完成", first.label)
+            };
+            return Ok(SourceActionResponse {
+                ok: true,
+                message: msg,
+                data,
+            });
+        }
+
+        let any_ok = newly_checked + already_count > 0;
+        let mut msg = format!(
+            "批量签到完成（共 {account_count} 个账号）：新签 {newly_checked}、已签 {already_count}"
+        );
+        if failed_count > 0 {
+            msg.push_str(&format!("、失败 {failed_count}"));
+        }
+        if total_points_gained > 0 {
+            msg.push_str(&format!("，共 +{total_points_gained} 积分"));
+        }
+
+        Ok(SourceActionResponse {
+            ok: any_ok,
+            message: msg,
+            data: json!({
+                "account_count": account_count,
+                "newly_checked_count": newly_checked,
+                "already_checked_in_count": already_count,
+                "failed_count": failed_count,
+                "total_points_gained": total_points_gained,
+                "results": results.iter().map(CheckinAccountResult::to_json).collect::<Vec<_>>(),
+            }),
+        })
     }
 
     pub async fn execute_action(
@@ -720,51 +1332,154 @@ impl HdhavenSource {
     ) -> Result<SourceActionResponse> {
         match action.trim().to_ascii_lowercase().as_str() {
             "account_info" | "account_status" => {
-                let me: HdhavenMe = self
-                    .client
-                    .do_json(reqwest::Method::GET, "/me", &[], None)
-                    .await?;
+                let snapshots = self.fetch_all_accounts_status().await;
                 let using_borrowed_app = self.app_key == HDHAVEN_BORROWED_APP_KEY;
-                Ok(SourceActionResponse {
-                    ok: true,
-                    message: format!(
+                let account_count = snapshots.len();
+                let available_count = snapshots.iter().filter(|s| s.me.is_ok()).count();
+
+                if available_count == 0 {
+                    let first_err = snapshots
+                        .first()
+                        .and_then(|s| s.me.as_ref().err())
+                        .cloned()
+                        .unwrap_or_else(|| "所有栖影账号均不可用".to_owned());
+                    return Err(HexError::Auth(first_err));
+                }
+
+                let healthy_count = snapshots
+                    .iter()
+                    .filter(|s| s.me.is_ok() && !s.in_cooldown)
+                    .count();
+                let checked_in_count = snapshots
+                    .iter()
+                    .filter(|s| s.me.as_ref().is_ok_and(|m| m.checkin_today))
+                    .count();
+                let total_points: i64 = snapshots
+                    .iter()
+                    .filter_map(|s| s.me.as_ref().ok().map(|m| m.points))
+                    .sum();
+
+                let mut has_unlimited_quota = false;
+                let mut sum_daily_limit: i64 = 0;
+                let mut saw_daily_limit = false;
+                let mut accounts_json = Vec::with_capacity(account_count);
+
+                for snap in &snapshots {
+                    match &snap.me {
+                        Ok(me) => {
+                            let (limit_opt, unlimited) = extract_daily_limit(me);
+                            if unlimited {
+                                has_unlimited_quota = true;
+                            } else if let Some(lim) = limit_opt {
+                                sum_daily_limit += lim;
+                                saw_daily_limit = true;
+                            }
+                            accounts_json.push(json!({
+                                "index": snap.index,
+                                "label": snap.label,
+                                "display_label": snap.display_label,
+                                "is_primary": snap.is_primary,
+                                "token_hint": snap.token_hint,
+                                "ok": true,
+                                "error": "",
+                                "in_cooldown": snap.in_cooldown,
+                                "cooldown_remaining_sec": snap.cooldown_remaining_sec,
+                                "user_number": me.user_number,
+                                "nickname": me.nickname,
+                                "points": me.points,
+                                "is_member": me.is_member,
+                                "checkin_today": me.checkin_today,
+                                "daily_quota": me.daily_quota,
+                                "daily_limit": limit_opt,
+                                "unlimited_quota": unlimited,
+                                "level": me.level,
+                                "level_name": me.level_name,
+                                "member_type": me.member_type,
+                                "member_expires_at": me.member_expires_at,
+                            }));
+                        }
+                        Err(err_msg) => {
+                            accounts_json.push(json!({
+                                "index": snap.index,
+                                "label": snap.label,
+                                "display_label": snap.display_label,
+                                "is_primary": snap.is_primary,
+                                "token_hint": snap.token_hint,
+                                "ok": false,
+                                "error": err_msg,
+                                "in_cooldown": snap.in_cooldown,
+                                "cooldown_remaining_sec": snap.cooldown_remaining_sec,
+                            }));
+                        }
+                    }
+                }
+
+                let primary_me = snapshots
+                    .iter()
+                    .find_map(|s| s.me.as_ref().ok())
+                    .expect("available_count > 0 guarantees at least one Ok");
+                let total_daily_limit_val = if has_unlimited_quota {
+                    json!(-1)
+                } else if saw_daily_limit {
+                    json!(sum_daily_limit)
+                } else {
+                    Value::Null
+                };
+
+                let message = if account_count <= 1 {
+                    format!(
                         "用户 #{} {}，积分 {}，今日签到：{}",
-                        me.user_number,
-                        me.nickname,
-                        me.points,
-                        if me.checkin_today {
+                        primary_me.user_number,
+                        primary_me.nickname,
+                        primary_me.points,
+                        if primary_me.checkin_today {
                             "已签到"
                         } else {
                             "未签到"
                         }
-                    ),
+                    )
+                } else {
+                    format!(
+                        "共 {account_count} 个账号（可用 {available_count}/{account_count}），总积分 {total_points}，今日已签 {checked_in_count}/{available_count}"
+                    )
+                };
+
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message,
                     data: json!({
-                        "user_number": me.user_number,
-                        "nickname": me.nickname,
-                        "points": me.points,
-                        "is_member": me.is_member,
-                        "checkin_today": me.checkin_today,
-                        "daily_quota": me.daily_quota,
-                        "level": me.level,
-                        "level_name": me.level_name,
-                        "member_type": me.member_type,
-                        "member_expires_at": me.member_expires_at,
+                        "user_number": primary_me.user_number,
+                        "nickname": primary_me.nickname,
+                        "points": primary_me.points,
+                        "is_member": primary_me.is_member,
+                        "checkin_today": primary_me.checkin_today,
+                        "daily_quota": primary_me.daily_quota,
+                        "level": primary_me.level,
+                        "level_name": primary_me.level_name,
+                        "member_type": primary_me.member_type,
+                        "member_expires_at": primary_me.member_expires_at,
                         "max_unlock_points": self.max_unlock_points,
                         "using_borrowed_app": using_borrowed_app,
                         "base_url": self.base_url,
+                        "account_count": account_count,
+                        "available_account_count": available_count,
+                        "healthy_account_count": healthy_count,
+                        "checked_in_count": checked_in_count,
+                        "total_points": total_points,
+                        "has_unlimited_quota": has_unlimited_quota,
+                        "total_daily_limit": total_daily_limit_val,
+                        "extra_accounts_count": self.extra_accounts_count,
+                        "accounts": accounts_json,
                     }),
                 })
             }
             "checkin" | "daily_signin" => {
-                let data: Value = self
-                    .client
-                    .do_json(reqwest::Method::POST, "/checkin", &[], Some(&json!({})))
+                let acc_idx = param_u64(params, &["account_index"]).map(|n| n as usize);
+                let acc_lbl = param_str(params, &["account_label"]);
+                let pinned = self
+                    .resolve_pinned_account(acc_idx, acc_lbl.as_deref())
                     .await?;
-                Ok(SourceActionResponse {
-                    ok: true,
-                    message: "栖影每日签到完成".into(),
-                    data,
-                })
+                self.batch_checkin(pinned).await
             }
             "search_resources" | "list_resources" => {
                 let page = param_u64(params, &["page"]).unwrap_or(1).max(1);
@@ -815,8 +1530,7 @@ impl HdhavenSource {
                 query_params.push(("page_size", page_size.to_string()));
 
                 let (resources, meta): (Vec<HdhavenResource>, Option<ApiMeta>) = self
-                    .client
-                    .do_json_with_meta(reqwest::Method::GET, "/resources", &query_params, None)
+                    .do_read_json_with_meta("/resources", &query_params)
                     .await?;
 
                 let mut items = Vec::with_capacity(resources.len());
@@ -879,10 +1593,8 @@ impl HdhavenSource {
                     return Err(HexError::InvalidInput("请提供资源 slug".into()));
                 }
                 let path = build_resource_path(&slug, None)?;
-                let res: HdhavenResource = self
-                    .client
-                    .do_json(reqwest::Method::GET, &path, &[], None)
-                    .await?;
+                let (res, _): (HdhavenResource, Option<ApiMeta>) =
+                    self.do_read_json_with_meta(&path, &[]).await?;
                 let provider = normalize_pan_provider(&res.pan_type);
                 let ui_res = resource_to_ui_json(&self.base_url, &res, &provider);
                 Ok(SourceActionResponse {
@@ -910,24 +1622,42 @@ impl HdhavenSource {
                     })
                     .map(|n| n.clamp(0, i32::MAX as i64) as i32)
                     .unwrap_or(self.max_unlock_points);
-                let (payload, points_left, urls) =
-                    self.unlock_with_max_points(slug, max_points).await?;
+                let acc_idx = param_u64(params, &["account_index"]).map(|n| n as usize);
+                let acc_lbl = param_str(params, &["account_label"]);
+                let pinned = self
+                    .resolve_pinned_account(acc_idx, acc_lbl.as_deref())
+                    .await?;
+                let outcome = self
+                    .unlock_with_max_points(slug, max_points, pinned)
+                    .await?;
+                let msg = if self.accounts.len() > 1 {
+                    if outcome.payload.already_unlocked {
+                        format!(
+                            "资源已解锁（账号：{}），返回已有分享链接",
+                            outcome.account_label
+                        )
+                    } else {
+                        format!("资源解锁成功（账号：{}）", outcome.account_label)
+                    }
+                } else if outcome.payload.already_unlocked {
+                    "资源已解锁，返回已有分享链接".into()
+                } else {
+                    "资源解锁成功".into()
+                };
                 Ok(SourceActionResponse {
                     ok: true,
-                    message: if payload.already_unlocked {
-                        "资源已解锁，返回已有分享链接".into()
-                    } else {
-                        "资源解锁成功".into()
-                    },
+                    message: msg,
                     data: json!({
                         "slug": slug,
-                        "url": payload.url,
-                        "urls": urls,
-                        "receive_code": payload.receive_code,
-                        "kind": payload.kind,
-                        "already_unlocked": payload.already_unlocked,
-                        "cost_points": payload.cost_points,
-                        "points_left": points_left,
+                        "url": outcome.payload.url,
+                        "urls": outcome.urls,
+                        "receive_code": outcome.payload.receive_code,
+                        "kind": outcome.payload.kind,
+                        "already_unlocked": outcome.payload.already_unlocked,
+                        "cost_points": outcome.payload.cost_points,
+                        "points_left": outcome.points_left,
+                        "account_index": outcome.account_index,
+                        "account_label": outcome.account_label,
                     }),
                 })
             }
@@ -966,6 +1696,161 @@ impl HdhavenSource {
     }
 }
 
+struct HdhavenUnlockOutcome {
+    payload: SourcePayload,
+    points_left: Option<i64>,
+    urls: Vec<String>,
+    account_index: usize,
+    account_label: String,
+}
+
+struct AccountStatusSnapshot {
+    index: usize,
+    label: String,
+    display_label: String,
+    is_primary: bool,
+    token_hint: String,
+    in_cooldown: bool,
+    cooldown_remaining_sec: u64,
+    me: std::result::Result<HdhavenMe, String>,
+}
+
+struct CheckinAccountResult {
+    index: usize,
+    label: String,
+    ok: bool,
+    already_checked_in: bool,
+    points_gained: i64,
+    message: String,
+    error: String,
+    raw: Value,
+}
+
+impl CheckinAccountResult {
+    fn to_json(&self) -> Value {
+        json!({
+            "index": self.index,
+            "label": self.label,
+            "ok": self.ok,
+            "already_checked_in": self.already_checked_in,
+            "points_gained": self.points_gained,
+            "message": self.message,
+            "error": self.error,
+        })
+    }
+}
+
+fn should_failover_read(err: &HexError) -> bool {
+    matches!(
+        err,
+        HexError::RateLimited(_)
+            | HexError::Auth(_)
+            | HexError::RiskBlocked(_)
+            | HexError::Network(_)
+    )
+}
+
+fn should_failover_unlock(err: &HexError) -> bool {
+    match err {
+        HexError::RateLimited(_)
+        | HexError::Auth(_)
+        | HexError::RiskBlocked(_)
+        | HexError::Network(_) => true,
+        HexError::Upstream { message, .. } => {
+            let upper = message.to_ascii_uppercase();
+            if upper.contains("PRICE_EXCEEDS_LIMIT") {
+                return false;
+            }
+            upper.contains("INSUFFICIENT_POINTS")
+                || upper.contains("NOT_ENOUGH_POINTS")
+                || upper.contains("POINTS_NOT_ENOUGH")
+                || upper.contains("QUOTA_EXCEEDED")
+                || upper.contains("DAILY_LIMIT")
+                || upper.contains("RATE_LIMIT")
+                || message.contains("积分不足")
+                || message.contains("额度已用完")
+                || message.contains("次数已用完")
+        }
+        _ => false,
+    }
+}
+
+fn is_already_checked_in_error(err: &HexError) -> bool {
+    let msg = err.to_string();
+    let upper = msg.to_ascii_uppercase();
+    upper.contains("ALREADY_CHECKED_IN")
+        || upper.contains("ALREADY_SIGNED")
+        || msg.contains("今日已签到")
+        || msg.contains("已经签到")
+        || msg.contains("已签到")
+        || msg.contains("重复签到")
+}
+
+fn extract_daily_limit(me: &HdhavenMe) -> (Option<i64>, bool) {
+    let check_val = |v: &Value| -> (Option<i64>, bool) {
+        if let Some(n) = v.as_i64() {
+            return if n < 0 {
+                (None, true)
+            } else {
+                (Some(n), false)
+            };
+        }
+        if let Some(obj) = v.as_object() {
+            if obj
+                .get("unlimited")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return (None, true);
+            }
+            for k in ["limit", "daily_limit", "api_daily_limit", "total"] {
+                if let Some(n) = obj.get(k).and_then(Value::as_i64) {
+                    return if n < 0 {
+                        (None, true)
+                    } else {
+                        (Some(n), false)
+                    };
+                }
+            }
+        }
+        (None, false)
+    };
+
+    if let Some(ref q) = me.daily_quota {
+        let res = check_val(q);
+        if res.0.is_some() || res.1 {
+            return res;
+        }
+    }
+    if let Some(ref lv) = me.level {
+        let res = check_val(lv);
+        if res.0.is_some() || res.1 {
+            return res;
+        }
+    }
+    (None, false)
+}
+
+fn extract_points_gained_from_checkin(v: &Value) -> i64 {
+    for k in ["points_gained", "reward_points", "earned", "points"] {
+        if let Some(n) = v.get(k).and_then(Value::as_i64)
+            && n > 0
+        {
+            return n;
+        }
+    }
+    0
+}
+
+fn extract_points_left_from_checkin(v: &Value) -> Option<i64> {
+    for k in ["points_left", "total_points", "balance"] {
+        if let Some(n) = v.get(k).and_then(Value::as_i64) {
+            return Some(n);
+        }
+    }
+    None
+}
+
 #[async_trait]
 impl ResourceSource for HdhavenSource {
     fn id(&self) -> &str {
@@ -991,54 +1876,117 @@ impl ResourceSource for HdhavenSource {
 
     async fn diagnose(&self) -> Result<SourceDiagnoseResult> {
         let start = Instant::now();
+        let snapshots = self.fetch_all_accounts_status().await;
+        let total = snapshots.len();
         let mut checks = Vec::new();
-        match self
-            .client
-            .do_json::<HdhavenMe>(reqwest::Method::GET, "/me", &[], None)
-            .await
+        let mut ok_count = 0usize;
+        let mut total_points = 0i64;
+
+        if total == 1
+            && let Some(snap) = snapshots.first()
         {
-            Ok(me) => {
-                checks.push(DiagnoseCheck {
-                    name: "授权校验 GET /me".into(),
-                    ok: true,
-                    message: "Token 有效".into(),
-                });
-                checks.push(DiagnoseCheck {
-                    name: "账号信息".into(),
-                    ok: true,
-                    message: format!(
-                        "用户 #{} {}，积分 {}",
-                        me.user_number, me.nickname, me.points
-                    ),
-                });
-                checks.push(DiagnoseCheck {
-                    name: "会员与签到".into(),
-                    ok: true,
-                    message: format!("is_member={}，今日签到={}", me.is_member, me.checkin_today),
-                });
-                Ok(SourceDiagnoseResult {
-                    ok: true,
-                    latency_ms: start.elapsed().as_millis() as i64,
-                    message: "栖影连接正常".into(),
-                    sample_count: 1,
-                    checks,
-                })
-            }
-            Err(err) => {
-                checks.push(DiagnoseCheck {
-                    name: "授权校验 GET /me".into(),
-                    ok: false,
-                    message: err.to_string(),
-                });
-                Ok(SourceDiagnoseResult {
-                    ok: false,
-                    latency_ms: start.elapsed().as_millis() as i64,
-                    message: format!("栖影授权校验失败: {err}"),
-                    sample_count: 0,
-                    checks,
-                })
+            match &snap.me {
+                Ok(me) => {
+                    checks.push(DiagnoseCheck {
+                        name: "授权校验 GET /me".into(),
+                        ok: true,
+                        message: "Token 有效".into(),
+                    });
+                    checks.push(DiagnoseCheck {
+                        name: "账号信息".into(),
+                        ok: true,
+                        message: format!(
+                            "用户 #{} {}，积分 {}",
+                            me.user_number, me.nickname, me.points
+                        ),
+                    });
+                    checks.push(DiagnoseCheck {
+                        name: "会员与签到".into(),
+                        ok: true,
+                        message: format!(
+                            "is_member={}，今日签到={}",
+                            me.is_member, me.checkin_today
+                        ),
+                    });
+                    return Ok(SourceDiagnoseResult {
+                        ok: true,
+                        latency_ms: start.elapsed().as_millis() as i64,
+                        message: "栖影连接正常".into(),
+                        sample_count: 1,
+                        checks,
+                    });
+                }
+                Err(err) => {
+                    checks.push(DiagnoseCheck {
+                        name: "授权校验 GET /me".into(),
+                        ok: false,
+                        message: err.clone(),
+                    });
+                    return Ok(SourceDiagnoseResult {
+                        ok: false,
+                        latency_ms: start.elapsed().as_millis() as i64,
+                        message: format!("栖影授权校验失败: {err}"),
+                        sample_count: 0,
+                        checks,
+                    });
+                }
             }
         }
+
+        for snap in &snapshots {
+            match &snap.me {
+                Ok(me) => {
+                    ok_count += 1;
+                    total_points += me.points;
+                    checks.push(DiagnoseCheck {
+                        name: format!("账号 #{} ({})", snap.index + 1, snap.display_label),
+                        ok: true,
+                        message: format!(
+                            "用户 #{} {}，积分 {}，会员={}，今日签到={}{}",
+                            me.user_number,
+                            me.nickname,
+                            me.points,
+                            me.is_member,
+                            me.checkin_today,
+                            if snap.in_cooldown {
+                                format!("（冷却中 {}s）", snap.cooldown_remaining_sec)
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    });
+                }
+                Err(err) => {
+                    checks.push(DiagnoseCheck {
+                        name: format!("账号 #{} ({})", snap.index + 1, snap.label),
+                        ok: false,
+                        message: err.clone(),
+                    });
+                }
+            }
+        }
+
+        checks.push(DiagnoseCheck {
+            name: "多账号池汇总".into(),
+            ok: ok_count > 0,
+            message: format!("可用账号 {ok_count}/{total}，总积分 {total_points}"),
+        });
+
+        let message = if ok_count == total {
+            format!("栖影多账号池全部正常（{ok_count}/{total} 可用，总积分 {total_points}）")
+        } else if ok_count > 0 {
+            format!("栖影多账号池部分可用（{ok_count}/{total} 可用，总积分 {total_points}）")
+        } else {
+            format!("栖影多账号池全部不可用（0/{total}）")
+        };
+
+        Ok(SourceDiagnoseResult {
+            ok: ok_count > 0,
+            latency_ms: start.elapsed().as_millis() as i64,
+            message,
+            sample_count: ok_count,
+            checks,
+        })
     }
 }
 
@@ -1179,19 +2127,51 @@ pub async fn exchange_oauth_code_action(params: &Value) -> Result<SourceActionRe
     )
     .await?;
 
+    let mut nickname = String::new();
+    let mut user_number = tok.user_number;
+    if let Ok(mut client) = HdhavenClient::new(
+        &base_url,
+        &app_key,
+        &tok.access_token,
+        proxy_url,
+        insecure_tls,
+        timeout_sec.min(15),
+    ) {
+        client.min_gap = Duration::ZERO;
+        if let Ok(me) = client
+            .do_json::<HdhavenMe>(reqwest::Method::GET, "/me", &[], None)
+            .await
+        {
+            let trimmed = me.nickname.trim();
+            if !trimmed.is_empty() {
+                nickname = trimmed.to_owned();
+            }
+            if me.user_number > 0 {
+                user_number = me.user_number;
+            }
+        }
+    }
+
+    let account_label = if !nickname.is_empty() && user_number > 0 {
+        format!("{nickname}(#{user_number})")
+    } else if !nickname.is_empty() {
+        nickname.clone()
+    } else if user_number > 0 {
+        format!("用户#{user_number}")
+    } else {
+        "栖影账号".to_owned()
+    };
+    let pool_entry_line = format!("{account_label}:{}", tok.access_token);
+
     let has_unlock = tok
         .scope
         .split_whitespace()
         .any(|s| s == "resources:unlock");
     let message = if has_unlock {
-        format!(
-            "栖影授权成功（用户 #{}），请将 access_token 填入实例配置并保存。",
-            tok.user_number
-        )
+        format!("栖影授权成功（{account_label}），可作为主 Token 使用或追加到多账号池。")
     } else {
         format!(
-            "栖影授权成功（用户 #{}），但当前权限不含 resources:unlock（无法解锁分享链接），建议重新授权并在授权页手动勾选「解锁资源」。",
-            tok.user_number
+            "栖影授权成功（{account_label}），但当前权限不含 resources:unlock（无法解锁分享链接），建议重新授权并在授权页手动勾选「解锁资源」。"
         )
     };
 
@@ -1202,7 +2182,10 @@ pub async fn exchange_oauth_code_action(params: &Value) -> Result<SourceActionRe
             "access_token": tok.access_token,
             "token_type": tok.token_type,
             "scope": tok.scope,
-            "user_number": tok.user_number,
+            "user_number": user_number,
+            "nickname": nickname,
+            "account_label": account_label,
+            "pool_entry_line": pool_entry_line,
             "has_unlock_scope": has_unlock,
         }),
     })
@@ -2347,6 +3330,8 @@ mod tests {
             app_key: "hda_test".into(),
             use_borrowed_app: true,
             access_token: "hdt_test".into(),
+            oauth_account_label: String::new(),
+            accounts_raw: String::new(),
             max_unlock_points,
             proxy_url: Some("direct".into()),
             insecure_tls: false,
@@ -2529,6 +3514,8 @@ mod tests {
             app_key: String::new(),
             use_borrowed_app: false,
             access_token: "hdt_user".into(),
+            oauth_account_label: String::new(),
+            accounts_raw: String::new(),
             max_unlock_points: 0,
             proxy_url: None,
             insecure_tls: false,
@@ -2835,5 +3822,357 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(store.poll_flow(&sid3)["status"], "failed");
         assert_eq!(store.poll_flow("hdh_nonexistent")["status"], "expired");
+    }
+
+    #[test]
+    fn parse_hdhaven_accounts_supports_multiline_labels_dedup_and_accounts_only() {
+        let raw = r#"
+            # 注释行应忽略
+            // 另一种注释
+            hdt_primary_tok
+            小号A:hdt_acc_a
+            小号B=hdt_acc_b
+            小号C|Bearer hdt_acc_c
+            pdz(#222):hdt_acc_d
+            hdt_acc_e
+            重复A:hdt_acc_a
+        "#;
+        let (entries, extra_count) = parse_hdhaven_accounts("hdt_primary_tok", "主号(#1)", raw);
+        assert_eq!(extra_count, 7);
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].label, "主号(#1)");
+        assert!(entries[0].is_primary);
+        assert_eq!(entries[0].access_token, "hdt_primary_tok");
+        assert_eq!(entries[1].label, "小号A");
+        assert_eq!(entries[1].access_token, "hdt_acc_a");
+        assert!(!entries[1].is_primary);
+        assert_eq!(entries[2].label, "小号B");
+        assert_eq!(entries[2].access_token, "hdt_acc_b");
+        assert_eq!(entries[3].label, "小号C");
+        assert_eq!(entries[3].access_token, "hdt_acc_c");
+        assert_eq!(entries[4].label, "pdz(#222)");
+        assert_eq!(entries[4].access_token, "hdt_acc_d");
+        assert_eq!(entries[5].label, "账号 #6");
+        assert_eq!(entries[5].access_token, "hdt_acc_e");
+
+        // 仅配置 accounts（access_token 留空）也能正常构建 HdhavenSource
+        let src = HdhavenSource::from_config(HdhavenConfig {
+            id: "pool-only".into(),
+            base_url: HDHAVEN_DEFAULT_BASE_URL.into(),
+            client_id: String::new(),
+            app_key: String::new(),
+            use_borrowed_app: true,
+            access_token: String::new(),
+            oauth_account_label: String::new(),
+            accounts_raw: "A:hdt_tok_1\nB:hdt_tok_2".into(),
+            max_unlock_points: 5,
+            proxy_url: None,
+            insecure_tls: false,
+            timeout_sec: 10,
+        })
+        .unwrap();
+        assert_eq!(src.account_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn multi_account_pool_aggregates_info_batch_checkin_and_failovers_search_and_unlock() {
+        let search_tokens = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+        let unlock_tokens = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+        let checkin_tokens = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+
+        let app = Router::new()
+            .route(
+                "/api/openapi/v1/me",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    match auth {
+                        "Bearer hdt_acc1" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "success": true,
+                                "data": {
+                                    "user_number": 1001,
+                                    "nickname": "大号",
+                                    "points": 10,
+                                    "is_member": false,
+                                    "checkin_today": true,
+                                    "level": { "level": 1, "name": "初来乍到", "api_daily_limit": 200 }
+                                }
+                            })),
+                        ),
+                        "Bearer hdt_acc2" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "success": true,
+                                "data": {
+                                    "user_number": 1002,
+                                    "nickname": "小号富豪",
+                                    "points": 150,
+                                    "is_member": true,
+                                    "checkin_today": false,
+                                    "level": { "level": 3, "name": "资深影迷", "api_daily_limit": 500 }
+                                }
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "code": "INVALID_TOKEN",
+                                "message": "Token 已失效"
+                            })),
+                        ),
+                    }
+                }),
+            )
+            .route(
+                "/api/openapi/v1/checkin",
+                post(
+                    |State(( _, _, ck_log )): State<(
+                        Arc<AsyncMutex<Vec<String>>>,
+                        Arc<AsyncMutex<Vec<String>>>,
+                        Arc<AsyncMutex<Vec<String>>>,
+                    )>,
+                     headers: HeaderMap| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        ck_log.lock().await.push(auth.clone());
+                        match auth.as_str() {
+                            "Bearer hdt_acc1" => (
+                                StatusCode::CONFLICT,
+                                Json(json!({
+                                    "code": "ALREADY_CHECKED_IN",
+                                    "message": "今日已签到"
+                                })),
+                            ),
+                            "Bearer hdt_acc2" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "success": true,
+                                    "data": { "points_gained": 15, "points_left": 165 }
+                                })),
+                            ),
+                            _ => (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "code": "INVALID_TOKEN", "message": "Token 失效" })),
+                            ),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/openapi/v1/resources",
+                get(
+                    |State((s_log, _, _)): State<(
+                        Arc<AsyncMutex<Vec<String>>>,
+                        Arc<AsyncMutex<Vec<String>>>,
+                        Arc<AsyncMutex<Vec<String>>>,
+                    )>,
+                     headers: HeaderMap| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        s_log.lock().await.push(auth.clone());
+                        if auth == "Bearer hdt_acc1" {
+                            return (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                Json(json!({
+                                    "code": "RATE_LIMITED",
+                                    "message": "请求频繁",
+                                    "retry_after": 60
+                                })),
+                            );
+                        }
+                        if auth == "Bearer hdt_acc3_bad" {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "code": "INVALID_TOKEN", "message": "Token 失效" })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "success": true,
+                                "data": [{
+                                    "slug": "pool-movie",
+                                    "tmdb_id": 100,
+                                    "media_type": "movie",
+                                    "media_title": "号池测试片",
+                                    "pan_type": "115",
+                                    "unlock_points": 20,
+                                    "is_unlocked": false
+                                }]
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/api/openapi/v1/resources/pool-movie/unlock",
+                post(
+                    |State((_, u_log, _)): State<(
+                        Arc<AsyncMutex<Vec<String>>>,
+                        Arc<AsyncMutex<Vec<String>>>,
+                        Arc<AsyncMutex<Vec<String>>>,
+                    )>,
+                     headers: HeaderMap| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        u_log.lock().await.push(auth.clone());
+                        match auth.as_str() {
+                            "Bearer hdt_acc1" => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "code": "INSUFFICIENT_POINTS",
+                                    "message": "积分不足"
+                                })),
+                            ),
+                            "Bearer hdt_acc2" => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "success": true,
+                                    "data": {
+                                        "url": "https://115cdn.com/s/SWpoolOK",
+                                        "access_code": "p999",
+                                        "already_owned": false,
+                                        "points_spent": 20,
+                                        "points_left": 145
+                                    }
+                                })),
+                            ),
+                            _ => (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "code": "INVALID_TOKEN", "message": "Token 失效" })),
+                            ),
+                        }
+                    },
+                ),
+            )
+            .with_state((
+                Arc::clone(&search_tokens),
+                Arc::clone(&unlock_tokens),
+                Arc::clone(&checkin_tokens),
+            ));
+
+        let base_url = spawn_mock_server(app).await;
+        let src = HdhavenSource::from_config(HdhavenConfig {
+            id: "hdhaven-pool".into(),
+            base_url,
+            client_id: "cid".into(),
+            app_key: "hda_pool".into(),
+            use_borrowed_app: false,
+            access_token: "hdt_acc1".into(),
+            oauth_account_label: "大号".into(),
+            accounts_raw: "小号富豪:hdt_acc2\n失效号:hdt_acc3_bad".into(),
+            max_unlock_points: 30,
+            proxy_url: Some("direct".into()),
+            insecure_tls: false,
+            timeout_sec: 10,
+        })
+        .unwrap()
+        .with_min_gap(Duration::ZERO);
+
+        assert_eq!(src.account_count(), 3);
+
+        // 1. 并发查询账号状态：部分账号失效不拖垮整体，正确汇总积分与日额度
+        let info = src
+            .execute_action("account_info", &json!({}))
+            .await
+            .unwrap();
+        assert!(info.ok);
+        assert_eq!(info.data["account_count"], 3);
+        assert_eq!(info.data["available_account_count"], 2);
+        assert_eq!(info.data["checked_in_count"], 1);
+        assert_eq!(info.data["total_points"], 160);
+        assert_eq!(info.data["total_daily_limit"], 700);
+        assert_eq!(info.data["extra_accounts_count"], 2);
+        let accs = info.data["accounts"].as_array().unwrap();
+        assert_eq!(accs.len(), 3);
+        assert_eq!(accs[0]["ok"], true);
+        assert_eq!(accs[1]["ok"], true);
+        assert_eq!(accs[2]["ok"], false);
+
+        // 2. 批量签到：已签到算成功(already_checked_in)，新签累计积分，坏号单独记失败
+        let ck = src.execute_action("checkin", &json!({})).await.unwrap();
+        assert!(ck.ok);
+        assert_eq!(ck.data["account_count"], 3);
+        assert_eq!(ck.data["newly_checked_count"], 1);
+        assert_eq!(ck.data["already_checked_in_count"], 1);
+        assert_eq!(ck.data["failed_count"], 1);
+        assert_eq!(ck.data["total_points_gained"], 15);
+        assert_eq!(checkin_tokens.lock().await.len(), 3);
+
+        // 3. 指定账号解锁：显式指定 acc1 时不会偷偷切换到 acc2（直接暴露 acc1 积分不足）
+        let pinned_err = src
+            .execute_action(
+                "unlock_resource",
+                &json!({ "slug": "pool-movie", "max_points": 20, "account_index": 0 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            pinned_err.to_string().contains("INSUFFICIENT_POINTS"),
+            "unexpected pinned err: {pinned_err}"
+        );
+
+        // 4. 检索自动故障转移：acc1 遇 429 冷却后自动切到 acc2 成功返回
+        let search = src
+            .search_with_providers(&SearchQuery::default(), &[], Some(10))
+            .await
+            .unwrap();
+        assert_eq!(search.items.len(), 1);
+        assert_eq!(search.items[0].external_id, "pool-movie");
+        assert!(
+            search_tokens
+                .lock()
+                .await
+                .contains(&"Bearer hdt_acc2".into())
+        );
+
+        // 5. 自动解锁：按缓存积分/冷却状态优先选 acc2 解锁成功并返回执行账号
+        let unlocked = src
+            .execute_action(
+                "unlock_resource",
+                &json!({ "slug": "pool-movie", "max_points": 20 }),
+            )
+            .await
+            .unwrap();
+        assert!(unlocked.ok);
+        assert_eq!(unlocked.data["url"], "https://115cdn.com/s/SWpoolOK");
+        assert_eq!(unlocked.data["account_index"], 1);
+        assert_eq!(unlocked.data["account_label"], "小号富豪");
+        assert_eq!(unlocked.data["points_left"], 145);
+
+        // 6. acc1 处于 60s 冷却期时，状态查询与诊断应快速返回而不阻塞等待冷却结束
+        let cool_start = Instant::now();
+        let info_cool = src
+            .execute_action("account_info", &json!({}))
+            .await
+            .unwrap();
+        assert!(cool_start.elapsed() < Duration::from_secs(5));
+        assert_eq!(info_cool.data["accounts"][0]["in_cooldown"], true);
+        assert!(
+            info_cool.data["accounts"][0]["cooldown_remaining_sec"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        assert_eq!(info_cool.data["available_account_count"], 1);
+
+        let diag = src.diagnose().await.unwrap();
+        assert!(cool_start.elapsed() < Duration::from_secs(5));
+        assert!(diag.ok);
+        assert_eq!(diag.sample_count, 1);
+        assert_eq!(diag.checks.len(), 4);
     }
 }

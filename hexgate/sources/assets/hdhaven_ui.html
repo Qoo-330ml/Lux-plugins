@@ -89,6 +89,15 @@
     border-radius: 10px; border: 1px solid var(--border);
     background: var(--muted);
   }
+  .acc-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+  }
+  .acc-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); font-size: 11px;
+  }
   .tabs { margin-top: 10px; display: flex; gap: 8px; }
   .tab {
     height: 30px; padding: 0 12px; border-radius: 8px;
@@ -359,7 +368,9 @@
     account: null,
     accLoading: false,
     accError: "",
+    accountsExpanded: false,
     checkinBusy: false,
+    singleCheckinBusyIdx: -1,
     storages: [],
     storageId: "",
     existingSubKeys: new Set(),
@@ -382,7 +393,8 @@
     detailLoading: false,
     busySlugKey: "",
     subBusySlug: "",
-    unlockedMap: {}, // slug -> { url, urls, receiveCode, costPoints }
+    selectedUnlockAccount: "", // "" = auto pool selection, or String(index)
+    unlockedMap: {}, // slug -> { url, urls, receiveCode, costPoints, accountLabel, accountIndex }
     doneMessages: {}, // slug -> string
     pendingUnlock: null,
     // OAuth helper
@@ -396,6 +408,8 @@
     oauthExchangeBusy: false,
     oauthTokenResult: null,
     oauthTokenReveal: false,
+    oauthCustomAlias: "",
+    oauthSaveBusy: false,
     oauthError: "",
   };
 
@@ -430,30 +444,73 @@
     }
   }
 
+  function getPoolAccounts() {
+    return state.account && Array.isArray(state.account.accounts) ? state.account.accounts : [];
+  }
+
+  function formatAccountLabel(acc) {
+    if (!acc) return "";
+    if (acc.display_label) return String(acc.display_label);
+    if (acc.nickname && acc.user_number) return acc.nickname + " (#" + acc.user_number + ")";
+    if (acc.label) return String(acc.label);
+    return "账号 #" + (Number(acc.index || 0) + 1);
+  }
+
   function openUnlockDialog(target) {
     if (!unlockDialog || !unlockDialogBody) {
       executeUnlockAndAction(target);
       return;
     }
     state.pendingUnlock = target;
-    const balance = state.account && state.account.points !== undefined ? state.account.points : null;
+    const pool = getPoolAccounts();
+    const isMulti = pool.length > 1;
+    const pinnedIdx = target.accountIndex !== "" && target.accountIndex !== undefined
+      ? Number(target.accountIndex)
+      : null;
+    const pinnedAcc = pinnedIdx !== null ? pool.find(x => Number(x.index) === pinnedIdx) : null;
+
+    let insufficient = false;
     let bodyHtml = '<div class="stack" style="gap:6px">';
     bodyHtml += '<div>资源：<strong>' + esc(target.title || target.slug) + '</strong></div>';
     bodyHtml += '<div class="row">';
     bodyHtml += '<span class="badge badge-warning">本次需消耗 ' + esc(target.cost) + ' 积分</span>';
-    if (balance !== null) {
-      bodyHtml += '<span class="badge">当前余额 ' + esc(balance) + ' 积分</span>';
+
+    if (pinnedAcc) {
+      bodyHtml += '<span class="badge badge-blue">指定账号：' + esc(formatAccountLabel(pinnedAcc)) + '</span>';
+      if (pinnedAcc.ok && pinnedAcc.points !== undefined) {
+        bodyHtml += '<span class="badge">该号余额 ' + esc(pinnedAcc.points) + ' 积分</span>';
+        insufficient = Number(pinnedAcc.points) < target.cost;
+      }
+    } else if (isMulti) {
+      const okAccs = pool.filter(x => x.ok);
+      const maxPts = okAccs.reduce((m, x) => Math.max(m, Number(x.points || 0)), 0);
+      const totalPts = state.account && state.account.total_points !== undefined
+        ? Number(state.account.total_points)
+        : okAccs.reduce((s, x) => s + Number(x.points || 0), 0);
+      bodyHtml += '<span class="badge badge-blue">自动选号（单号最高 ' + esc(maxPts) + ' · 总计 ' + esc(totalPts) + ' 积分）</span>';
+      if (okAccs.length > 0 && maxPts < target.cost) {
+        insufficient = true;
+      }
+    } else {
+      const balance = state.account && state.account.points !== undefined ? Number(state.account.points) : null;
+      if (balance !== null) {
+        bodyHtml += '<span class="badge">当前余额 ' + esc(balance) + ' 积分</span>';
+        insufficient = balance < target.cost;
+      }
     }
     bodyHtml += '</div>';
-    if (balance !== null && balance < target.cost) {
-      bodyHtml += '<div class="err-banner" style="margin:4px 0 0">当前积分余额不足以解锁该资源。</div>';
+
+    if (insufficient) {
+      bodyHtml += '<div class="err-banner" style="margin:4px 0 0">'
+        + (pinnedAcc ? "所选账号积分余额不足以解锁该资源，请切换其他账号或选择自动选号。" : "当前没有单个账号积分足以解锁该资源。")
+        + '</div>';
     } else {
       bodyHtml += '<div class="muted">确认后将向栖影发起解锁请求（max_points=' + esc(target.cost) + '），随后自动' + (target.mode === "copy" ? "复制链接" : "提交转存/离线") + '。</div>';
     }
     bodyHtml += '</div>';
     unlockDialogBody.innerHTML = bodyHtml;
     if (unlockDialogConfirm) {
-      unlockDialogConfirm.disabled = balance !== null && balance < target.cost;
+      unlockDialogConfirm.disabled = insufficient;
     }
     if (!unlockDialog.open) {
       unlockDialog.showModal();
@@ -470,6 +527,14 @@
       if (!state.oauthBaseUrl && data && data.base_url) {
         state.oauthBaseUrl = String(data.base_url);
       }
+      // Reset pinned account if out of range after config update
+      const pool = Array.isArray(data && data.accounts) ? data.accounts : [];
+      if (state.selectedUnlockAccount !== "") {
+        const idx = Number(state.selectedUnlockAccount);
+        if (!Number.isFinite(idx) || idx < 0 || idx >= pool.length) {
+          state.selectedUnlockAccount = "";
+        }
+      }
     } catch (err) {
       state.accError = err.message || "获取栖影账号信息失败";
     } finally {
@@ -478,17 +543,28 @@
     }
   }
 
-  async function handleCheckin() {
-    state.checkinBusy = true;
+  async function handleCheckin(accountIndex) {
+    const isSingle = accountIndex !== undefined && accountIndex !== null;
+    if (isSingle) {
+      state.singleCheckinBusyIdx = Number(accountIndex);
+    } else {
+      state.checkinBusy = true;
+    }
     render();
     try {
-      const { message } = await callAction("checkin", {});
-      notify(message || "栖影每日签到完成", "success");
+      const params = isSingle ? { account_index: Number(accountIndex) } : {};
+      const { message, data } = await callAction("checkin", params);
+      const hasFail = Number((data && data.failed_count) || 0) > 0;
+      notify(message || "栖影每日签到完成", hasFail ? "warning" : "success");
       await loadAccount();
     } catch (err) {
       notify(err.message || "签到失败", "error");
     } finally {
-      state.checkinBusy = false;
+      if (isSingle) {
+        state.singleCheckinBusyIdx = -1;
+      } else {
+        state.checkinBusy = false;
+      }
       render();
     }
   }
@@ -583,6 +659,7 @@
       provider: res.provider || "",
       cost,
       mode,
+      accountIndex: state.selectedUnlockAccount,
       specificUrl: specificUrl || "",
       mediaHint: res.tmdb_id > 0 ? {
         tmdb_id: res.tmdb_id,
@@ -605,10 +682,14 @@
     try {
       let cached = state.unlockedMap[target.slug];
       if (!cached) {
-        const { message, data } = await callAction("unlock_resource", {
+        const unlockParams = {
           slug: target.slug,
           max_points: target.cost,
-        });
+        };
+        if (target.accountIndex !== "" && target.accountIndex !== undefined && target.accountIndex !== null) {
+          unlockParams.account_index = Number(target.accountIndex);
+        }
+        const { message, data } = await callAction("unlock_resource", unlockParams);
         const primaryUrl = String(data.url || "");
         const urls = Array.isArray(data.urls) && data.urls.length > 0 ? data.urls : (primaryUrl ? [primaryUrl] : []);
         const receiveCode = String(data.receive_code || "");
@@ -618,6 +699,8 @@
           urls,
           receiveCode,
           costPoints: Number(data.cost_points || 0),
+          accountLabel: String(data.account_label || ""),
+          accountIndex: data.account_index,
         };
         state.unlockedMap[target.slug] = cached;
         if (state.detail && state.detail.slug === target.slug) {
@@ -631,7 +714,22 @@
           }
         }
         if (data.points_left !== null && data.points_left !== undefined && state.account) {
-          state.account.points = Number(data.points_left);
+          const newPts = Number(data.points_left);
+          const pool = getPoolAccounts();
+          if (pool.length > 0 && data.account_index !== undefined && data.account_index !== null) {
+            const matched = pool.find(x => Number(x.index) === Number(data.account_index));
+            if (matched) {
+              matched.points = newPts;
+            }
+            state.account.total_points = pool
+              .filter(x => x.ok)
+              .reduce((sum, x) => sum + Number(x.points || 0), 0);
+            if (Number(data.account_index) === 0) {
+              state.account.points = newPts;
+            }
+          } else {
+            state.account.points = newPts;
+          }
         }
         if (target.mode === "copy") {
           const link = target.specificUrl || cached.url;
@@ -748,11 +846,40 @@
       const { message, data } = await callAction("oauth_exchange_code", params);
       state.oauthTokenResult = data;
       state.oauthTokenReveal = false;
+      state.oauthCustomAlias = String(data.account_label || "");
       notify(message || "换取 hdt_ Token 成功", data.has_unlock_scope ? "success" : "warning");
     } catch (err) {
       state.oauthError = err.message || "换取 Token 失败";
     } finally {
       state.oauthExchangeBusy = false;
+      render();
+    }
+  }
+
+  function buildOAuthPoolLine() {
+    const tok = state.oauthTokenResult;
+    if (!tok || !tok.access_token) return "";
+    const alias = String(state.oauthCustomAlias || tok.account_label || "").trim().replace(/[\r\n]+/g, " ");
+    return alias ? alias + ":" + tok.access_token : String(tok.access_token);
+  }
+
+  async function handleSaveFirstExtraAccount() {
+    const line = buildOAuthPoolLine();
+    if (!line) return;
+    if (!state.instanceId) {
+      notify("当前未绑定实例，请复制配置行手动粘贴", "warning");
+      return;
+    }
+    state.oauthSaveBusy = true;
+    render();
+    try {
+      await callBridge("save_config", { extra: { accounts: line } });
+      notify("已将该小号加入多账号池并保存，正在刷新号池状态...", "success");
+      await loadAccount();
+    } catch (err) {
+      notify(err.message || "写入多账号池失败，请改用复制并手动保存", "error");
+    } finally {
+      state.oauthSaveBusy = false;
       render();
     }
   }
@@ -771,33 +898,104 @@
     }
     const a = state.account;
     if (!a) return "";
-    const effectiveQuota = a.daily_quota != null
-      ? a.daily_quota
-      : (a.level && typeof a.level === "object" ? a.level.api_daily_limit : null);
-    const quotaText = formatDailyQuota(effectiveQuota);
-    const levelText = formatLevelBadge(a);
+    const pool = getPoolAccounts();
+    const isMulti = pool.length > 1;
+
+    if (!isMulti) {
+      const effectiveQuota = a.daily_quota != null
+        ? a.daily_quota
+        : (a.level && typeof a.level === "object" ? a.level.api_daily_limit : null);
+      const quotaText = formatDailyQuota(effectiveQuota);
+      const levelText = formatLevelBadge(a);
+      let html = '<div class="quota-box"><div class="row between"><div class="row">';
+      html += '<span class="badge"><strong>#' + esc(a.user_number) + ' ' + esc(a.nickname || "栖影用户") + '</strong></span>';
+      html += '<span class="badge badge-blue">积分 <strong>' + esc(a.points) + '</strong></span>';
+      if (a.is_member) {
+        html += '<span class="badge badge-success">会员' + (a.member_type ? ' · ' + esc(a.member_type) : '') + '</span>';
+      }
+      if (levelText) {
+        html += '<span class="badge">' + esc(levelText) + '</span>';
+      }
+      html += '<span class="badge ' + (a.checkin_today ? "badge-success" : "badge-warning") + '">' + (a.checkin_today ? "今日已签到" : "今日未签到") + '</span>';
+      if (quotaText) {
+        html += '<span class="badge">日额度 <strong>' + esc(quotaText) + '</strong></span>';
+      }
+      html += '<span class="muted">自动解锁上限 ' + esc(a.max_unlock_points || 0) + ' 积分</span>';
+      if (a.using_borrowed_app) {
+        html += '<span class="badge">借用 TTD 应用身份</span>';
+      }
+      html += '</div>';
+      if (state.accError) {
+        html += '<span style="color:#ef4444">' + esc(state.accError) + '</span>';
+      }
+      html += '</div></div>';
+      return html;
+    }
+
+    // Multi-account pool aggregated summary bar
+    const totalCount = Number(a.account_count || pool.length);
+    const availCount = Number(a.available_account_count || pool.filter(x => x.ok).length);
+    const checkedCount = Number(a.checked_in_count || pool.filter(x => x.ok && x.checkin_today).length);
+    const totalPoints = a.total_points !== undefined ? a.total_points : pool.filter(x => x.ok).reduce((s, x) => s + Number(x.points || 0), 0);
+    const availCls = availCount === totalCount ? "badge-success" : (availCount > 0 ? "badge-warning" : "badge-danger");
+    const ckCls = availCount > 0 && checkedCount >= availCount ? "badge-success" : "badge-warning";
+    const totalQuotaText = a.has_unlimited_quota
+      ? "不限"
+      : (a.total_daily_limit !== null && a.total_daily_limit !== undefined ? formatDailyQuota(a.total_daily_limit) : "");
+
     let html = '<div class="quota-box"><div class="row between"><div class="row">';
-    html += '<span class="badge"><strong>#' + esc(a.user_number) + ' ' + esc(a.nickname || "栖影用户") + '</strong></span>';
-    html += '<span class="badge badge-blue">积分 <strong>' + esc(a.points) + '</strong></span>';
-    if (a.is_member) {
-      html += '<span class="badge badge-success">会员' + (a.member_type ? ' · ' + esc(a.member_type) : '') + '</span>';
-    }
-    if (levelText) {
-      html += '<span class="badge">' + esc(levelText) + '</span>';
-    }
-    html += '<span class="badge ' + (a.checkin_today ? "badge-success" : "badge-warning") + '">' + (a.checkin_today ? "今日已签到" : "今日未签到") + '</span>';
-    if (quotaText) {
-      html += '<span class="badge">日额度 <strong>' + esc(quotaText) + '</strong></span>';
+    html += '<span class="badge ' + availCls + '">号池 <strong>' + esc(availCount) + '/' + esc(totalCount) + '</strong> 可用</span>';
+    html += '<span class="badge badge-blue">总积分 <strong>' + esc(totalPoints) + '</strong></span>';
+    html += '<span class="badge ' + ckCls + '">今日签到 <strong>' + esc(checkedCount) + '/' + esc(availCount) + '</strong></span>';
+    if (totalQuotaText) {
+      html += '<span class="badge">日总额度 <strong>' + esc(totalQuotaText) + '</strong></span>';
     }
     html += '<span class="muted">自动解锁上限 ' + esc(a.max_unlock_points || 0) + ' 积分</span>';
     if (a.using_borrowed_app) {
       html += '<span class="badge">借用 TTD 应用身份</span>';
     }
     html += '</div>';
-    if (state.accError) {
-      html += '<span style="color:#ef4444">' + esc(state.accError) + '</span>';
+    html += '<button class="link-btn" data-act="toggle-accounts">' + (state.accountsExpanded ? "收起账号明细 ▲" : "账号明细 (" + totalCount + ") ▼") + '</button>';
+    html += '</div>';
+
+    if (state.accountsExpanded) {
+      html += '<div class="acc-grid">';
+      for (const acc of pool) {
+        const lbl = formatAccountLabel(acc);
+        const lvText = acc.ok ? formatLevelBadge(acc) : "";
+        const qEff = acc.daily_quota != null
+          ? acc.daily_quota
+          : (acc.daily_limit != null ? acc.daily_limit : (acc.unlimited_quota ? -1 : null));
+        const qTxt = acc.ok ? formatDailyQuota(qEff) : "";
+        html += '<div class="acc-card"><div style="min-width:0;flex:1">';
+        html += '<div class="row" style="gap:4px">';
+        html += '<strong class="clamp-1">' + esc(lbl) + '</strong>';
+        if (acc.is_primary) html += '<span class="badge badge-blue">主</span>';
+        if (acc.ok && acc.is_member) html += '<span class="badge badge-success">会员</span>';
+        if (lvText) html += '<span class="badge">' + esc(lvText) + '</span>';
+        if (acc.in_cooldown) html += '<span class="badge badge-warning">冷却 ' + esc(acc.cooldown_remaining_sec || 0) + 's</span>';
+        html += '</div>';
+        if (!acc.ok) {
+          html += '<div style="color:#ef4444;margin-top:2px" class="clamp-1" title="' + esc(acc.error || "不可用") + '">' + esc(acc.error || "Token 不可用") + '</div>';
+        } else {
+          html += '<div class="muted" style="margin-top:2px">积分 <strong>' + esc(acc.points ?? "-") + '</strong>'
+            + (qTxt ? ' · 日额 ' + esc(qTxt) : '')
+            + ' · ' + (acc.checkin_today ? '<span style="color:var(--success)">今日已签</span>' : '<span style="color:var(--warning)">未签到</span>')
+            + '</div>';
+        }
+        html += '</div>';
+        html += '<div class="row" style="flex-shrink:0;gap:4px">';
+        if (acc.ok && !acc.checkin_today) {
+          const busyOne = state.singleCheckinBusyIdx === Number(acc.index) || state.checkinBusy;
+          html += '<button class="btn btn-sm" data-act="checkin-one" data-idx="' + esc(acc.index) + '" ' + (busyOne ? "disabled" : "") + '>'
+            + (state.singleCheckinBusyIdx === Number(acc.index) ? "签到中" : "签到") + '</button>';
+        }
+        html += '<span class="badge ' + (acc.ok ? "badge-success" : "badge-danger") + '">' + (acc.ok ? "正常" : "异常") + '</span>';
+        html += '</div></div>';
+      }
+      html += '</div>';
     }
-    html += '</div></div>';
+    html += '</div>';
     return html;
   }
 
@@ -889,9 +1087,21 @@
     html += '</div></div>';
 
     // Operations card
+    const pool = getPoolAccounts();
     html += '<div class="card stack">';
     html += '<div class="row between">';
     html += '<div class="row">';
+    if (pool.length > 1 && !cached) {
+      html += '<label class="row" style="gap:4px"><span class="muted">解锁账号</span><select id="unlock-acc-sel" class="select" style="height:28px">';
+      html += '<option value=""' + (state.selectedUnlockAccount === "" ? " selected" : "") + '>自动选号（推荐）</option>';
+      for (const acc of pool) {
+        const val = String(acc.index);
+        const optText = "#" + (Number(acc.index) + 1) + " " + formatAccountLabel(acc)
+          + (acc.ok ? " (积分 " + acc.points + (acc.in_cooldown ? " · 冷却" : "") + ")" : " (异常)");
+        html += '<option value="' + esc(val) + '"' + (state.selectedUnlockAccount === val ? " selected" : "") + (acc.ok ? "" : " disabled") + '>' + esc(optText) + '</option>';
+      }
+      html += '</select></label>';
+    }
     html += '<button class="btn btn-primary" data-act="detail-transfer" ' + (anyBusy ? "disabled" : "") + '>'
       + (busyTransfer ? "处理中..." : (isOffline ? (cached || r.is_unlocked ? "提交离线下载" : "解锁并离线下载") : (cached || r.is_unlocked ? "转存到网盘" : "解锁并转存")))
       + '</button>';
@@ -912,6 +1122,7 @@
     if (cached && Array.isArray(cached.urls) && cached.urls.length > 0) {
       html += '<div class="stack" style="gap:6px;margin-top:4px">';
       html += '<div class="muted" style="font-size:11px">已解锁链接（共 ' + esc(cached.urls.length) + ' 条）'
+        + (cached.accountLabel ? ' · 解锁账号 <strong>' + esc(cached.accountLabel) + '</strong>' : '')
         + (cached.receiveCode ? ' · 提取码 <strong class="mono">' + esc(cached.receiveCode) + '</strong>' : '')
         + '</div>';
       cached.urls.forEach((u, idx) => {
@@ -1070,21 +1281,34 @@
     if (state.oauthTokenResult) {
       const tok = state.oauthTokenResult;
       const shown = state.oauthTokenReveal ? tok.access_token : maskToken(tok.access_token);
+      const canQuickSaveFirst = Boolean(
+        state.instanceId && state.account && Number(state.account.extra_accounts_count || 0) === 0
+      );
       html += '<div class="info-banner stack" style="gap:8px">';
       html += '<div class="row">';
-      html += '<span class="badge badge-success">换取成功 · 用户 #' + esc(tok.user_number) + '</span>';
+      html += '<span class="badge badge-success">换取成功 · ' + esc(tok.account_label || ("用户 #" + tok.user_number)) + '</span>';
       html += '<span class="badge ' + (tok.has_unlock_scope ? "badge-success" : "badge-danger") + '">'
         + (tok.has_unlock_scope ? "已包含 resources:unlock 解锁权限" : "缺少 resources:unlock，建议重新勾选授权")
         + '</span>';
       html += '</div>';
       html += '<div class="muted">已授权限：<span class="mono">' + esc(tok.scope || "-") + '</span></div>';
+      html += '<div class="row" style="gap:6px">';
+      html += '<label class="muted" for="o-alias">号池备注名</label>';
+      html += '<input id="o-alias" class="input" style="width:200px;height:26px" value="' + esc(state.oauthCustomAlias) + '" placeholder="如 小号A" />';
+      html += '</div>';
       html += '<div class="share-row">';
       html += '<div class="mono" style="flex:1;min-width:200px">' + esc(shown) + '</div>';
       html += '<div class="row">';
       html += '<button class="btn btn-sm" data-act="oauth-toggle-reveal">' + (state.oauthTokenReveal ? "隐藏" : "显示明文") + '</button>';
-      html += '<button class="btn btn-sm btn-primary" data-act="oauth-copy-token">复制 Token</button>';
+      html += '<button class="btn btn-sm btn-primary" data-act="oauth-copy-pool-line">复制号池行（备注:Token）</button>';
+      html += '<button class="btn btn-sm" data-act="oauth-copy-token">复制纯 Token</button>';
+      if (canQuickSaveFirst) {
+        html += '<button class="btn btn-sm btn-success" data-act="oauth-save-first-extra" ' + (state.oauthSaveBusy ? "disabled" : "") + '>'
+          + (state.oauthSaveBusy ? "保存中..." : "+ 一键加入账号池")
+          + '</button>';
+      }
       html += '</div></div>';
-      html += '<div class="muted">请复制上方 hdt_ Token，粘贴到插件实例配置的「用户授权 Token (hdt_)」中保存，即可立即生效（同一账号重新授权后旧 Token 会失效）。</div>';
+      html += '<div class="muted">单账号可粘贴到「主账号授权 Token (hdt_)」；添加小号只需使用浏览器无痕窗口登录小号完成上方步骤，将「号池行」换行粘贴到插件配置的「多账号池」并保存即可。</div>';
       html += '</div>';
     }
     html += '</div>';
@@ -1099,7 +1323,7 @@
 
     let html = '<div class="header">';
     html += '<div class="row between">';
-    html += '<div><h2 class="title">栖影 HDHaven 资源与权益</h2><p class="sub">官方 OPENAPI 检索 · 积分解锁转存 · 一键订阅 · OAuth 授权助手</p></div>';
+    html += '<div><h2 class="title">栖影 HDHaven 资源与权益</h2><p class="sub">官方 OPENAPI 多账号池检索 · 智能选号积分解锁 · 全号批量签到 · OAuth 授权助手</p></div>';
     html += '<div class="row">';
     if (state.storages.length > 0) {
       html += '<label class="row" style="gap:4px"><span class="muted">转存目标</span><select id="storage-sel" class="select" style="height:28px">';
@@ -1108,9 +1332,20 @@
       }
       html += '</select></label>';
     }
-    const checkedToday = Boolean(state.account && state.account.checkin_today);
+    const pool = getPoolAccounts();
+    const isMulti = pool.length > 1;
+    const availCnt = state.account ? Number(state.account.available_account_count || pool.filter(x => x.ok).length) : 0;
+    const ckCnt = state.account ? Number(state.account.checked_in_count || pool.filter(x => x.ok && x.checkin_today).length) : 0;
+    const checkedToday = isMulti
+      ? (availCnt > 0 && ckCnt >= availCnt)
+      : Boolean(state.account && state.account.checkin_today);
+    const checkinLabel = state.checkinBusy
+      ? (isMulti ? "批量签到中..." : "签到中...")
+      : isMulti
+        ? (checkedToday ? "全员已签 (" + ckCnt + "/" + availCnt + ")" : "一键全签 (" + ckCnt + "/" + availCnt + ")")
+        : (checkedToday ? "已签到" : "立即签到");
     html += '<button class="btn btn-sm" data-act="checkin" ' + (state.checkinBusy ? "disabled" : "") + '>'
-      + (state.checkinBusy ? "签到中..." : (checkedToday ? "已签到" : "立即签到")) + '</button>';
+      + esc(checkinLabel) + '</button>';
     html += '<button class="btn btn-sm" data-act="refresh-account" ' + (state.accLoading ? "disabled" : "") + '>刷新状态</button>';
     html += '</div></div>';
 
@@ -1152,10 +1387,12 @@
     const cEl = document.getElementById("o-client");
     const bEl = document.getElementById("o-base");
     const cbEl = document.getElementById("o-callback");
+    const aEl = document.getElementById("o-alias");
     if (rEl) state.oauthRedirectUri = rEl.value;
     if (cEl) state.oauthClientId = cEl.value;
     if (bEl) state.oauthBaseUrl = bEl.value;
     if (cbEl) state.oauthCallbackInput = cbEl.value;
+    if (aEl) state.oauthCustomAlias = aEl.value;
   }
 
   function bindEvents() {
@@ -1164,6 +1401,13 @@
       storageSel.addEventListener("change", () => {
         state.storageId = storageSel.value;
         callBridge("set_storage_pref", { storage_id: state.storageId }).catch(() => {});
+      });
+    }
+
+    const unlockAccSel = document.getElementById("unlock-acc-sel");
+    if (unlockAccSel) {
+      unlockAccSel.addEventListener("change", () => {
+        state.selectedUnlockAccount = unlockAccSel.value;
       });
     }
 
@@ -1188,7 +1432,7 @@
       }
     }
 
-    for (const id of ["o-redirect", "o-client", "o-base", "o-callback"]) {
+    for (const id of ["o-redirect", "o-client", "o-base", "o-callback", "o-alias"]) {
       const el = document.getElementById(id);
       if (el) {
         el.addEventListener("input", () => syncOAuthFromDom());
@@ -1216,8 +1460,14 @@
           render();
         } else if (act === "refresh-account") {
           loadAccount();
+        } else if (act === "toggle-accounts") {
+          state.accountsExpanded = !state.accountsExpanded;
+          render();
         } else if (act === "checkin") {
           handleCheckin();
+        } else if (act === "checkin-one") {
+          const idx = Number(el.getAttribute("data-idx"));
+          if (Number.isFinite(idx)) handleCheckin(idx);
         } else if (act === "search") {
           syncFiltersFromDom();
           loadResources(1);
@@ -1273,6 +1523,14 @@
         } else if (act === "oauth-toggle-reveal") {
           state.oauthTokenReveal = !state.oauthTokenReveal;
           render();
+        } else if (act === "oauth-copy-pool-line") {
+          syncOAuthFromDom();
+          const line = buildOAuthPoolLine();
+          if (line) {
+            callBridge("copy_text", { text: line, notify: false })
+              .then(() => notify("已复制号池配置行（备注:Token），可换行粘贴到「多账号池」", "success"))
+              .catch(() => {});
+          }
         } else if (act === "oauth-copy-token") {
           const tok = state.oauthTokenResult && state.oauthTokenResult.access_token;
           if (tok) {
@@ -1280,6 +1538,9 @@
               .then(() => notify("已复制 hdt_ Token", "success"))
               .catch(() => {});
           }
+        } else if (act === "oauth-save-first-extra") {
+          syncOAuthFromDom();
+          handleSaveFirstExtraAccount();
         } else if (act === "open-url") {
           const url = el.getAttribute("data-url");
           if (url) callBridge("open_url", { url }).catch(() => {});

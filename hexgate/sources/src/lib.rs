@@ -219,7 +219,7 @@ impl SourceKind {
                 "version": ver,
                 "api_version": VFS_API_VERSION,
                 "compatibleEditions": [HEXGATE_EDITION_TAG],
-                "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持原生 OAuth 一键授权、TMDB 检索、免费/限额积分解锁、每日签到与专属 Web UI 面板）",
+                "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持单实例多账号池负载均衡与故障转移、原生 OAuth 一键授权、TMDB 检索、免费/限额积分解锁、全号批量签到与专属 Web UI 面板）",
                 "capabilities": [
                     "source_search",
                     "source_detail",
@@ -242,7 +242,7 @@ impl SourceKind {
                 "ui_entry": {
                     "enabled": true,
                     "title": "栖影资源与权益",
-                    "description": "账号积分与每日额度看板、资源多条件检索、详情预览、积分解锁转存、一键订阅与 OAuth 授权助手",
+                    "description": "多账号池积分与日额聚合看板、资源多条件检索、详情预览、指定/自动选号积分解锁转存、一键全签与 OAuth 授权助手",
                     "entry_path": "index.html",
                     "width": "1060px",
                     "height": 720,
@@ -301,26 +301,37 @@ impl SourceKind {
                             ]
                         }
                     },
-                    { "id": "account_info", "title": "查询账号与积分", "description": "调用 GET /me 查询栖影用户编号、积分、会员与签到状态" },
-                    { "id": "checkin", "title": "立即签到", "description": "调用栖影每日签到接口获取积分" },
+                    { "id": "account_info", "title": "查询账号与积分", "description": "并发查询号池所有栖影账号的编号、积分、会员、日额度与签到状态" },
                     {
-                        "id": "unlock_resource",
-                        "title": "手动解锁资源",
-                        "description": "按 slug 手动解锁栖影资源并获取分享链接与提取码",
+                        "id": "checkin",
+                        "title": "立即签到（支持全号批量）",
+                        "description": "默认对账号池全部账号批量执行每日签到；也可传入 account_index 仅签到指定账号",
                         "input_schema": {
                             "fields": [
-                                { "key": "slug", "label": "资源 slug", "type": "text", "required": true },
-                                { "key": "max_points", "label": "最高愿付积分（默认 0 仅免费/已解锁）", "type": "number", "default": 0 }
+                                { "key": "account_index", "label": "指定账号序号（可选，0 起始；留空全号批量签到）", "type": "number" }
                             ]
                         }
                     },
-                    { "id": "diagnose", "title": "连通性诊断", "description": "校验栖影 Token 与账号连通性" }
+                    {
+                        "id": "unlock_resource",
+                        "title": "手动解锁资源",
+                        "description": "按 slug 解锁栖影资源并获取分享链接与提取码（留空账号则自动按积分与冷却状态选号并支持故障转移）",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "slug", "label": "资源 slug", "type": "text", "required": true },
+                                { "key": "max_points", "label": "最高愿付积分（默认 0 仅免费/已解锁）", "type": "number", "default": 0 },
+                                { "key": "account_index", "label": "指定解锁账号序号（可选，0 起始；留空自动选号）", "type": "number" }
+                            ]
+                        }
+                    },
+                    { "id": "diagnose", "title": "连通性诊断", "description": "校验栖影账号池全部 Token 连通性与健康状态" }
                 ],
                 "config_schema": {
                     "fields": [
                         { "key": "base_url", "label": "栖影站点地址", "type": "url", "default": HDHAVEN_DEFAULT_BASE_URL, "placeholder": HDHAVEN_DEFAULT_BASE_URL },
-                        { "key": "access_token", "label": "用户授权 Token (hdt_)", "type": "password", "secret": true, "required": true, "placeholder": "hdt_...", "help": "推荐使用上方「栖影 OAuth 一键授权」自动获取并填入，也可手动粘贴 hdt_ Token" },
-                        { "key": "oauth_account_label", "label": "已授权栖影账号（自动记录）", "type": "text", "advanced": true, "help": "完成 OAuth 一键授权后自动写入，用于显示当前授权账号" },
+                        { "key": "access_token", "label": "主账号授权 Token (hdt_)", "type": "password", "secret": true, "placeholder": "hdt_...", "help": "推荐使用上方「栖影 OAuth 一键授权」自动获取主账号；也可留空并仅在下方「多账号池」填写" },
+                        { "key": "accounts", "label": "多账号池（每行一个 hdt_ Token，可选）", "type": "textarea", "secret": true, "placeholder": "每行一个 hdt_ Token，支持 备注:hdt_... 格式，例如：\n小号A:hdt_xxx\n小号B:hdt_yyy", "help": "与上方主 Token 自动合并去重；检索轮询分摊额度，解锁支持积分不足/限流/无权限自动切号，签到自动全号批量执行" },
+                        { "key": "oauth_account_label", "label": "已授权主账号（自动记录）", "type": "text", "advanced": true, "help": "完成 OAuth 一键授权后自动写入，用于显示当前主账号名称" },
                         { "key": "app_key", "label": "应用凭证 X-HDHaven-App-Key（可选）", "type": "password", "secret": true, "placeholder": "hda_...", "help": "留空默认使用内置第三方应用凭证（借用 TTD 的栖影应用身份）；填了自己的应用凭证则优先用自己的" },
                         { "key": "client_id", "label": "自有应用 client_id（可选）", "type": "text", "advanced": true, "help": "仅使用自有栖影应用发起 OAuth 时填写" },
                         { "key": "use_borrowed_app", "label": "允许回落内置借用应用凭证", "type": "boolean", "default": true, "advanced": true },
@@ -871,6 +882,20 @@ mod tests {
         let html = String::from_utf8(bytes).unwrap();
         assert!(html.contains("hexgate-plugin-bridge"));
         assert!(html.contains("search_resources"));
+        assert!(html.contains("acc-grid"));
+
+        let fields = manifest["config_schema"]["fields"].as_array().unwrap();
+        let access_field = fields
+            .iter()
+            .find(|f| f["key"] == json!("access_token"))
+            .unwrap();
+        assert_ne!(access_field["required"], json!(true));
+        let accounts_field = fields
+            .iter()
+            .find(|f| f["key"] == json!("accounts"))
+            .unwrap();
+        assert_eq!(accounts_field["type"], json!("textarea"));
+        assert_eq!(accounts_field["secret"], json!(true));
 
         let (root_bytes, _) = plugin.ui_asset("").await.unwrap();
         assert!(!root_bytes.is_empty());
