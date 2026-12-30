@@ -21,6 +21,7 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6"
 futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "stream", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
@@ -28,6 +29,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 # Pinned to Qoo-330ml/Lux (main branch) so CI and local builds stay reproducible.

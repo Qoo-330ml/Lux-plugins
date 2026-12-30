@@ -10,9 +10,17 @@ async-trait.workspace = true
 dashmap.workspace = true
 hexgate-core.workspace = true
 hexgate-sources.workspace = true
+hexgate-subscription.workspace = true
 hexgate-vfs-sdk = { path = "../sdk", features = ["sources"] }
+reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
 
 [[bin]]
 name = "hexgate-source-pansou"
@@ -29,3 +37,7 @@ path = "src/bin/hexgate-source-anime.rs"
 [[bin]]
 name = "hexgate-source-pt"
 path = "src/bin/hexgate-source-pt.rs"
+
+[[bin]]
+name = "hexgate-source-hdhaven"
+path = "src/bin/hexgate-source-hdhaven.rs"

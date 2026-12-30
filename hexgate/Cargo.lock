@@ -1694,12 +1694,18 @@ name = "hexgate-plugin-sources"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "dashmap",
  "hexgate-core",
  "hexgate-sources",
+ "hexgate-subscription",
  "hexgate-vfs-sdk",
+ "reqwest",
+ "serde",
  "serde_json",
  "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

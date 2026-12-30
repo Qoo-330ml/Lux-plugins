@@ -1,5 +1,7 @@
-//! Shared `vfs.v1` resource source backends for the 4 non-core Hexgate source plugins:
-//! `pansou`, `dian115`, `anime`, and `pt`.
+//! Shared `vfs.v1` resource source backends for the 5 non-core Hexgate source plugins:
+//! `pansou`, `dian115`, `anime`, `pt`, and `hdhaven`.
+
+pub mod hdhaven;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +26,11 @@ use hexgate_vfs_sdk::{
 };
 use serde_json::{Value, json};
 
+use crate::hdhaven::{
+    HDHAVEN_DEFAULT_BASE_URL, HDHAVEN_DEFAULT_REDIRECT_URI, HDHAVEN_DEFAULT_SCOPE,
+    HDHAVEN_PLUGIN_ID, HdhavenSource, build_oauth_authorize_action, exchange_oauth_code_action,
+};
+
 const DIAN115_UI_HTML: &[u8] = include_bytes!("../assets/dian115_ui.html");
 
 #[derive(Clone, Copy)]
@@ -32,6 +39,7 @@ pub enum SourceKind {
     Dian115,
     Anime,
     Pt,
+    Hdhaven,
 }
 
 impl SourceKind {
@@ -41,6 +49,7 @@ impl SourceKind {
             Self::Dian115 => "dian115",
             Self::Anime => "anime",
             Self::Pt => "pt",
+            Self::Hdhaven => HDHAVEN_PLUGIN_ID,
         }
     }
 
@@ -201,6 +210,91 @@ impl SourceKind {
                     ]
                 }
             }),
+            Self::Hdhaven => json!({
+                "id": HDHAVEN_PLUGIN_ID,
+                "category": "source",
+                "display_name": "栖影 HDHaven",
+                "version": ver,
+                "api_version": VFS_API_VERSION,
+                "compatibleEditions": [HEXGATE_EDITION_TAG],
+                "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持 TMDB 检索、免费/限额积分解锁、每日签到与内置 OAuth 授权辅助）",
+                "capabilities": [
+                    "source_search",
+                    "source_detail",
+                    "source_payload",
+                    "source_diagnose",
+                    "source_cloud_share",
+                    "source_tmdb_indexed"
+                ],
+                "default_policy": { "api_qps": 0.8, "min_interval_sec": 1.2, "jitter_ratio": 0.2, "max_concurrent": 2 },
+                "scheduled_actions": [
+                    {
+                        "id": "auto_signin",
+                        "action_id": "checkin",
+                        "title": "自动签到",
+                        "default_cron": "0 10 8 * * *",
+                        "enable_extra_key": "auto_signin",
+                        "catchup_after_hour": 8
+                    }
+                ],
+                "auth_flows": [],
+                "actions": [
+                    {
+                        "id": "oauth_authorize_url",
+                        "title": "生成 OAuth 授权链接",
+                        "description": "生成栖影 OAuth 授权 URL（授权页请务必手动勾选「解锁资源」权限）",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "redirect_uri", "label": "回调地址（可选）", "type": "url", "default": HDHAVEN_DEFAULT_REDIRECT_URI, "placeholder": HDHAVEN_DEFAULT_REDIRECT_URI },
+                                { "key": "scope", "label": "授权权限（可选）", "type": "text", "default": HDHAVEN_DEFAULT_SCOPE },
+                                { "key": "client_id", "label": "自有应用 client_id（可选，留空使用内置借用应用）", "type": "text" },
+                                { "key": "base_url", "label": "栖影站点地址（可选）", "type": "url", "default": HDHAVEN_DEFAULT_BASE_URL }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "oauth_exchange_code",
+                        "title": "用授权码换取 Token",
+                        "description": "粘贴授权后跳转的完整回调 URL（或 code）换取长期 hdt_ Token",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "callback_url", "label": "回调 URL 或授权码 code", "type": "text", "required": true, "placeholder": "http://localhost/hdhaven/callback?code=hdc_... 或 hdc_..." },
+                                { "key": "redirect_uri", "label": "回调地址（仅填纯 code 时需与授权时一致）", "type": "url", "default": HDHAVEN_DEFAULT_REDIRECT_URI },
+                                { "key": "app_key", "label": "自有应用凭证 hda_（可选，留空使用内置借用应用）", "type": "password", "secret": true },
+                                { "key": "base_url", "label": "栖影站点地址（可选）", "type": "url", "default": HDHAVEN_DEFAULT_BASE_URL }
+                            ]
+                        }
+                    },
+                    { "id": "account_info", "title": "查询账号与积分", "description": "调用 GET /me 查询栖影用户编号、积分、会员与签到状态" },
+                    { "id": "checkin", "title": "立即签到", "description": "调用栖影每日签到接口获取积分" },
+                    {
+                        "id": "unlock_resource",
+                        "title": "手动解锁资源",
+                        "description": "按 slug 手动解锁栖影资源并获取分享链接与提取码",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "slug", "label": "资源 slug", "type": "text", "required": true },
+                                { "key": "max_points", "label": "最高愿付积分（默认 0 仅免费/已解锁）", "type": "number", "default": 0 }
+                            ]
+                        }
+                    },
+                    { "id": "diagnose", "title": "连通性诊断", "description": "校验栖影 Token 与账号连通性" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "base_url", "label": "栖影站点地址", "type": "url", "default": HDHAVEN_DEFAULT_BASE_URL, "placeholder": HDHAVEN_DEFAULT_BASE_URL },
+                        { "key": "access_token", "label": "用户授权 Token (hdt_)", "type": "password", "secret": true, "required": true, "placeholder": "hdt_...", "help": "可通过插件动作 oauth_authorize_url 与 oauth_exchange_code 获取，也可手动粘贴" },
+                        { "key": "app_key", "label": "应用凭证 X-HDHaven-App-Key（可选）", "type": "password", "secret": true, "placeholder": "hda_...", "help": "留空默认使用内置第三方应用凭证（借用 TTD 的栖影应用身份）；填了自己的应用凭证则优先用自己的" },
+                        { "key": "client_id", "label": "自有应用 client_id（可选）", "type": "text", "advanced": true, "help": "仅使用自有栖影应用发起 OAuth 时填写" },
+                        { "key": "use_borrowed_app", "label": "允许回落内置借用应用凭证", "type": "boolean", "default": true, "advanced": true },
+                        { "key": "max_unlock_points", "label": "自动解锁积分上限", "type": "number", "default": 0, "help": "0 表示只解锁免费/已解锁资源；设为正数才允许消费积分自动解锁" },
+                        { "key": "auto_signin", "label": "每日自动签到", "type": "boolean", "default": false },
+                        { "key": "proxy_url", "label": "独立代理地址（可选，留空遵循「使用系统代理」开关）", "type": "text", "advanced": true },
+                        { "key": "insecure_tls", "label": "跳过 TLS 证书校验（不推荐）", "type": "boolean", "default": false, "advanced": true },
+                        { "key": "timeout_sec", "label": "请求超时（秒）", "type": "number", "default": 30, "advanced": true }
+                    ]
+                }
+            }),
         }
     }
 }
@@ -212,6 +306,7 @@ enum LiveSource {
     Anime(Arc<AnimeRssSource>),
     Pt(Arc<PtSource>),
     PtTorznab(Arc<PtTorznabSource>),
+    Hdhaven(Arc<HdhavenSource>),
 }
 
 impl LiveSource {
@@ -222,6 +317,7 @@ impl LiveSource {
             Self::Anime(s) => s.as_ref(),
             Self::Pt(s) => s.as_ref(),
             Self::PtTorznab(s) => s.as_ref(),
+            Self::Hdhaven(s) => s.as_ref(),
         }
     }
 }
@@ -344,6 +440,10 @@ impl ResourceSourcePlugin {
                     Err(e) => Err(e),
                 }
             }
+            SourceKind::Hdhaven => {
+                let src = HdhavenSource::from_plugin_instance(id, cfg, proxy_opt)?;
+                Ok(LiveSource::Hdhaven(Arc::new(src)))
+            }
         }
     }
 
@@ -459,7 +559,7 @@ impl PluginBackend for ResourceSourcePlugin {
                     { "value": "lucky", "label": "幸运签到" }
                 ]
             })),
-            SourceKind::PanSou => Ok(json!({ "options": [] })),
+            SourceKind::PanSou | SourceKind::Hdhaven => Ok(json!({ "options": [] })),
         }
     }
 
@@ -473,9 +573,17 @@ impl PluginBackend for ResourceSourcePlugin {
         Err(HexError::NotFound(format!("ui asset not found: {path}")))
     }
 
-    async fn execute_plugin_action(&self, action: &str, _params: Value) -> Result<Value> {
+    async fn execute_plugin_action(&self, action: &str, params: Value) -> Result<Value> {
         match (self.kind, action.trim().to_ascii_lowercase().as_str()) {
             (SourceKind::Pt, "list_site_catalog") => Ok(Self::pt_catalog_response()),
+            (SourceKind::Hdhaven, "oauth_authorize_url") => {
+                let resp = build_oauth_authorize_action(&params)?;
+                Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
+            }
+            (SourceKind::Hdhaven, "oauth_exchange_code") => {
+                let resp = exchange_oauth_code_action(&params).await?;
+                Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
+            }
             (_, other) => Err(HexError::Unsupported(format!(
                 "unsupported plugin action {other} for {}",
                 self.kind.id()
@@ -517,6 +625,10 @@ impl PluginBackend for ResourceSourcePlugin {
                 let resp = src.execute_action(&act, &params).await?;
                 Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
             }
+            LiveSource::Hdhaven(src) => {
+                let resp = src.execute_action(&act, &params).await?;
+                Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
+            }
             _ => Err(HexError::InvalidInput(format!(
                 "unsupported instance action {act} for {}",
                 self.kind.id()
@@ -542,8 +654,14 @@ impl SourcePluginBackend for ResourceSourcePlugin {
         } else {
             None
         };
+        let providers = req.providers.clone();
         let query = req.into_search_query();
-        let mut resp = live.as_resource_source().search_rich(&query).await?;
+        let mut resp = match &live {
+            LiveSource::Hdhaven(src) => {
+                src.search_with_providers(&query, &providers, limit).await?
+            }
+            _ => live.as_resource_source().search_rich(&query).await?,
+        };
         if let Some(max_items) = limit
             && resp.items.len() > max_items
         {
@@ -589,6 +707,10 @@ impl SourcePluginBackend for ResourceSourcePlugin {
                 let item = src.fetch_detail(&req.external_id, &req.detail_url).await?;
                 Ok(Some(item))
             }
+            LiveSource::Hdhaven(src) => {
+                let item = src.fetch_detail(&req.external_id, &req.detail_url).await?;
+                Ok(Some(item))
+            }
             _ => Err(HexError::Unsupported(format!(
                 "source {} does not support source/detail",
                 self.kind.id()
@@ -610,6 +732,10 @@ impl SourcePluginBackend for ResourceSourcePlugin {
             LiveSource::Anime(src) => src.fetch_torrent_payload(&req.download_url).await,
             LiveSource::Pt(src) => {
                 src.fetch_torrent_payload(&req.download_url, &req.external_id)
+                    .await
+            }
+            LiveSource::Hdhaven(src) => {
+                src.fetch_payload(&req.external_id, req.allow_paid_unlock)
                     .await
             }
             _ => Err(HexError::Unsupported(format!(
