@@ -2002,9 +2002,18 @@ impl HdhavenSource {
                 let plan = self
                     .plan_oauth_merge(&access_token, &effective_label, me.user_number)
                     .await;
+                let mut patch_extra = plan.persist_extra.clone();
+                if !patch_extra.contains_key("access_token")
+                    && let Some(primary) = self.accounts.iter().find(|s| s.is_primary)
+                {
+                    patch_extra.insert(
+                        "access_token".into(),
+                        json!(primary.client.access_token.clone()),
+                    );
+                }
                 let config_patch = json!({
                     "password": "__CLEAR__",
-                    "extra": Value::Object(plan.persist_extra.clone()),
+                    "extra": Value::Object(patch_extra),
                 });
 
                 let mut msg = match plan.action_kind {

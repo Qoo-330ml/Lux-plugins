@@ -342,6 +342,7 @@ impl SourceKind {
                         { "key": "max_unlock_points", "label": "自动解锁积分上限", "type": "number", "default": 0, "help": "0 表示只解锁免费/已解锁资源；设为正数才允许消费积分自动解锁" },
                         { "key": "auto_signin", "label": "每日自动签到", "type": "boolean", "default": false },
                         { "key": "access_token", "label": "主账号授权 Token（由 OAuth 自动写入）", "type": "password", "secret": true, "advanced": true, "help": "无需手动填写；使用 OAuth 授权或在面板「+ 添加账号」时会自动维护" },
+                        { "key": "accounts", "label": "附加账号池凭据（自动维护）", "type": "hidden", "secret": true, "hidden": true, "advanced": true, "help": "由多账号小卡片与 OAuth 授权自动维护，无需手动填写" },
                         { "key": "oauth_account_label", "label": "已授权主账号（自动记录）", "type": "text", "advanced": true, "help": "完成 OAuth 一键授权后自动写入，用于显示当前主账号名称" },
                         { "key": "app_key", "label": "应用凭证 X-HDHaven-App-Key（可选）", "type": "password", "secret": true, "placeholder": "hda_...", "advanced": true, "help": "留空默认使用内置第三方应用凭证（借用 TTD 的栖影应用身份）；填了自己的应用凭证则优先用自己的" },
                         { "key": "client_id", "label": "自有应用 client_id（可选）", "type": "text", "advanced": true, "help": "仅使用自有栖影应用发起 OAuth 时填写" },
@@ -913,10 +914,16 @@ mod tests {
             .unwrap();
         assert_ne!(access_field["required"], json!(true));
         assert_eq!(access_field["advanced"], json!(true));
-        assert!(
-            !fields.iter().any(|f| f["key"] == json!("accounts")),
-            "hdhaven config_schema should not expose manual multi-account textarea"
-        );
+        let accounts_field = fields
+            .iter()
+            .find(|f| f["key"] == json!("accounts"))
+            .expect(
+                "hdhaven config_schema must declare hidden accounts field for OAuth persist_extra",
+            );
+        assert_eq!(accounts_field["type"], json!("hidden"));
+        assert_eq!(accounts_field["hidden"], json!(true));
+        assert_eq!(accounts_field["secret"], json!(true));
+        assert_eq!(accounts_field["advanced"], json!(true));
         let actions = manifest["actions"].as_array().unwrap();
         assert!(actions.iter().any(|a| a["id"] == json!("add_account")));
         assert!(actions.iter().any(|a| a["id"] == json!("remove_account")));
