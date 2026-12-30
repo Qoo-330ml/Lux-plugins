@@ -806,6 +806,40 @@
       ]
     },
     {
+      "id": "org.lux.p115-void",
+      "name": "115 虚空库工作台",
+      "description": "基于 115 分享链接免全量转存生成整理后的 STRM 媒体库，播放时按需临时转存并解析直链，内置整理与账本工作台。",
+      "type": "general",
+      "category": "INTEGRATION",
+      "version": "0.1.0",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "strm.resolve",
+        "ui.panel"
+      ],
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.1.0-linux-aarch64.zip",
+          "sha256": "f23647f90bd0081f6edaf0028877edeaf7860161ba65a336091db1cb4653d282"
+        },
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.1.0-linux-x86_64.zip",
+          "sha256": "460f9833075d30b73412f6c2ede25a2fd8a0daea606d905f0463ee250acc356d"
+        }
+      ]
+    },
+    {
       "id": "org.lux.qoo-ip138",
       "name": "ip138 IP归属地查询",
       "description": "通过 ipshudi.com 查询公网 IP 的归属地信息。",
