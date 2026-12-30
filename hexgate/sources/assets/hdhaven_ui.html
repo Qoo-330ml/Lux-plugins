@@ -1,0 +1,1305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="color-scheme" content="light dark" />
+<title>栖影资源与权益</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--color-background, #0f172a);
+    --fg: var(--color-foreground, #e2e8f0);
+    --card: var(--color-card, #1e293b);
+    --muted: var(--color-muted, rgba(148,163,184,.14));
+    --muted-fg: var(--color-muted-foreground, #94a3b8);
+    --border: var(--color-border, rgba(148,163,184,.24));
+    --primary: var(--color-primary, #6366f1);
+    --primary-fg: var(--color-primary-foreground, #ffffff);
+    --success: #10b981;
+    --warning: #f59e0b;
+    --danger: #ef4444;
+    --blue: #3b82f6;
+    accent-color: var(--primary);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  button, select, input, textarea {
+    font: inherit; color: inherit;
+  }
+  .header {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card);
+    flex-shrink: 0;
+  }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .between { justify-content: space-between; }
+  .title { font-size: 14px; font-weight: 600; margin: 0; }
+  .sub { font-size: 11px; color: var(--muted-fg); margin: 2px 0 0; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    height: 28px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: transparent; cursor: pointer;
+    font-size: 12px; font-weight: 500;
+    transition: opacity .15s, background .15s, border-color .15s;
+  }
+  .btn:hover:not(:disabled) { background: var(--muted); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--primary); color: var(--primary-fg); border-color: transparent;
+  }
+  .btn-primary:hover:not(:disabled) { opacity: .9; background: var(--primary); }
+  .btn-success {
+    background: rgba(16,185,129,.16); color: var(--success); border-color: rgba(16,185,129,.4);
+  }
+  .btn-success:hover:not(:disabled) { background: rgba(16,185,129,.24); }
+  .btn-ghost { border-color: transparent; }
+  .btn-sm { height: 24px; padding: 0 8px; font-size: 11px; }
+  .input, .select, .textarea {
+    border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg);
+    font-size: 12px; outline: none;
+  }
+  .input, .select { height: 30px; padding: 0 10px; }
+  .textarea { padding: 8px 10px; width: 100%; resize: vertical; min-height: 68px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--primary); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 7px; border-radius: 999px;
+    font-size: 10.5px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); white-space: nowrap;
+  }
+  .badge-success { border-color: rgba(16,185,129,.35); background: rgba(16,185,129,.12); color: #10b981; }
+  .badge-warning { border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.12); color: #f59e0b; }
+  .badge-danger  { border-color: rgba(239,68,68,.35); background: rgba(239,68,68,.12); color: #ef4444; }
+  .badge-blue    { border-color: rgba(59,130,246,.35); background: rgba(59,130,246,.12); color: #3b82f6; }
+  .quota-box {
+    margin-top: 10px; padding: 8px 12px;
+    border-radius: 10px; border: 1px solid var(--border);
+    background: var(--muted);
+  }
+  .tabs { margin-top: 10px; display: flex; gap: 8px; }
+  .tab {
+    height: 30px; padding: 0 12px; border-radius: 8px;
+    border: 1px solid var(--border); background: transparent;
+    color: var(--muted-fg); cursor: pointer; font-weight: 500;
+  }
+  .tab.active {
+    border-color: var(--primary); background: rgba(99,102,241,.14); color: var(--primary);
+  }
+  .body {
+    flex: 1; overflow-y: auto; padding: 14px 16px;
+  }
+  .grid-2 {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    gap: 10px;
+  }
+  .card {
+    border-radius: 12px; border: 1px solid var(--border);
+    background: var(--card); padding: 12px;
+  }
+  .card-click {
+    display: flex; gap: 12px; text-align: left; width: 100%;
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .card-click:hover { border-color: var(--primary); background: var(--muted); }
+  .poster {
+    width: 64px; height: 92px; border-radius: 8px;
+    object-fit: cover; border: 1px solid var(--border);
+    flex-shrink: 0; background: var(--muted);
+  }
+  .poster-lg { width: 100px; height: 144px; border-radius: 10px; }
+  .poster-placeholder {
+    display: flex; align-items: center; justify-content: center;
+    color: var(--muted-fg); font-size: 11px; font-weight: 600;
+  }
+  .clamp-1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .clamp-2 {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .muted { color: var(--muted-fg); }
+  .strike { text-decoration: line-through; opacity: .65; }
+  .err-banner {
+    padding: 8px 12px; border-radius: 8px;
+    border: 1px solid rgba(239,68,68,.35); background: rgba(239,68,68,.1);
+    color: #ef4444; margin-bottom: 10px;
+  }
+  .warn-banner {
+    padding: 8px 12px; border-radius: 8px;
+    border: 1px solid rgba(245,158,11,.35); background: rgba(245,158,11,.1);
+    color: #f59e0b; font-size: 11.5px;
+  }
+  .info-banner {
+    padding: 8px 12px; border-radius: 8px;
+    border: 1px solid rgba(59,130,246,.35); background: rgba(59,130,246,.1);
+    color: var(--fg); font-size: 11.5px;
+  }
+  .empty { text-align: center; padding: 48px 16px; color: var(--muted-fg); }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+  .share-row {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--bg);
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    word-break: break-all;
+  }
+  .pager {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
+    color: var(--muted-fg);
+  }
+  .link-btn {
+    border: none; background: transparent; color: var(--primary);
+    cursor: pointer; padding: 0; font-size: 11.5px; text-decoration: underline;
+  }
+  .field-label {
+    display: block; font-size: 11px; color: var(--muted-fg); margin-bottom: 4px; font-weight: 500;
+  }
+  .form-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;
+  }
+  .overview {
+    margin: 8px 0 0; color: var(--muted-fg); white-space: pre-wrap; line-height: 1.6;
+  }
+  /* Native modal dialog */
+  dialog.hd-dialog {
+    width: min(440px, calc(100vw - 32px));
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--fg);
+    padding: 16px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.45);
+  }
+  dialog.hd-dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog.hd-dialog::backdrop {
+    background: rgba(2,6,23,.58);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+  .dialog-title {
+    font-size: 14px; font-weight: 600; margin: 0 0 8px;
+  }
+</style>
+</head>
+<body>
+  <div id="app" style="display:flex;flex-direction:column;height:100%;"></div>
+
+  <dialog id="unlock-dialog" class="hd-dialog" closedby="any" aria-labelledby="unlock-dialog-title">
+    <h1 id="unlock-dialog-title" class="dialog-title">确认消耗积分解锁</h1>
+    <div id="unlock-dialog-body"></div>
+    <form method="dialog" class="row" style="justify-content:flex-end;margin-top:14px;">
+      <button type="submit" value="cancel" class="btn" autofocus>取消</button>
+      <button type="submit" value="confirm" class="btn btn-primary" id="unlock-dialog-confirm">确认解锁</button>
+    </form>
+  </dialog>
+
+<script>
+(() => {
+  const CHANNEL = "hexgate-plugin-bridge";
+  const pending = new Map();
+  let seq = 0;
+
+  function applyTheme(theme) {
+    if (!theme || typeof theme !== "object") return;
+    const root = document.documentElement;
+    if (theme.mode === "light") {
+      root.style.colorScheme = "light";
+      root.style.setProperty("--bg", "#ffffff");
+      root.style.setProperty("--fg", "#0f172a");
+      root.style.setProperty("--card", "#f8fafc");
+      root.style.setProperty("--muted", "rgba(15,23,42,.05)");
+      root.style.setProperty("--muted-fg", "#64748b");
+      root.style.setProperty("--border", "rgba(15,23,42,.12)");
+    } else {
+      root.style.colorScheme = "dark";
+      root.style.setProperty("--bg", "#0f172a");
+      root.style.setProperty("--fg", "#e2e8f0");
+      root.style.setProperty("--card", "#1e293b");
+      root.style.setProperty("--muted", "rgba(148,163,184,.12)");
+      root.style.setProperty("--muted-fg", "#94a3b8");
+      root.style.setProperty("--border", "rgba(148,163,184,.22)");
+    }
+    if (theme.tokens && typeof theme.tokens === "object") {
+      for (const [k, v] of Object.entries(theme.tokens)) {
+        if (k.startsWith("--") && typeof v === "string" && v) {
+          root.style.setProperty(k, v);
+        }
+      }
+    }
+  }
+
+  function callBridge(type, payload) {
+    return new Promise((resolve, reject) => {
+      const id = "m_" + (++seq) + "_" + Date.now();
+      const timer = setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error("宿主响应超时: " + type));
+        }
+      }, 45000);
+      pending.set(id, { resolve, reject, timer });
+      window.parent.postMessage({ channel: CHANNEL, id, type, payload }, "*");
+    });
+  }
+
+  function notify(text, variant = "info") {
+    callBridge("notify", { text, variant }).catch(() => {});
+  }
+
+  async function callAction(action, params = {}) {
+    const res = await callBridge("action", { action, params });
+    if (res && res.ok === false) {
+      throw new Error(res.error || res.message || ("调用 " + action + " 失败"));
+    }
+    return {
+      message: String((res && res.message) || ""),
+      data: (res && res.data) || {},
+    };
+  }
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtDate(raw) {
+    if (!raw) return "";
+    const idx = raw.indexOf("T");
+    return idx > 0 ? raw.slice(0, idx) : raw.slice(0, 10);
+  }
+
+  function providerLabel(p) {
+    const k = String(p || "").toLowerCase();
+    if (k === "115") return "115 网盘";
+    if (k === "123") return "123 云盘";
+    if (k === "guangyapan" || k === "guangya") return "光鸭云盘";
+    if (k === "ed2k") return "ed2k";
+    return p || "未知网盘";
+  }
+
+  function mediaTypeLabel(t) {
+    if (t === "movie") return "电影";
+    if (t === "tv") return "剧集";
+    if (t === "music") return "音乐";
+    return "";
+  }
+
+  function formatDailyQuota(q) {
+    if (q === null || q === undefined) return "";
+    if (typeof q === "number") return q < 0 ? "不限" : String(q) + " 次/日";
+    if (typeof q === "string") return q;
+    if (typeof q === "object") {
+      if (q.unlimited === true) return "不限";
+      const used = q.used ?? q.today_used;
+      const limit = q.limit ?? q.daily_limit ?? q.total;
+      const rem = q.remaining ?? q.left;
+      if (limit !== undefined && limit < 0) return "不限";
+      if (rem !== undefined && limit !== undefined) return rem + "/" + limit;
+      if (used !== undefined && limit !== undefined) return Math.max(0, limit - used) + "/" + limit;
+      if (limit !== undefined) return String(limit) + " 次/日";
+    }
+    return "";
+  }
+
+  function mediaKey(mediaType, tmdbId) {
+    return (mediaType === "tv" ? "tv" : "movie") + ":" + tmdbId;
+  }
+
+  function maskToken(tok) {
+    const s = String(tok || "");
+    if (s.length <= 16) return s;
+    return s.slice(0, 10) + "••••••••" + s.slice(-6);
+  }
+
+  const state = {
+    initialized: false,
+    instanceId: "",
+    tab: "resources",
+    // Account & storage
+    account: null,
+    accLoading: false,
+    accError: "",
+    checkinBusy: false,
+    storages: [],
+    storageId: "",
+    existingSubKeys: new Set(),
+    // Resource search
+    query: "",
+    tmdbId: "",
+    mediaType: "",
+    pan: "",
+    resolution: "",
+    sort: "newest",
+    page: 1,
+    pageSize: 20,
+    total: 0,
+    totalPages: 1,
+    items: [],
+    loading: false,
+    error: "",
+    // Detail & unlock
+    detail: null,
+    detailLoading: false,
+    busySlugKey: "",
+    subBusySlug: "",
+    unlockedMap: {}, // slug -> { url, urls, receiveCode, costPoints }
+    doneMessages: {}, // slug -> string
+    pendingUnlock: null,
+    // OAuth helper
+    oauthRedirectUri: "http://localhost/hdhaven/callback",
+    oauthClientId: "",
+    oauthBaseUrl: "",
+    oauthAuthUrl: "",
+    oauthState: "",
+    oauthAuthBusy: false,
+    oauthCallbackInput: "",
+    oauthExchangeBusy: false,
+    oauthTokenResult: null,
+    oauthTokenReveal: false,
+    oauthError: "",
+  };
+
+  // Native <dialog> wiring with progressive-enhancement light-dismiss fallback
+  const unlockDialog = document.getElementById("unlock-dialog");
+  const unlockDialogBody = document.getElementById("unlock-dialog-body");
+  const unlockDialogConfirm = document.getElementById("unlock-dialog-confirm");
+
+  if (unlockDialog) {
+    unlockDialog.addEventListener("close", () => {
+      const choice = unlockDialog.returnValue;
+      unlockDialog.returnValue = "";
+      const target = state.pendingUnlock;
+      state.pendingUnlock = null;
+      if (choice === "confirm" && target) {
+        executeUnlockAndAction(target);
+      }
+    });
+
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e, dlg) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      unlockDialog.addEventListener("pointerdown", e => {
+        pressedOutside = outside(e, unlockDialog);
+      });
+      unlockDialog.addEventListener("pointerup", e => {
+        if (pressedOutside && outside(e, unlockDialog)) unlockDialog.close("cancel");
+      });
+    }
+  }
+
+  function openUnlockDialog(target) {
+    if (!unlockDialog || !unlockDialogBody) {
+      executeUnlockAndAction(target);
+      return;
+    }
+    state.pendingUnlock = target;
+    const balance = state.account && state.account.points !== undefined ? state.account.points : null;
+    let bodyHtml = '<div class="stack" style="gap:6px">';
+    bodyHtml += '<div>资源：<strong>' + esc(target.title || target.slug) + '</strong></div>';
+    bodyHtml += '<div class="row">';
+    bodyHtml += '<span class="badge badge-warning">本次需消耗 ' + esc(target.cost) + ' 积分</span>';
+    if (balance !== null) {
+      bodyHtml += '<span class="badge">当前余额 ' + esc(balance) + ' 积分</span>';
+    }
+    bodyHtml += '</div>';
+    if (balance !== null && balance < target.cost) {
+      bodyHtml += '<div class="err-banner" style="margin:4px 0 0">当前积分余额不足以解锁该资源。</div>';
+    } else {
+      bodyHtml += '<div class="muted">确认后将向栖影发起解锁请求（max_points=' + esc(target.cost) + '），随后自动' + (target.mode === "copy" ? "复制链接" : "提交转存/离线") + '。</div>';
+    }
+    bodyHtml += '</div>';
+    unlockDialogBody.innerHTML = bodyHtml;
+    if (unlockDialogConfirm) {
+      unlockDialogConfirm.disabled = balance !== null && balance < target.cost;
+    }
+    if (!unlockDialog.open) {
+      unlockDialog.showModal();
+    }
+  }
+
+  async function loadAccount() {
+    state.accLoading = true;
+    state.accError = "";
+    render();
+    try {
+      const { data } = await callAction("account_info", {});
+      state.account = data;
+      if (!state.oauthBaseUrl && data && data.base_url) {
+        state.oauthBaseUrl = String(data.base_url);
+      }
+    } catch (err) {
+      state.accError = err.message || "获取栖影账号信息失败";
+    } finally {
+      state.accLoading = false;
+      render();
+    }
+  }
+
+  async function handleCheckin() {
+    state.checkinBusy = true;
+    render();
+    try {
+      const { message } = await callAction("checkin", {});
+      notify(message || "栖影每日签到完成", "success");
+      await loadAccount();
+    } catch (err) {
+      notify(err.message || "签到失败", "error");
+    } finally {
+      state.checkinBusy = false;
+      render();
+    }
+  }
+
+  async function loadMetaAndSubs() {
+    try {
+      const [meta, subs] = await Promise.all([
+        callBridge("search_meta").catch(() => null),
+        callBridge("list_subscriptions").catch(() => null),
+      ]);
+      if (meta && Array.isArray(meta.storages)) {
+        state.storages = meta.storages.filter(s => s.supports_share_transfer || s.supports_offline_download);
+        const matchStorage = raw => {
+          const t = String(raw || "").trim().toLowerCase();
+          if (!t) return "";
+          const found = state.storages.find(
+            s => s.id.toLowerCase() === t || s.name.toLowerCase() === t || (s.aliases || []).some(a => a.toLowerCase() === t)
+          );
+          return found ? found.id : "";
+        };
+        state.storageId =
+          matchStorage(meta.preferred_storage_id) ||
+          matchStorage(meta.defaults && meta.defaults.storage_id) ||
+          (state.storages[0] ? state.storages[0].id : "");
+      }
+      if (subs && Array.isArray(subs.subscriptions)) {
+        const next = new Set();
+        for (const s of subs.subscriptions) {
+          if (s.tmdb_id > 0) {
+            next.add(mediaKey(s.kind, s.tmdb_id));
+          }
+        }
+        state.existingSubKeys = next;
+      }
+      render();
+    } catch {}
+  }
+
+  async function loadResources(pageOverride) {
+    const page = pageOverride || state.page;
+    state.loading = true;
+    state.error = "";
+    render();
+    try {
+      const params = {
+        page,
+        page_size: state.pageSize,
+        sort: state.sort || "newest",
+      };
+      if (state.query.trim()) params.q = state.query.trim();
+      if (state.tmdbId.trim()) params.tmdb_id = Number(state.tmdbId.trim());
+      if (state.mediaType) params.type = state.mediaType;
+      if (state.pan) params.pan = state.pan;
+      if (state.resolution) params.resolution = state.resolution;
+
+      const { data } = await callAction("search_resources", params);
+      state.items = Array.isArray(data.items) ? data.items : [];
+      state.total = Number(data.total || 0);
+      state.page = Number(data.page || page);
+      state.totalPages = Math.max(1, Number(data.total_pages || Math.ceil(state.total / state.pageSize) || 1));
+    } catch (err) {
+      state.error = err.message || "检索栖影资源失败";
+    } finally {
+      state.loading = false;
+      render();
+    }
+  }
+
+  async function openDetail(item) {
+    state.detail = item;
+    state.detailLoading = true;
+    render();
+    try {
+      const { data } = await callAction("resource_detail", { slug: item.slug });
+      if (data && data.resource) {
+        state.detail = data.resource;
+      }
+    } catch (err) {
+      notify(err.message || "刷新资源详情失败，已展示列表缓存信息", "warning");
+    } finally {
+      state.detailLoading = false;
+      render();
+    }
+  }
+
+  function requestUnlockAction(res, mode, specificUrl) {
+    const cached = state.unlockedMap[res.slug];
+    const cost = res.is_unlocked ? 0 : Math.max(0, Number(res.unlock_points || 0));
+    const target = {
+      slug: res.slug,
+      title: res.display_title || res.title || res.slug,
+      provider: res.provider || "",
+      cost,
+      mode,
+      specificUrl: specificUrl || "",
+      mediaHint: res.tmdb_id > 0 ? {
+        tmdb_id: res.tmdb_id,
+        media_type: res.media_type === "tv" ? "tv" : "movie",
+        title: res.media_title || res.display_title || res.title,
+        year: res.media_year || undefined,
+      } : undefined,
+    };
+
+    if (!cached && !res.is_unlocked && cost > 0) {
+      openUnlockDialog(target);
+      return;
+    }
+    executeUnlockAndAction(target);
+  }
+
+  async function executeUnlockAndAction(target) {
+    state.busySlugKey = target.slug + ":" + target.mode;
+    render();
+    try {
+      let cached = state.unlockedMap[target.slug];
+      if (!cached) {
+        const { message, data } = await callAction("unlock_resource", {
+          slug: target.slug,
+          max_points: target.cost,
+        });
+        const primaryUrl = String(data.url || "");
+        const urls = Array.isArray(data.urls) && data.urls.length > 0 ? data.urls : (primaryUrl ? [primaryUrl] : []);
+        const receiveCode = String(data.receive_code || "");
+        if (!primaryUrl) throw new Error("解锁成功但未返回有效链接");
+        cached = {
+          url: primaryUrl,
+          urls,
+          receiveCode,
+          costPoints: Number(data.cost_points || 0),
+        };
+        state.unlockedMap[target.slug] = cached;
+        if (state.detail && state.detail.slug === target.slug) {
+          state.detail.is_unlocked = true;
+          state.detail.unlock_points = 0;
+        }
+        for (const it of state.items) {
+          if (it.slug === target.slug) {
+            it.is_unlocked = true;
+            it.unlock_points = 0;
+          }
+        }
+        if (data.points_left !== null && data.points_left !== undefined && state.account) {
+          state.account.points = Number(data.points_left);
+        }
+        if (target.mode === "copy") {
+          const link = target.specificUrl || cached.url;
+          const txt = cached.receiveCode && !link.toLowerCase().includes("password=")
+            ? link + " 提取码: " + cached.receiveCode
+            : link;
+          await callBridge("copy_text", { text: txt, notify: false });
+          state.doneMessages[target.slug] = "已复制";
+          notify((message || "解锁成功") + "，已复制链接", "success");
+          return;
+        }
+      }
+
+      const activeUrl = target.specificUrl || cached.url;
+      if (target.mode === "copy") {
+        const txt = cached.receiveCode && !activeUrl.toLowerCase().includes("password=")
+          ? activeUrl + " 提取码: " + cached.receiveCode
+          : activeUrl;
+        await callBridge("copy_text", { text: txt, notify: false });
+        state.doneMessages[target.slug] = "已复制";
+        notify("已复制分享链接到剪贴板", "success");
+        return;
+      }
+
+      const lower = activeUrl.toLowerCase();
+      const isOffline =
+        target.provider === "ed2k" ||
+        lower.startsWith("magnet:?") ||
+        lower.startsWith("ed2k://");
+      const payload = {
+        url: activeUrl,
+        receive_code: cached.receiveCode || undefined,
+        title: target.title,
+        target: isOffline ? "cloud_offline" : "share_transfer",
+        storage_id: state.storageId || undefined,
+      };
+      if (target.mediaHint) payload.media_hint = target.mediaHint;
+      const resp = await callBridge("submit_link", payload);
+      const msg = String((resp && resp.message) || (isOffline ? "已提交云端离线下载" : "已提交网盘分享转存"));
+      state.doneMessages[target.slug] = msg;
+      notify(msg, "success");
+    } catch (err) {
+      notify(err.message || "解锁或转存失败", "error");
+    } finally {
+      state.busySlugKey = "";
+      render();
+    }
+  }
+
+  async function handleSubscribe(res) {
+    if (!res || !res.tmdb_id || res.tmdb_id <= 0) return;
+    const kind = res.media_type === "tv" ? "tv" : "movie";
+    const key = mediaKey(kind, res.tmdb_id);
+    if (state.existingSubKeys.has(key)) {
+      notify("该影视已在订阅列表中", "info");
+      return;
+    }
+    state.subBusySlug = res.slug;
+    render();
+    try {
+      const resp = await callBridge("create_subscription", {
+        kind,
+        tmdb_id: res.tmdb_id,
+        target_storage_id: state.storageId || undefined,
+        origin: "hdhaven_ui",
+        search_immediately: true,
+      });
+      state.existingSubKeys.add(key);
+      notify(resp && resp.reused ? "订阅已存在，已关联" : "已创建影视订阅并触发检索", "success");
+    } catch (err) {
+      notify(err.message || "创建订阅失败", "error");
+    } finally {
+      state.subBusySlug = "";
+      render();
+    }
+  }
+
+  async function handleBuildOAuthUrl() {
+    state.oauthAuthBusy = true;
+    state.oauthError = "";
+    render();
+    try {
+      const params = {};
+      if (state.oauthRedirectUri.trim()) params.redirect_uri = state.oauthRedirectUri.trim();
+      if (state.oauthClientId.trim()) params.client_id = state.oauthClientId.trim();
+      if (state.oauthBaseUrl.trim()) params.base_url = state.oauthBaseUrl.trim();
+      const { data } = await callAction("oauth_authorize_url", params);
+      state.oauthAuthUrl = String(data.authorize_url || "");
+      state.oauthState = String(data.state || "");
+      notify("已生成栖影 OAuth 授权链接", "success");
+    } catch (err) {
+      state.oauthError = err.message || "生成授权链接失败";
+    } finally {
+      state.oauthAuthBusy = false;
+      render();
+    }
+  }
+
+  async function handleExchangeOAuthCode() {
+    if (!state.oauthCallbackInput.trim()) {
+      state.oauthError = "请先粘贴授权跳转后的完整回调 URL 或授权码 code";
+      render();
+      return;
+    }
+    state.oauthExchangeBusy = true;
+    state.oauthError = "";
+    render();
+    try {
+      const params = {
+        callback_url: state.oauthCallbackInput.trim(),
+      };
+      if (state.oauthRedirectUri.trim()) params.redirect_uri = state.oauthRedirectUri.trim();
+      if (state.oauthBaseUrl.trim()) params.base_url = state.oauthBaseUrl.trim();
+      const { message, data } = await callAction("oauth_exchange_code", params);
+      state.oauthTokenResult = data;
+      state.oauthTokenReveal = false;
+      notify(message || "换取 hdt_ Token 成功", data.has_unlock_scope ? "success" : "warning");
+    } catch (err) {
+      state.oauthError = err.message || "换取 Token 失败";
+    } finally {
+      state.oauthExchangeBusy = false;
+      render();
+    }
+  }
+
+  function renderAccountBar() {
+    if (state.accLoading && !state.account) {
+      return '<div class="quota-box muted">正在同步栖影账号与积分状态...</div>';
+    }
+    if (state.accError && !state.account) {
+      return '<div class="quota-box row between">'
+        + '<span style="color:#ef4444">' + esc(state.accError) + '</span>'
+        + '<div class="row">'
+        + '<button class="btn btn-sm" data-act="goto-oauth">打开 OAuth 授权助手</button>'
+        + '<button class="btn btn-sm" data-act="refresh-account">重试</button>'
+        + '</div></div>';
+    }
+    const a = state.account;
+    if (!a) return "";
+    const quotaText = formatDailyQuota(a.daily_quota);
+    let html = '<div class="quota-box"><div class="row between"><div class="row">';
+    html += '<span class="badge"><strong>#' + esc(a.user_number) + ' ' + esc(a.nickname || "栖影用户") + '</strong></span>';
+    html += '<span class="badge badge-blue">积分 <strong>' + esc(a.points) + '</strong></span>';
+    if (a.is_member) {
+      html += '<span class="badge badge-success">会员' + (a.member_type ? ' · ' + esc(a.member_type) : '') + '</span>';
+    }
+    if (a.level_name || a.level) {
+      html += '<span class="badge">' + (a.level ? 'Lv.' + esc(a.level) + ' ' : '') + esc(a.level_name || "") + '</span>';
+    }
+    html += '<span class="badge ' + (a.checkin_today ? "badge-success" : "badge-warning") + '">' + (a.checkin_today ? "今日已签到" : "今日未签到") + '</span>';
+    if (quotaText) {
+      html += '<span class="badge">日额度 <strong>' + esc(quotaText) + '</strong></span>';
+    }
+    html += '<span class="muted">自动解锁上限 ' + esc(a.max_unlock_points || 0) + ' 积分</span>';
+    if (a.using_borrowed_app) {
+      html += '<span class="badge">借用 TTD 应用身份</span>';
+    }
+    html += '</div>';
+    if (state.accError) {
+      html += '<span style="color:#ef4444">' + esc(state.accError) + '</span>';
+    }
+    html += '</div></div>';
+    return html;
+  }
+
+  function renderCostBadge(r) {
+    if (r.is_unlocked || state.unlockedMap[r.slug]) {
+      return '<span class="badge badge-success">已解锁</span>';
+    }
+    const cost = Number(r.unlock_points || 0);
+    if (cost <= 0) {
+      return '<span class="badge badge-success">免费</span>';
+    }
+    const orig = Number(r.original_points || 0);
+    return '<span class="badge badge-warning">需 ' + esc(cost) + ' 积分'
+      + (orig > cost ? ' <span class="strike">' + esc(orig) + '</span>' : '')
+      + '</span>';
+  }
+
+  function renderDetailView() {
+    const r = state.detail;
+    const cached = state.unlockedMap[r.slug];
+    const doneMsg = state.doneMessages[r.slug];
+    const busyTransfer = state.busySlugKey === r.slug + ":transfer";
+    const busyCopy = state.busySlugKey === r.slug + ":copy";
+    const anyBusy = state.busySlugKey.startsWith(r.slug + ":");
+    const subKey = r.tmdb_id > 0 ? mediaKey(r.media_type, r.tmdb_id) : "";
+    const isSubbed = subKey && state.existingSubKeys.has(subKey);
+    const canSub = r.tmdb_id > 0 && (r.media_type === "movie" || r.media_type === "tv");
+    const isOffline = r.provider === "ed2k";
+
+    let html = '<div class="stack">';
+    html += '<div class="row between">';
+    html += '<button class="btn btn-ghost btn-sm" data-act="detail-back">← 返回资源列表</button>';
+    html += '<div class="row">';
+    if (state.detailLoading) html += '<span class="muted">正在刷新完整详情...</span>';
+    if (r.detail_url) {
+      html += '<button class="link-btn" data-act="open-url" data-url="' + esc(r.detail_url) + '">在栖影网页查看 ↗</button>';
+    }
+    html += '</div></div>';
+
+    // Top summary card
+    html += '<div class="card row" style="align-items:flex-start;gap:14px;flex-wrap:nowrap;">';
+    if (r.poster_url) {
+      html += '<img class="poster poster-lg" src="' + esc(r.poster_url) + '" alt="' + esc(r.display_title) + '" loading="lazy" />';
+    } else {
+      html += '<div class="poster poster-lg poster-placeholder">' + esc(mediaTypeLabel(r.media_type) || "栖影") + '</div>';
+    }
+    html += '<div style="flex:1;min-width:0">';
+    html += '<div class="row" style="gap:6px">';
+    html += '<strong style="font-size:15px">' + esc(r.display_title || r.title || r.slug) + '</strong>';
+    if (r.media_year) html += '<span class="badge">' + esc(r.media_year) + '</span>';
+    if (mediaTypeLabel(r.media_type)) html += '<span class="badge">' + esc(mediaTypeLabel(r.media_type)) + '</span>';
+    if (r.douban_rating) html += '<span class="badge badge-warning">豆瓣 ' + esc(Number(r.douban_rating).toFixed(1)) + '</span>';
+    html += renderCostBadge(r);
+    html += '</div>';
+
+    if (r.title && r.title !== r.display_title) {
+      html += '<div class="sub" style="margin-top:4px;font-size:12px">' + esc(r.title) + '</div>';
+    }
+
+    html += '<div class="row" style="margin-top:8px;gap:6px">';
+    html += '<span class="badge badge-blue">' + esc(providerLabel(r.provider || r.pan_type)) + '</span>';
+    if (r.share_size) html += '<span class="badge">' + esc(r.share_size) + '</span>';
+    if (r.file_count > 0) html += '<span class="badge">' + esc(r.file_count) + ' 个文件</span>';
+    if (r.links_count > 1) html += '<span class="badge">' + esc(r.links_count) + ' 条链接</span>';
+    if (r.episode_range) html += '<span class="badge">' + esc(r.episode_range) + '</span>';
+    if (r.release_status) html += '<span class="badge">' + esc(r.release_status) + '</span>';
+    for (const t of (r.video_resolution || [])) html += '<span class="badge">' + esc(t) + '</span>';
+    for (const t of (r.source || [])) html += '<span class="badge">' + esc(t) + '</span>';
+    for (const t of (r.subtitle_language || [])) html += '<span class="badge">' + esc(t) + '</span>';
+    for (const t of (r.subtitle_type || [])) html += '<span class="badge">' + esc(t) + '</span>';
+    for (const t of (r.version_tags || [])) html += '<span class="badge">' + esc(t) + '</span>';
+    for (const g of (r.genres || [])) html += '<span class="badge">' + esc(g) + '</span>';
+    if (r.tmdb_id > 0) html += '<span class="badge">TMDB #' + esc(r.tmdb_id) + '</span>';
+    if (r.validate_status) {
+      const okVal = r.validate_status.toLowerCase() === "valid";
+      html += '<span class="badge ' + (okVal ? "badge-success" : "badge-warning") + '">检测: ' + esc(r.validate_status) + '</span>';
+    }
+    html += '</div>';
+
+    if (r.remark) {
+      html += '<div class="warn-banner" style="margin-top:8px">备注：' + esc(r.remark) + '</div>';
+    }
+    if (r.media_overview) {
+      html += '<p class="overview">' + esc(r.media_overview) + '</p>';
+    }
+    if (r.updated_at || r.created_at) {
+      html += '<div class="muted" style="margin-top:8px;font-size:11px">更新于 ' + esc(fmtDate(r.updated_at || r.created_at)) + ' · slug: <span class="mono">' + esc(r.slug) + '</span></div>';
+    }
+    html += '</div></div>';
+
+    // Operations card
+    html += '<div class="card stack">';
+    html += '<div class="row between">';
+    html += '<div class="row">';
+    html += '<button class="btn btn-primary" data-act="detail-transfer" ' + (anyBusy ? "disabled" : "") + '>'
+      + (busyTransfer ? "处理中..." : (isOffline ? (cached || r.is_unlocked ? "提交离线下载" : "解锁并离线下载") : (cached || r.is_unlocked ? "转存到网盘" : "解锁并转存")))
+      + '</button>';
+    html += '<button class="btn" data-act="detail-copy" ' + (anyBusy ? "disabled" : "") + '>'
+      + (busyCopy ? "处理中..." : (cached || r.is_unlocked ? "复制分享链接" : "解锁并复制链接"))
+      + '</button>';
+    if (canSub) {
+      html += '<button class="btn ' + (isSubbed ? "btn-success" : "") + '" data-act="detail-subscribe" ' + (state.subBusySlug === r.slug || isSubbed ? "disabled" : "") + '>'
+        + (isSubbed ? "✓ 已在订阅列表" : (state.subBusySlug === r.slug ? "订阅中..." : "+ 订阅此影视"))
+        + '</button>';
+    }
+    html += '</div>';
+    if (doneMsg) {
+      html += '<span class="badge badge-success">' + esc(doneMsg) + '</span>';
+    }
+    html += '</div>';
+
+    if (cached && Array.isArray(cached.urls) && cached.urls.length > 0) {
+      html += '<div class="stack" style="gap:6px;margin-top:4px">';
+      html += '<div class="muted" style="font-size:11px">已解锁链接（共 ' + esc(cached.urls.length) + ' 条）'
+        + (cached.receiveCode ? ' · 提取码 <strong class="mono">' + esc(cached.receiveCode) + '</strong>' : '')
+        + '</div>';
+      cached.urls.forEach((u, idx) => {
+        html += '<div class="share-row">';
+        html += '<div class="mono" style="flex:1;min-width:200px;font-size:11.5px">' + esc(u) + '</div>';
+        html += '<div class="row">';
+        html += '<button class="btn btn-sm" data-act="link-copy" data-idx="' + idx + '">复制</button>';
+        html += '<button class="btn btn-sm btn-primary" data-act="link-transfer" data-idx="' + idx + '">' + (isOffline ? "离线" : "转存") + '</button>';
+        html += '</div></div>';
+      });
+      html += '</div>';
+    }
+    html += '</div>';
+
+    html += '</div>';
+    return html;
+  }
+
+  function renderResourcesTab() {
+    if (state.detail) {
+      return renderDetailView();
+    }
+
+    let html = '<div class="stack">';
+    // Filter toolbar
+    html += '<div class="row" style="gap:6px">';
+    html += '<input id="f-query" class="input" style="flex:1;min-width:180px" placeholder="搜索片名 / 关键词（回车检索）" value="' + esc(state.query) + '" />';
+    html += '<input id="f-tmdb" class="input" style="width:110px" inputmode="numeric" placeholder="TMDB ID" value="' + esc(state.tmdbId) + '" />';
+    html += '<select id="f-type" class="select">'
+      + '<option value=""' + (!state.mediaType ? " selected" : "") + '>全部类型</option>'
+      + '<option value="movie"' + (state.mediaType === "movie" ? " selected" : "") + '>电影</option>'
+      + '<option value="tv"' + (state.mediaType === "tv" ? " selected" : "") + '>剧集</option>'
+      + '<option value="music"' + (state.mediaType === "music" ? " selected" : "") + '>音乐</option>'
+      + '</select>';
+    html += '<select id="f-pan" class="select">'
+      + '<option value=""' + (!state.pan ? " selected" : "") + '>全部网盘</option>'
+      + '<option value="115"' + (state.pan === "115" ? " selected" : "") + '>115 网盘</option>'
+      + '<option value="123"' + (state.pan === "123" ? " selected" : "") + '>123 云盘</option>'
+      + '<option value="guangyapan"' + (state.pan === "guangyapan" ? " selected" : "") + '>光鸭云盘</option>'
+      + '<option value="ed2k"' + (state.pan === "ed2k" ? " selected" : "") + '>ed2k</option>'
+      + '</select>';
+    html += '<select id="f-res" class="select">'
+      + '<option value=""' + (!state.resolution ? " selected" : "") + '>全部分辨率</option>'
+      + '<option value="2160p"' + (state.resolution === "2160p" ? " selected" : "") + '>2160p / 4K</option>'
+      + '<option value="1080p"' + (state.resolution === "1080p" ? " selected" : "") + '>1080p</option>'
+      + '<option value="720p"' + (state.resolution === "720p" ? " selected" : "") + '>720p</option>'
+      + '</select>';
+    html += '<button class="btn btn-primary" data-act="search" ' + (state.loading ? "disabled" : "") + '>' + (state.loading ? "检索中..." : "搜索") + '</button>';
+    html += '<button class="btn" data-act="reset-filters" ' + (state.loading ? "disabled" : "") + '>重置</button>';
+    html += '</div>';
+
+    if (state.error) {
+      html += '<div class="err-banner">' + esc(state.error) + '</div>';
+    }
+
+    if (state.loading && state.items.length === 0) {
+      html += '<div class="empty">正在检索栖影资源...</div>';
+    } else if (state.items.length === 0) {
+      html += '<div class="empty">未找到符合条件的栖影资源，尝试调整关键词或筛选条件。</div>';
+    } else {
+      html += '<div class="grid-2">';
+      state.items.forEach((r, idx) => {
+        const subKey = r.tmdb_id > 0 ? mediaKey(r.media_type, r.tmdb_id) : "";
+        const isSubbed = subKey && state.existingSubKeys.has(subKey);
+        html += '<button type="button" class="card card-click" data-act="open-detail" data-idx="' + idx + '">';
+        if (r.poster_url) {
+          html += '<img class="poster" src="' + esc(r.poster_url) + '" alt="' + esc(r.display_title) + '" loading="lazy" />';
+        } else {
+          html += '<div class="poster poster-placeholder">' + esc(mediaTypeLabel(r.media_type) || "栖影") + '</div>';
+        }
+        html += '<div style="flex:1;min-width:0">';
+        html += '<div class="row between" style="flex-wrap:nowrap;gap:6px">';
+        html += '<strong class="clamp-1" style="font-size:13px">' + esc(r.display_title || r.title || r.slug) + '</strong>';
+        html += renderCostBadge(r);
+        html += '</div>';
+        if (r.title && r.title !== r.display_title) {
+          html += '<div class="muted clamp-1" style="font-size:11px;margin-top:2px">' + esc(r.title) + '</div>';
+        }
+        html += '<div class="row" style="margin-top:6px;gap:4px">';
+        html += '<span class="badge badge-blue">' + esc(providerLabel(r.provider || r.pan_type)) + '</span>';
+        if (r.media_year) html += '<span class="badge">' + esc(r.media_year) + '</span>';
+        if (r.douban_rating) html += '<span class="badge badge-warning">豆瓣 ' + esc(Number(r.douban_rating).toFixed(1)) + '</span>';
+        if (r.share_size) html += '<span class="badge">' + esc(r.share_size) + '</span>';
+        for (const t of (r.video_resolution || []).slice(0, 2)) html += '<span class="badge">' + esc(t) + '</span>';
+        for (const t of (r.source || []).slice(0, 1)) html += '<span class="badge">' + esc(t) + '</span>';
+        if (r.episode_range) html += '<span class="badge">' + esc(r.episode_range) + '</span>';
+        if (isSubbed) html += '<span class="badge badge-success">已订阅</span>';
+        html += '</div>';
+        if (r.remark || r.updated_at) {
+          html += '<div class="muted clamp-1" style="margin-top:5px;font-size:11px">'
+            + (r.remark ? esc(r.remark) + (r.updated_at ? " · " : "") : "")
+            + (r.updated_at ? esc(fmtDate(r.updated_at)) : "")
+            + '</div>';
+        }
+        html += '</div></button>';
+      });
+      html += '</div>';
+
+      // Pager
+      html += '<div class="pager">';
+      html += '<span>共 ' + esc(state.total) + ' 条 · 第 ' + esc(state.page) + ' / ' + esc(state.totalPages) + ' 页</span>';
+      html += '<div class="row">';
+      html += '<button class="btn btn-sm" data-act="page-prev" ' + (state.page <= 1 || state.loading ? "disabled" : "") + '>上一页</button>';
+      html += '<button class="btn btn-sm" data-act="page-next" ' + (state.page >= state.totalPages || state.loading ? "disabled" : "") + '>下一页</button>';
+      html += '</div></div>';
+    }
+
+    html += '</div>';
+    return html;
+  }
+
+  function renderOAuthTab() {
+    let html = '<div class="stack">';
+    html += '<div class="warn-banner"><strong>重要提示：</strong>在栖影 OAuth 授权页面中，<strong>「解锁资源 (resources:unlock)」默认不会勾选</strong>。请务必手动勾选后再点「同意授权」，否则换得的 hdt_ Token 只能搜索不能解锁分享链接。</div>';
+
+    if (state.oauthError) {
+      html += '<div class="err-banner">' + esc(state.oauthError) + '</div>';
+    }
+
+    // Step 1
+    html += '<div class="card stack">';
+    html += '<div class="row between"><strong style="font-size:13px">第一步：生成栖影 OAuth 授权链接</strong><span class="muted">留空 client_id 将默认使用内置借用应用身份</span></div>';
+    html += '<div class="form-grid">';
+    html += '<div><label class="field-label" for="o-redirect">回调地址 redirect_uri</label>'
+      + '<input id="o-redirect" class="input" style="width:100%" value="' + esc(state.oauthRedirectUri) + '" placeholder="http://localhost/hdhaven/callback" /></div>';
+    html += '<div><label class="field-label" for="o-client">自有应用 client_id（可选）</label>'
+      + '<input id="o-client" class="input" style="width:100%" value="' + esc(state.oauthClientId) + '" placeholder="留空使用内置借用应用" /></div>';
+    html += '<div><label class="field-label" for="o-base">栖影站点地址（可选）</label>'
+      + '<input id="o-base" class="input" style="width:100%" value="' + esc(state.oauthBaseUrl) + '" placeholder="https://hdhaven.com" /></div>';
+    html += '</div>';
+    html += '<div class="row">';
+    html += '<button class="btn btn-primary" data-act="oauth-build" ' + (state.oauthAuthBusy ? "disabled" : "") + '>'
+      + (state.oauthAuthBusy ? "生成中..." : "生成授权链接") + '</button>';
+    html += '</div>';
+
+    if (state.oauthAuthUrl) {
+      html += '<div class="share-row">';
+      html += '<div class="mono" style="flex:1;min-width:220px;font-size:11px">' + esc(state.oauthAuthUrl) + '</div>';
+      html += '<div class="row">';
+      html += '<button class="btn btn-sm btn-primary" data-act="open-url" data-url="' + esc(state.oauthAuthUrl) + '">在浏览器打开 ↗</button>';
+      html += '<button class="btn btn-sm" data-act="oauth-copy-url">复制链接</button>';
+      html += '</div></div>';
+    }
+    html += '</div>';
+
+    // Step 2
+    html += '<div class="card stack">';
+    html += '<strong style="font-size:13px">第二步：粘贴回调地址（或授权码 code）换取 hdt_ Token</strong>';
+    html += '<div class="muted">浏览器同意授权后会跳转到 redirect_uri（即使该页面无法打开也属正常），直接复制浏览器地址栏里的完整 URL 粘贴到下方即可。</div>';
+    html += '<textarea id="o-callback" class="textarea" placeholder="例如：http://localhost/hdhaven/callback?code=hdc_...&state=... 或直接填 hdc_...">' + esc(state.oauthCallbackInput) + '</textarea>';
+    html += '<div class="row">';
+    html += '<button class="btn btn-primary" data-act="oauth-exchange" ' + (state.oauthExchangeBusy ? "disabled" : "") + '>'
+      + (state.oauthExchangeBusy ? "换取中..." : "换取长期 hdt_ Token") + '</button>';
+    html += '</div>';
+
+    if (state.oauthTokenResult) {
+      const tok = state.oauthTokenResult;
+      const shown = state.oauthTokenReveal ? tok.access_token : maskToken(tok.access_token);
+      html += '<div class="info-banner stack" style="gap:8px">';
+      html += '<div class="row">';
+      html += '<span class="badge badge-success">换取成功 · 用户 #' + esc(tok.user_number) + '</span>';
+      html += '<span class="badge ' + (tok.has_unlock_scope ? "badge-success" : "badge-danger") + '">'
+        + (tok.has_unlock_scope ? "已包含 resources:unlock 解锁权限" : "缺少 resources:unlock，建议重新勾选授权")
+        + '</span>';
+      html += '</div>';
+      html += '<div class="muted">已授权限：<span class="mono">' + esc(tok.scope || "-") + '</span></div>';
+      html += '<div class="share-row">';
+      html += '<div class="mono" style="flex:1;min-width:200px">' + esc(shown) + '</div>';
+      html += '<div class="row">';
+      html += '<button class="btn btn-sm" data-act="oauth-toggle-reveal">' + (state.oauthTokenReveal ? "隐藏" : "显示明文") + '</button>';
+      html += '<button class="btn btn-sm btn-primary" data-act="oauth-copy-token">复制 Token</button>';
+      html += '</div></div>';
+      html += '<div class="muted">请复制上方 hdt_ Token，粘贴到插件实例配置的「用户授权 Token (hdt_)」中保存，即可立即生效（同一账号重新授权后旧 Token 会失效）。</div>';
+      html += '</div>';
+    }
+    html += '</div>';
+
+    html += '</div>';
+    return html;
+  }
+
+  function render() {
+    const app = document.getElementById("app");
+    if (!app) return;
+
+    let html = '<div class="header">';
+    html += '<div class="row between">';
+    html += '<div><h2 class="title">栖影 HDHaven 资源与权益</h2><p class="sub">官方 OPENAPI 检索 · 积分解锁转存 · 一键订阅 · OAuth 授权助手</p></div>';
+    html += '<div class="row">';
+    if (state.storages.length > 0) {
+      html += '<label class="row" style="gap:4px"><span class="muted">转存目标</span><select id="storage-sel" class="select" style="height:28px">';
+      for (const s of state.storages) {
+        html += '<option value="' + esc(s.id) + '"' + (s.id === state.storageId ? " selected" : "") + '>' + esc(s.name) + '</option>';
+      }
+      html += '</select></label>';
+    }
+    const checkedToday = Boolean(state.account && state.account.checkin_today);
+    html += '<button class="btn btn-sm" data-act="checkin" ' + (state.checkinBusy ? "disabled" : "") + '>'
+      + (state.checkinBusy ? "签到中..." : (checkedToday ? "已签到" : "立即签到")) + '</button>';
+    html += '<button class="btn btn-sm" data-act="refresh-account" ' + (state.accLoading ? "disabled" : "") + '>刷新状态</button>';
+    html += '</div></div>';
+
+    html += renderAccountBar();
+
+    html += '<div class="tabs">';
+    html += '<button class="tab ' + (state.tab === "resources" ? "active" : "") + '" data-act="tab" data-tab="resources">资源检索</button>';
+    html += '<button class="tab ' + (state.tab === "oauth" ? "active" : "") + '" data-act="tab" data-tab="oauth">OAuth 授权助手</button>';
+    html += '</div>';
+    html += '</div>';
+
+    html += '<div class="body">';
+    if (state.tab === "resources") {
+      html += renderResourcesTab();
+    } else {
+      html += renderOAuthTab();
+    }
+    html += '</div>';
+
+    app.innerHTML = html;
+    bindEvents();
+  }
+
+  function syncFiltersFromDom() {
+    const qEl = document.getElementById("f-query");
+    const tmdbEl = document.getElementById("f-tmdb");
+    const typeEl = document.getElementById("f-type");
+    const panEl = document.getElementById("f-pan");
+    const resEl = document.getElementById("f-res");
+    if (qEl) state.query = qEl.value;
+    if (tmdbEl) state.tmdbId = tmdbEl.value;
+    if (typeEl) state.mediaType = typeEl.value;
+    if (panEl) state.pan = panEl.value;
+    if (resEl) state.resolution = resEl.value;
+  }
+
+  function syncOAuthFromDom() {
+    const rEl = document.getElementById("o-redirect");
+    const cEl = document.getElementById("o-client");
+    const bEl = document.getElementById("o-base");
+    const cbEl = document.getElementById("o-callback");
+    if (rEl) state.oauthRedirectUri = rEl.value;
+    if (cEl) state.oauthClientId = cEl.value;
+    if (bEl) state.oauthBaseUrl = bEl.value;
+    if (cbEl) state.oauthCallbackInput = cbEl.value;
+  }
+
+  function bindEvents() {
+    const storageSel = document.getElementById("storage-sel");
+    if (storageSel) {
+      storageSel.addEventListener("change", () => {
+        state.storageId = storageSel.value;
+        callBridge("set_storage_pref", { storage_id: state.storageId }).catch(() => {});
+      });
+    }
+
+    for (const id of ["f-query", "f-tmdb"]) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("keydown", e => {
+          if (e.key === "Enter") {
+            syncFiltersFromDom();
+            loadResources(1);
+          }
+        });
+      }
+    }
+    for (const id of ["f-type", "f-pan", "f-res"]) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("change", () => {
+          syncFiltersFromDom();
+          loadResources(1);
+        });
+      }
+    }
+
+    for (const id of ["o-redirect", "o-client", "o-base", "o-callback"]) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("input", () => syncOAuthFromDom());
+      }
+    }
+
+    // Graceful image error fallback (no inline onerror handler)
+    document.querySelectorAll("img.poster").forEach(img => {
+      img.addEventListener("error", () => {
+        const ph = document.createElement("div");
+        ph.className = img.className + " poster-placeholder";
+        ph.textContent = "栖影";
+        img.replaceWith(ph);
+      }, { once: true });
+    });
+
+    document.querySelectorAll("[data-act]").forEach(el => {
+      el.addEventListener("click", () => {
+        const act = el.getAttribute("data-act");
+        if (act === "tab") {
+          state.tab = el.getAttribute("data-tab") || "resources";
+          render();
+        } else if (act === "goto-oauth") {
+          state.tab = "oauth";
+          render();
+        } else if (act === "refresh-account") {
+          loadAccount();
+        } else if (act === "checkin") {
+          handleCheckin();
+        } else if (act === "search") {
+          syncFiltersFromDom();
+          loadResources(1);
+        } else if (act === "reset-filters") {
+          state.query = "";
+          state.tmdbId = "";
+          state.mediaType = "";
+          state.pan = "";
+          state.resolution = "";
+          state.sort = "newest";
+          loadResources(1);
+        } else if (act === "page-prev") {
+          if (state.page > 1) loadResources(state.page - 1);
+        } else if (act === "page-next") {
+          if (state.page < state.totalPages) loadResources(state.page + 1);
+        } else if (act === "open-detail") {
+          const idx = Number(el.getAttribute("data-idx"));
+          const item = state.items[idx];
+          if (item) openDetail(item);
+        } else if (act === "detail-back") {
+          state.detail = null;
+          render();
+        } else if (act === "detail-transfer") {
+          if (state.detail) requestUnlockAction(state.detail, "transfer");
+        } else if (act === "detail-copy") {
+          if (state.detail) requestUnlockAction(state.detail, "copy");
+        } else if (act === "detail-subscribe") {
+          if (state.detail) handleSubscribe(state.detail);
+        } else if (act === "link-copy") {
+          const idx = Number(el.getAttribute("data-idx"));
+          const cached = state.detail && state.unlockedMap[state.detail.slug];
+          if (state.detail && cached && cached.urls[idx]) {
+            requestUnlockAction(state.detail, "copy", cached.urls[idx]);
+          }
+        } else if (act === "link-transfer") {
+          const idx = Number(el.getAttribute("data-idx"));
+          const cached = state.detail && state.unlockedMap[state.detail.slug];
+          if (state.detail && cached && cached.urls[idx]) {
+            requestUnlockAction(state.detail, "transfer", cached.urls[idx]);
+          }
+        } else if (act === "oauth-build") {
+          syncOAuthFromDom();
+          handleBuildOAuthUrl();
+        } else if (act === "oauth-copy-url") {
+          if (state.oauthAuthUrl) {
+            callBridge("copy_text", { text: state.oauthAuthUrl, notify: false })
+              .then(() => notify("已复制授权链接", "success"))
+              .catch(() => {});
+          }
+        } else if (act === "oauth-exchange") {
+          syncOAuthFromDom();
+          handleExchangeOAuthCode();
+        } else if (act === "oauth-toggle-reveal") {
+          state.oauthTokenReveal = !state.oauthTokenReveal;
+          render();
+        } else if (act === "oauth-copy-token") {
+          const tok = state.oauthTokenResult && state.oauthTokenResult.access_token;
+          if (tok) {
+            callBridge("copy_text", { text: tok, notify: false })
+              .then(() => notify("已复制 hdt_ Token", "success"))
+              .catch(() => {});
+          }
+        } else if (act === "open-url") {
+          const url = el.getAttribute("data-url");
+          if (url) callBridge("open_url", { url }).catch(() => {});
+        }
+      });
+    });
+  }
+
+  function bootstrap() {
+    if (state.initialized) return;
+    state.initialized = true;
+    render();
+    loadAccount();
+    loadMetaAndSubs();
+    loadResources(1);
+  }
+
+  window.addEventListener("message", event => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.channel !== CHANNEL) return;
+    if (msg.type === "response" && msg.id && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      clearTimeout(entry.timer);
+      pending.delete(msg.id);
+      const p = msg.payload || {};
+      if (p.ok) entry.resolve(p.data);
+      else entry.reject(new Error(p.error || "请求失败"));
+      return;
+    }
+    if (msg.type === "theme") {
+      applyTheme(msg.payload);
+      return;
+    }
+    if (msg.type === "init") {
+      const p = msg.payload || {};
+      state.instanceId = String(p.instance_id || "");
+      applyTheme(p.theme);
+      bootstrap();
+    }
+  });
+
+  render();
+  callBridge("ready", {}).then(() => bootstrap()).catch(() => bootstrap());
+})();
+</script>
+</body>
+</html>

@@ -240,6 +240,18 @@ impl HdhavenClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<T> {
+        self.do_json_with_meta(method, path, query, body)
+            .await
+            .map(|(data, _)| data)
+    }
+
+    async fn do_json_with_meta<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<(T, Option<ApiMeta>)> {
         if self.app_key.is_empty() {
             return Err(HexError::InvalidInput(
                 "未配置栖影应用凭证 X-HDHaven-App-Key（hda_）".into(),
@@ -321,89 +333,157 @@ impl HdhavenClient {
             message: format!("解析栖影响应失败: {e}"),
         })?;
         let data_val = env.data.unwrap_or(Value::Null);
-        serde_json::from_value::<T>(data_val).map_err(|e| HexError::Upstream {
+        let parsed = serde_json::from_value::<T>(data_val).map_err(|e| HexError::Upstream {
             code: 502,
             message: format!("解析栖影 data 失败: {e}"),
-        })
+        })?;
+        Ok((parsed, env.meta))
     }
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<T>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct HdhavenApiError {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     message: String,
     #[serde(default)]
     retry_after: Option<u64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ApiMeta {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    page: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    page_size: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    total: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    total_pages: u64,
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiEnvelope {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     #[allow(dead_code)]
     success: bool,
     #[serde(default)]
     data: Option<Value>,
+    #[serde(default)]
+    meta: Option<ApiMeta>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct HdhavenResource {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     slug: String,
     #[serde(default)]
     tmdb_id: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     media_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     media_title: String,
     #[serde(default)]
     media_year: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    media_overview: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    poster_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    backdrop_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pan_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     share_size: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    links_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    file_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     episode_range: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    release_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    episode_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    latest_episode: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    new_episode_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     version_tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     video_resolution: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     source: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     subtitle_language: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    subtitle_type: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    remark: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    genres: Vec<String>,
     #[serde(default)]
+    douban_rating: Value,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     unlock_points: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    original_points: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    hide_link: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     is_unlocked: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    validate_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    created_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    updated_at: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct HdhavenMe {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     user_number: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     nickname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     points: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     is_member: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     checkin_today: bool,
     #[serde(default)]
     daily_quota: Option<Value>,
+    #[serde(default)]
+    level: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    level_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    member_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    member_expires_at: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct HdhavenUnlockResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     access_code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     already_owned: bool,
     #[serde(default)]
     points_left: Option<i64>,
@@ -587,14 +667,14 @@ impl HdhavenSource {
         };
         self.unlock_with_max_points(external_id, max_points)
             .await
-            .map(|(payload, _)| payload)
+            .map(|(payload, _, _)| payload)
     }
 
     async fn unlock_with_max_points(
         &self,
         external_id: &str,
         max_points: i32,
-    ) -> Result<(SourcePayload, Option<i64>)> {
+    ) -> Result<(SourcePayload, Option<i64>, Vec<String>)> {
         let slug = resolve_slug(external_id, "")?;
         let path = build_resource_path(&slug, Some("unlock"))?;
         let body = json!({ "max_points": max_points.max(0) });
@@ -627,7 +707,7 @@ impl HdhavenSource {
             cost_points: unlock.points_spent.unwrap_or(0).max(0),
             ..Default::default()
         };
-        Ok((payload, unlock.points_left))
+        Ok((payload, unlock.points_left, lines))
     }
 
     pub async fn execute_action(
@@ -641,6 +721,7 @@ impl HdhavenSource {
                     .client
                     .do_json(reqwest::Method::GET, "/me", &[], None)
                     .await?;
+                let using_borrowed_app = self.app_key == HDHAVEN_BORROWED_APP_KEY;
                 Ok(SourceActionResponse {
                     ok: true,
                     message: format!(
@@ -661,6 +742,13 @@ impl HdhavenSource {
                         "is_member": me.is_member,
                         "checkin_today": me.checkin_today,
                         "daily_quota": me.daily_quota,
+                        "level": me.level,
+                        "level_name": me.level_name,
+                        "member_type": me.member_type,
+                        "member_expires_at": me.member_expires_at,
+                        "max_unlock_points": self.max_unlock_points,
+                        "using_borrowed_app": using_borrowed_app,
+                        "base_url": self.base_url,
                     }),
                 })
             }
@@ -673,6 +761,131 @@ impl HdhavenSource {
                     ok: true,
                     message: "栖影每日签到完成".into(),
                     data,
+                })
+            }
+            "search_resources" | "list_resources" => {
+                let page = param_u64(params, &["page"]).unwrap_or(1).max(1);
+                let page_size = param_u64(params, &["page_size", "size"])
+                    .unwrap_or(20)
+                    .clamp(1, 50);
+                let mut query_params: Vec<(&str, String)> = Vec::new();
+                if let Some(q) = param_str(params, &["q", "keyword"]) {
+                    query_params.push(("q", q));
+                }
+                if let Some(raw_type) = param_str(params, &["type", "media_type"]) {
+                    let norm = normalize_media_type(&raw_type);
+                    if matches!(norm, "movie" | "tv" | "music") {
+                        query_params.push(("type", norm.to_owned()));
+                    }
+                }
+                if let Some(tmdb_id) = param_u64(params, &["tmdb_id"])
+                    && tmdb_id > 0
+                {
+                    query_params.push(("tmdb_id", tmdb_id.to_string()));
+                }
+                if let Some(season) = param_u64(params, &["season"])
+                    && season > 0
+                {
+                    query_params.push(("season", season.to_string()));
+                }
+                if let Some(episode) = param_u64(params, &["episode"])
+                    && episode > 0
+                {
+                    query_params.push(("episode", episode.to_string()));
+                }
+                let pan_filter = param_str(params, &["pan", "pan_type", "provider"])
+                    .map(|p| normalize_pan_provider(&p))
+                    .filter(|p| !p.is_empty());
+                if let Some(ref pan) = pan_filter {
+                    let api_pan = match pan.as_str() {
+                        "guangyapan" => "guangya",
+                        other => other,
+                    };
+                    query_params.push(("pan", api_pan.to_owned()));
+                }
+                if let Some(res) = param_str(params, &["resolution", "video_resolution"]) {
+                    query_params.push(("resolution", res));
+                }
+                let sort = param_str(params, &["sort"]).unwrap_or_else(|| "newest".to_owned());
+                query_params.push(("sort", sort));
+                query_params.push(("page", page.to_string()));
+                query_params.push(("page_size", page_size.to_string()));
+
+                let (resources, meta): (Vec<HdhavenResource>, Option<ApiMeta>) = self
+                    .client
+                    .do_json_with_meta(reqwest::Method::GET, "/resources", &query_params, None)
+                    .await?;
+
+                let mut items = Vec::with_capacity(resources.len());
+                for res in resources {
+                    if res.slug.trim().is_empty() {
+                        continue;
+                    }
+                    let provider = normalize_pan_provider(&res.pan_type);
+                    if let Some(ref want) = pan_filter
+                        && &provider != want
+                    {
+                        continue;
+                    }
+                    items.push(resource_to_ui_json(&self.base_url, &res, &provider));
+                }
+
+                let cur_page = meta
+                    .as_ref()
+                    .map(|m| m.page)
+                    .filter(|&p| p > 0)
+                    .unwrap_or(page);
+                let cur_page_size = meta
+                    .as_ref()
+                    .map(|m| m.page_size)
+                    .filter(|&s| s > 0)
+                    .unwrap_or(page_size);
+                let total = meta
+                    .as_ref()
+                    .map(|m| m.total)
+                    .filter(|&t| t > 0)
+                    .unwrap_or(items.len() as u64);
+                let total_pages = meta
+                    .as_ref()
+                    .map(|m| m.total_pages)
+                    .filter(|&tp| tp > 0)
+                    .unwrap_or_else(|| {
+                        if total == 0 {
+                            1
+                        } else {
+                            total.div_ceil(cur_page_size)
+                        }
+                    });
+
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("共找到 {total} 条栖影资源"),
+                    data: json!({
+                        "items": items,
+                        "total": total,
+                        "page": cur_page,
+                        "page_size": cur_page_size,
+                        "total_pages": total_pages,
+                    }),
+                })
+            }
+            "resource_detail" => {
+                let slug =
+                    param_str(params, &["slug", "external_id", "resource_id"]).unwrap_or_default();
+                if slug.is_empty() {
+                    return Err(HexError::InvalidInput("请提供资源 slug".into()));
+                }
+                let path = build_resource_path(&slug, None)?;
+                let res: HdhavenResource = self
+                    .client
+                    .do_json(reqwest::Method::GET, &path, &[], None)
+                    .await?;
+                let provider = normalize_pan_provider(&res.pan_type);
+                let ui_res = resource_to_ui_json(&self.base_url, &res, &provider);
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: "已获取资源详情".into(),
+                    data: json!({ "resource": ui_res }),
                 })
             }
             "unlock_resource" | "unlock_share" => {
@@ -694,7 +907,8 @@ impl HdhavenSource {
                     })
                     .map(|n| n.clamp(0, i32::MAX as i64) as i32)
                     .unwrap_or(self.max_unlock_points);
-                let (payload, points_left) = self.unlock_with_max_points(slug, max_points).await?;
+                let (payload, points_left, urls) =
+                    self.unlock_with_max_points(slug, max_points).await?;
                 Ok(SourceActionResponse {
                     ok: true,
                     message: if payload.already_unlocked {
@@ -705,6 +919,7 @@ impl HdhavenSource {
                     data: json!({
                         "slug": slug,
                         "url": payload.url,
+                        "urls": urls,
                         "receive_code": payload.receive_code,
                         "kind": payload.kind,
                         "already_unlocked": payload.already_unlocked,
@@ -1334,6 +1549,129 @@ fn parse_share_bytes(raw: &str) -> i64 {
     }
 }
 
+fn param_str(params: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(v) = params.get(*k) {
+            match v {
+                Value::String(s) => {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_owned());
+                    }
+                }
+                Value::Number(n) => return Some(n.to_string()),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn param_u64(params: &Value, keys: &[&str]) -> Option<u64> {
+    for k in keys {
+        if let Some(v) = params.get(*k) {
+            if let Some(n) = v.as_u64() {
+                return Some(n);
+            }
+            if let Some(s) = v.as_str()
+                && let Ok(n) = s.trim().parse::<u64>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn value_to_opt_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite() && *f > 0.0),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f > 0.0),
+        _ => None,
+    }
+}
+
+fn resolve_poster_url(base_url: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        if !rest.contains('/') {
+            return format!("https://image.tmdb.org/t/p/w342/{rest}");
+        }
+        return format!("{base_url}/{rest}");
+    }
+    String::new()
+}
+
+fn resource_to_ui_json(base_url: &str, r: &HdhavenResource, provider: &str) -> Value {
+    let slug = r.slug.trim();
+    let media_title = r.media_title.trim();
+    let raw_title = r.title.trim();
+    let display_title = if !media_title.is_empty() {
+        media_title
+    } else {
+        raw_title
+    };
+    let detail_path =
+        build_resource_path(slug, None).unwrap_or_else(|_| format!("/resources/{slug}"));
+    let detail_url = format!("{base_url}{detail_path}");
+    let tmdb_id = value_to_i64(&r.tmdb_id);
+    let year = value_to_trimmed_string(&r.media_year);
+    let effective_cost = if r.is_unlocked {
+        0
+    } else {
+        r.unlock_points.max(0)
+    };
+    json!({
+        "slug": slug,
+        "tmdb_id": tmdb_id,
+        "media_type": normalize_media_type(&r.media_type),
+        "title": raw_title,
+        "media_title": media_title,
+        "display_title": display_title,
+        "media_year": year,
+        "media_overview": r.media_overview.trim(),
+        "poster_url": resolve_poster_url(base_url, &r.poster_path),
+        "backdrop_url": resolve_poster_url(base_url, &r.backdrop_path),
+        "pan_type": r.pan_type.trim(),
+        "provider": provider,
+        "share_size": r.share_size.trim(),
+        "size_bytes": parse_share_bytes(&r.share_size),
+        "links_count": r.links_count,
+        "file_count": r.file_count,
+        "episode_range": r.episode_range.trim(),
+        "release_status": r.release_status.trim(),
+        "episode_count": r.episode_count,
+        "latest_episode": r.latest_episode,
+        "new_episode_count": r.new_episode_count,
+        "version_tags": r.version_tags,
+        "video_resolution": r.video_resolution,
+        "source": r.source,
+        "subtitle_language": r.subtitle_language,
+        "subtitle_type": r.subtitle_type,
+        "remark": r.remark.trim(),
+        "genres": r.genres,
+        "douban_rating": value_to_opt_f64(&r.douban_rating),
+        "unlock_points": effective_cost,
+        "original_points": r.original_points.max(0),
+        "hide_link": r.hide_link,
+        "is_unlocked": r.is_unlocked,
+        "validate_status": r.validate_status.trim(),
+        "detail_url": detail_url,
+        "created_at": r.created_at.trim(),
+        "updated_at": r.updated_at.trim(),
+    })
+}
+
 fn value_to_i64(v: &Value) -> i64 {
     match v {
         Value::Number(n) => n.as_i64().unwrap_or(0),
@@ -1606,5 +1944,112 @@ mod tests {
         assert_eq!(res.data["access_token"], "hdt_new_token");
         assert_eq!(res.data["user_number"], 11135);
         assert_eq!(res.data["has_unlock_scope"], true);
+    }
+
+    #[tokio::test]
+    async fn ui_actions_search_resources_and_detail_return_rich_metadata() {
+        let app = Router::new()
+            .route(
+                "/api/openapi/v1/resources",
+                get(
+                    |axum::extract::RawQuery(raw_q): axum::extract::RawQuery| async move {
+                        let q = raw_q.unwrap_or_default();
+                        assert!(q.contains("pan=guangya"), "unexpected query: {q}");
+                        assert!(q.contains("page=2"), "unexpected query: {q}");
+                        Json(json!({
+                            "success": true,
+                            "data": [
+                                {
+                                    "slug": "dune-4k",
+                                    "tmdb_id": "438631",
+                                    "media_type": "movie",
+                                    "title": "沙丘 2160p REMUX",
+                                    "media_title": "沙丘",
+                                    "media_year": 2021,
+                                    "media_overview": "少年保罗的沙漠命运",
+                                    "poster_path": "/dune.jpg",
+                                    "pan_type": "guangya",
+                                    "share_size": "54.2 GB",
+                                    "file_count": 2,
+                                    "links_count": 1,
+                                    "douban_rating": 7.7,
+                                    "video_resolution": ["2160p"],
+                                    "source": ["BluRay"],
+                                    "subtitle_language": null,
+                                    "genres": ["科幻", "冒险"],
+                                    "remark": "中字原盘",
+                                    "unlock_points": 5,
+                                    "original_points": 10,
+                                    "is_unlocked": false,
+                                    "validate_status": "valid"
+                                }
+                            ],
+                            "meta": {
+                                "page": 2,
+                                "page_size": 20,
+                                "total": 41,
+                                "total_pages": 3
+                            }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/api/openapi/v1/resources/dune-4k",
+                get(|| async {
+                    Json(json!({
+                        "success": true,
+                        "data": {
+                            "slug": "dune-4k",
+                            "tmdb_id": 438631,
+                            "media_type": "movie",
+                            "title": "沙丘 2160p REMUX",
+                            "media_title": "沙丘",
+                            "media_year": "2021",
+                            "media_overview": "少年保罗的沙漠命运",
+                            "poster_path": "/dune.jpg",
+                            "pan_type": "guangya",
+                            "share_size": "54.2 GB",
+                            "douban_rating": "7.7",
+                            "unlock_points": 5,
+                            "is_unlocked": false
+                        }
+                    }))
+                }),
+            );
+        let base_url = spawn_mock_server(app).await;
+        let src = test_source(&base_url, 0);
+
+        let search_resp = src
+            .execute_action(
+                "search_resources",
+                &json!({ "q": "沙丘", "pan": "guangyapan", "page": 2, "page_size": 20 }),
+            )
+            .await
+            .unwrap();
+        assert!(search_resp.ok);
+        assert_eq!(search_resp.data["total"], 41);
+        assert_eq!(search_resp.data["total_pages"], 3);
+        assert_eq!(search_resp.data["page"], 2);
+        let items = search_resp.data["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["slug"], "dune-4k");
+        assert_eq!(items[0]["provider"], "guangyapan");
+        assert_eq!(items[0]["tmdb_id"], 438631);
+        assert_eq!(
+            items[0]["poster_url"],
+            "https://image.tmdb.org/t/p/w342/dune.jpg"
+        );
+        assert_eq!(items[0]["douban_rating"], 7.7);
+        assert_eq!(items[0]["unlock_points"], 5);
+
+        let detail_resp = src
+            .execute_action("resource_detail", &json!({ "slug": "dune-4k" }))
+            .await
+            .unwrap();
+        assert!(detail_resp.ok);
+        assert_eq!(detail_resp.data["resource"]["slug"], "dune-4k");
+        assert_eq!(detail_resp.data["resource"]["media_title"], "沙丘");
+        assert_eq!(detail_resp.data["resource"]["douban_rating"], 7.7);
     }
 }

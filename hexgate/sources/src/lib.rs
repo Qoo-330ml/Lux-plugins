@@ -32,6 +32,7 @@ use crate::hdhaven::{
 };
 
 const DIAN115_UI_HTML: &[u8] = include_bytes!("../assets/dian115_ui.html");
+const HDHAVEN_UI_HTML: &[u8] = include_bytes!("../assets/hdhaven_ui.html");
 
 #[derive(Clone, Copy)]
 pub enum SourceKind {
@@ -237,8 +238,27 @@ impl SourceKind {
                         "catchup_after_hour": 8
                     }
                 ],
+                "ui_entry": {
+                    "enabled": true,
+                    "title": "栖影资源与权益",
+                    "description": "账号积分与每日额度看板、资源多条件检索、详情预览、积分解锁转存、一键订阅与 OAuth 授权助手",
+                    "entry_path": "index.html",
+                    "width": "1060px",
+                    "height": 720,
+                    "permissions": ["action", "dispatch_source", "read_subscriptions", "read_search_meta", "create_subscription"]
+                },
                 "auth_flows": [],
                 "actions": [
+                    {
+                        "id": "search_resources",
+                        "title": "检索栖影资源",
+                        "description": "按关键词、TMDB ID、类型、网盘与分页检索栖影公开资源"
+                    },
+                    {
+                        "id": "resource_detail",
+                        "title": "查看资源详情",
+                        "description": "按 slug 获取单条栖影资源的完整元数据"
+                    },
                     {
                         "id": "oauth_authorize_url",
                         "title": "生成 OAuth 授权链接",
@@ -564,10 +584,16 @@ impl PluginBackend for ResourceSourcePlugin {
     }
 
     async fn ui_asset(&self, path: &str) -> Result<(Vec<u8>, &'static str)> {
-        if matches!(self.kind, SourceKind::Dian115) {
-            let cleaned = path.trim().trim_start_matches('/');
-            if cleaned.is_empty() || cleaned == "index.html" {
-                return Ok((DIAN115_UI_HTML.to_vec(), "text/html; charset=utf-8"));
+        let cleaned = path.trim().trim_start_matches('/');
+        if cleaned.is_empty() || cleaned == "index.html" {
+            match self.kind {
+                SourceKind::Dian115 => {
+                    return Ok((DIAN115_UI_HTML.to_vec(), "text/html; charset=utf-8"));
+                }
+                SourceKind::Hdhaven => {
+                    return Ok((HDHAVEN_UI_HTML.to_vec(), "text/html; charset=utf-8"));
+                }
+                _ => {}
             }
         }
         Err(HexError::NotFound(format!("ui asset not found: {path}")))
@@ -759,5 +785,30 @@ pub async fn run_source_main(kind: SourceKind) {
     {
         eprintln!("hexgate-source-{}: {err}", kind.id());
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hdhaven_manifest_declares_ui_entry_and_serves_html_asset() {
+        let plugin = ResourceSourcePlugin::new(SourceKind::Hdhaven, PathBuf::from("/tmp"));
+        let manifest = plugin.manifest();
+        assert_eq!(manifest["ui_entry"]["enabled"], json!(true));
+        assert_eq!(manifest["ui_entry"]["entry_path"], json!("index.html"));
+
+        let (bytes, content_type) = plugin.ui_asset("index.html").await.unwrap();
+        assert_eq!(content_type, "text/html; charset=utf-8");
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("hexgate-plugin-bridge"));
+        assert!(html.contains("search_resources"));
+
+        let (root_bytes, _) = plugin.ui_asset("").await.unwrap();
+        assert!(!root_bytes.is_empty());
+
+        let missing = plugin.ui_asset("missing.js").await;
+        assert!(missing.is_err());
     }
 }
