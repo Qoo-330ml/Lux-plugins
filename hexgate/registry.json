@@ -2,7 +2,7 @@
   "schema": "hexgate.registry.v1",
   "name": "Lux Official Hexgate Plugins",
   "description": "Official pure-Rust vfs.v1 plugins for Hexgate-merged Lux (lux-hexgate edition).",
-  "updated_at": "2026-12-30T05:49:18Z",
+  "updated_at": "2026-12-30T06:26:09Z",
   "plugins": [
     {
       "id": "webdav",
@@ -199,8 +199,8 @@
       "unified_id": "org.hexgate.hdhaven",
       "category": "source",
       "display_name": "栖影 HDHaven",
-      "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持单实例多账号池负载均衡与故障转移、原生 OAuth 一键授权、TMDB 检索、免费/限额积分解锁、全号批量签到与专属 Web UI 面板）",
-      "latest_version": "0.2.0",
+      "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持单实例多账号池负载均衡与故障转移、原生 OAuth 一键追加多账号、TMDB 检索、免费/限额积分解锁、全号批量签到与专属 Web UI 面板）",
+      "latest_version": "0.2.1",
       "protocol": "lux-uds.v1",
       "api_version": "vfs.v1",
       "transport": "uds-http",

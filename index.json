@@ -217,10 +217,10 @@
     {
       "id": "org.hexgate.hdhaven",
       "name": "栖影 HDHaven",
-      "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持单实例多账号池负载均衡与故障转移、原生 OAuth 一键授权、TMDB 检索、免费/限额积分解锁、全号批量签到与专属 Web UI 面板）",
+      "description": "栖影 HDHaven 官方 OPENAPI 网盘影视搜索源（支持单实例多账号池负载均衡与故障转移、原生 OAuth 一键追加多账号、TMDB 检索、免费/限额积分解锁、全号批量签到与专属 Web UI 面板）",
       "type": "vfs_source",
       "category": "SOURCE",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "runtime": "process",
       "transport": "uds-http",
       "providerKey": null,
@@ -238,14 +238,14 @@
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.2.0-linux-x86_64.zip",
-          "sha256": "ecd20ff991192702df81d1f47d590cb44793da9efde78330db0d0ebe43b3113a"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.2.1-linux-x86_64.zip",
+          "sha256": "f062b538f07661a81999ee6c56f2eab6250335554c426f4171bdc4bd2f978833"
         },
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.2.0-linux-aarch64.zip",
-          "sha256": "5903f03581debdfe9934d918ff4876f3b39a226bb8562f571b8565c595fd3d54"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.hdhaven/org.hexgate.hdhaven-0.2.1-linux-aarch64.zip",
+          "sha256": "e34c574e6b397ff99f1534a5f6ac25b50c13fc113b75ebda5f04f451dbcb2dff"
         }
       ]
     },
