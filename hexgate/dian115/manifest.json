@@ -5,7 +5,7 @@
   "category": "source",
   "display_name": "颠影（MADREEL）115 影视库",
   "description": "点115 / MADREEL 协议源（支持多账号小卡片弹窗登录、自动负载均衡、Turnstile、积分预算护栏、大包/公开合集与专属 Web UI 面板）",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "protocol": "lux-uds.v1",
   "api_version": "vfs.v1",
   "transport": "uds-http",
@@ -15,16 +15,16 @@
   ],
   "artifacts": {
     "linux/amd64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.3.0-linux-x86_64.zip",
-      "sha256": "9f3c9f511b6fb2b47a7985840e2343351f22714a45d422d859b494df9f0f053a",
-      "size": 6372509,
-      "released_at": "2026-12-30T09:33:08Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.3.1-linux-x86_64.zip",
+      "sha256": "6fd0f82ce80f72ab497f8056ad4e3358976f16f87a1ae7acb809dbdc34993530",
+      "size": 6377776,
+      "released_at": "2026-12-30T10:34:31Z"
     },
     "linux/arm64": {
-      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.3.0-linux-aarch64.zip",
-      "sha256": "50e7c4e0f68137810932771ec6a8deba0fd76692fc8a6259263ee77825ef9ade",
-      "size": 6071640,
-      "released_at": "2026-12-30T09:33:08Z"
+      "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/hexgate.dian115/org.hexgate.dian115-0.3.1-linux-aarch64.zip",
+      "sha256": "4fb12990552ab2c3444f776ae591649229e637b2c5fb374906b57d7269441eb3",
+      "size": 6076150,
+      "released_at": "2026-12-30T10:34:31Z"
     }
   }
 }
