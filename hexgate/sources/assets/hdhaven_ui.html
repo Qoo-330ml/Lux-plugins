@@ -1236,6 +1236,7 @@
 
   function renderOAuthTab() {
     let html = '<div class="stack">';
+    html += '<div class="info-banner"><strong>多账号登录最简方式（推荐）：</strong>直接到 Lux「栖影实例设置」点「<strong>重新授权 / 栖影 OAuth 一键授权</strong>」，复制授权链接到浏览器<strong>无痕窗口</strong>登录第 2/3/4… 个栖影账号并同意，系统会<strong>自动保留原主号并把新号追加进多账号池</strong>（同号重登则原地刷新，无需手动复制粘贴）。</div>';
     html += '<div class="warn-banner"><strong>重要提示：</strong>在栖影 OAuth 授权页面中，<strong>「解锁资源 (resources:unlock)」默认不会勾选</strong>。请务必手动勾选后再点「同意授权」，否则换得的 hdt_ Token 只能搜索不能解锁分享链接。</div>';
 
     if (state.oauthError) {

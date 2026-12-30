@@ -253,7 +253,7 @@ impl SourceKind {
                         "id": "oauth",
                         "title": "栖影 OAuth 一键授权",
                         "kind": "oauth",
-                        "description": "点击按钮前往栖影网页完成登录与授权；授权页请务必手动勾选「解锁资源」权限，同意后会自动跳回并填入 access_token（若未自动跳回，可在弹窗底部手动粘贴回调链接）。",
+                        "description": "点击按钮前往栖影网页完成登录与授权（授权页务必手动勾选「解锁资源」）。首次授权设为主账号；再次点击并用浏览器无痕窗口登录其他栖影账号授权，将自动保留原主号并把新号追加进多账号池（同一账号重新授权则原地刷新 Token）。",
                         "callback_action": "complete_oauth_callback",
                         "auth_check_fields": ["access_token", "oauth_account_label"],
                         "account_label_field": "oauth_account_label"
@@ -504,6 +504,19 @@ impl ResourceSourcePlugin {
             .ok_or_else(|| instance_not_configured(id))
     }
 
+    fn lookup_hdhaven_instance(&self, instance_id: &str) -> Option<Arc<HdhavenSource>> {
+        let iid = instance_id.trim();
+        if iid.is_empty() {
+            return None;
+        }
+        self.instances
+            .get(iid)
+            .and_then(|entry| match entry.value() {
+                LiveSource::Hdhaven(src) => Some(src.clone()),
+                _ => None,
+            })
+    }
+
     fn pt_catalog_response() -> Value {
         let presets = builtin_presets();
         let sites: Vec<Value> = presets
@@ -635,16 +648,7 @@ impl PluginBackend for ResourceSourcePlugin {
                 let fallback = params
                     .get("instance_id")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|id| {
-                        self.instances
-                            .get(id)
-                            .and_then(|entry| match entry.value() {
-                                LiveSource::Hdhaven(src) => Some(src.clone()),
-                                _ => None,
-                            })
-                    });
+                    .and_then(|id| self.lookup_hdhaven_instance(id));
                 self.hdhaven_oauth.start_flow(&params, fallback.as_deref())
             }
             _ => Err(HexError::Unsupported(format!(
@@ -668,7 +672,12 @@ impl PluginBackend for ResourceSourcePlugin {
         match (self.kind, action.trim().to_ascii_lowercase().as_str()) {
             (SourceKind::Pt, "list_site_catalog") => Ok(Self::pt_catalog_response()),
             (SourceKind::Hdhaven, "complete_oauth_callback") => {
-                let resp = self.hdhaven_oauth.complete_callback(&params).await?;
+                let iid = self.hdhaven_oauth.resolve_instance_id(&params);
+                let existing = self.lookup_hdhaven_instance(&iid);
+                let resp = self
+                    .hdhaven_oauth
+                    .complete_callback(&params, existing.as_deref())
+                    .await?;
                 Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
             }
             (SourceKind::Hdhaven, "oauth_authorize_url") => {
@@ -710,7 +719,11 @@ impl PluginBackend for ResourceSourcePlugin {
                 obj.entry("instance_id".to_owned())
                     .or_insert_with(|| json!(id));
             }
-            let resp = self.hdhaven_oauth.complete_callback(&merged).await?;
+            let existing = self.lookup_hdhaven_instance(id);
+            let resp = self
+                .hdhaven_oauth
+                .complete_callback(&merged, existing.as_deref())
+                .await?;
             return Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })));
         }
 

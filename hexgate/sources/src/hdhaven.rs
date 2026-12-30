@@ -216,6 +216,48 @@ fn parse_account_line(raw_line: &str) -> Option<(Option<String>, String)> {
     None
 }
 
+/// 去掉 `oauth_account_label` 中用于概览展示的 `" 等 N 个账号"` 后缀，避免重复叠加。
+fn strip_multi_account_suffix(label: &str) -> &str {
+    let trimmed = label.trim();
+    if let Some(idx) = trimmed.rfind(" 等 ") {
+        let tail = &trimmed[idx + " 等 ".len()..];
+        if let Some(num_part) = tail.strip_suffix(" 个账号")
+            && !num_part.is_empty()
+            && num_part.chars().all(|c| c.is_ascii_digit())
+        {
+            return trimmed[..idx].trim();
+        }
+    }
+    trimmed
+}
+
+fn format_pool_account_line(label: &str, token: &str) -> String {
+    let clean_tok = strip_bearer_prefix(token);
+    let clean_lbl: String = strip_multi_account_suffix(label)
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' | '|' | '=' | ':' => ' ',
+            _ => c,
+        })
+        .collect();
+    let clean_lbl = clean_lbl.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean_lbl.is_empty() {
+        clean_tok.to_owned()
+    } else {
+        format!("{clean_lbl}:{clean_tok}")
+    }
+}
+
+fn format_oauth_summary_label(primary_label: &str, total_accounts: usize) -> String {
+    let base = strip_multi_account_suffix(primary_label);
+    let base = if base.is_empty() { "主账号" } else { base };
+    if total_accounts <= 1 {
+        base.to_owned()
+    } else {
+        format!("{base} 等 {total_accounts} 个账号")
+    }
+}
+
 /// 解析主 `access_token` 与多行 `accounts` 账号池并按 Token 自动去重。
 /// 返回 `(去重后的账号列表, 来自 accounts 字段的有效条目数)`。
 pub fn parse_hdhaven_accounts(
@@ -229,7 +271,7 @@ pub fn parse_hdhaven_accounts(
     let primary_tok = strip_bearer_prefix(primary_token);
     if !primary_tok.is_empty() {
         let label = {
-            let l = primary_label.trim();
+            let l = strip_multi_account_suffix(primary_label);
             if l.is_empty() {
                 "主账号".to_owned()
             } else {
@@ -821,6 +863,163 @@ impl HdhavenSource {
 
     pub fn account_count(&self) -> usize {
         self.accounts.len()
+    }
+
+    /// 将一次新的 OAuth 授权结果智能合并进当前实例账号池：
+    /// - 同账号（同 `user_number` 或同 Token）重新授权：原地刷新 Token；
+    /// - 不同账号（例如无痕窗口授权第 2/3/4... 个号）：保留原主账号并自动追加到 `accounts` 多账号池；
+    /// - 单主号失效（401）时重新授权：直接替换失效主号。
+    pub async fn plan_oauth_merge(
+        &self,
+        new_token: &str,
+        new_label: &str,
+        new_user_number: i64,
+    ) -> OAuthMergePlan {
+        let mut join_set = JoinSet::new();
+        for (idx, slot) in self.accounts.iter().enumerate() {
+            let cached_num = *slot.cached_user_number.lock().await;
+            if cached_num.is_some() {
+                continue;
+            }
+            let slot = Arc::clone(slot);
+            join_set.spawn(async move {
+                let res = slot
+                    .client
+                    .do_json::<HdhavenMe>(reqwest::Method::GET, "/me", &[], None)
+                    .await;
+                match res {
+                    Ok(me) => {
+                        slot.record_me(&me).await;
+                        (idx, false)
+                    }
+                    Err(HexError::Auth(_)) => (idx, true),
+                    Err(_) => (idx, false),
+                }
+            });
+        }
+
+        let mut auth_failed = vec![false; self.accounts.len()];
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, is_auth_err)) = joined
+                && idx < auth_failed.len()
+            {
+                auth_failed[idx] = is_auth_err;
+            }
+        }
+
+        let mut primary_opt: Option<(usize, &Arc<HdhavenAccountSlot>)> = None;
+        let mut extra_slots: Vec<(usize, &Arc<HdhavenAccountSlot>)> = Vec::new();
+        for (idx, slot) in self.accounts.iter().enumerate() {
+            if slot.is_primary && primary_opt.is_none() {
+                primary_opt = Some((idx, slot));
+            } else {
+                extra_slots.push((idx, slot));
+            }
+        }
+
+        let matches_slot = |slot_tok: &str, slot_num: Option<i64>| -> bool {
+            slot_tok == new_token || (new_user_number > 0 && slot_num == Some(new_user_number))
+        };
+
+        if let Some((p_idx, p_slot)) = primary_opt {
+            let p_num = *p_slot.cached_user_number.lock().await;
+            let replace_dead_primary = extra_slots.is_empty() && auth_failed[p_idx];
+            if matches_slot(&p_slot.client.access_token, p_num) || replace_dead_primary {
+                let total = 1 + extra_slots.len();
+                let summary_label = format_oauth_summary_label(new_label, total);
+                let mut persist_extra = serde_json::Map::new();
+                persist_extra.insert("access_token".into(), json!(new_token));
+                persist_extra.insert("oauth_account_label".into(), json!(summary_label));
+                return OAuthMergePlan {
+                    persist_extra,
+                    result_access_token: Some(new_token.to_owned()),
+                    result_accounts: None,
+                    summary_label,
+                    total_accounts: total,
+                    action_kind: "refresh_primary",
+                };
+            }
+
+            let mut lines: Vec<String> = Vec::with_capacity(extra_slots.len() + 1);
+            let mut replaced_extra = false;
+            for (_, slot) in &extra_slots {
+                let s_num = *slot.cached_user_number.lock().await;
+                if !replaced_extra && matches_slot(&slot.client.access_token, s_num) {
+                    lines.push(format_pool_account_line(new_label, new_token));
+                    replaced_extra = true;
+                } else {
+                    let lbl = slot.display_label().await;
+                    lines.push(format_pool_account_line(&lbl, &slot.client.access_token));
+                }
+            }
+            if !replaced_extra {
+                lines.push(format_pool_account_line(new_label, new_token));
+            }
+
+            let accounts_text = lines.join("\n");
+            let total = 1 + lines.len();
+            let primary_display = p_slot.display_label().await;
+            let summary_label = format_oauth_summary_label(&primary_display, total);
+            let mut persist_extra = serde_json::Map::new();
+            persist_extra.insert("accounts".into(), json!(accounts_text));
+            persist_extra.insert("oauth_account_label".into(), json!(summary_label));
+            return OAuthMergePlan {
+                persist_extra,
+                result_access_token: None,
+                result_accounts: Some(accounts_text),
+                summary_label,
+                total_accounts: total,
+                action_kind: if replaced_extra {
+                    "refresh_extra"
+                } else {
+                    "append_extra"
+                },
+            };
+        }
+
+        // 无主号但有 accounts 列表时：命中则原地刷新，否则设为新主号
+        let mut lines: Vec<String> = Vec::with_capacity(extra_slots.len());
+        let mut replaced_extra = false;
+        for (_, slot) in &extra_slots {
+            let s_num = *slot.cached_user_number.lock().await;
+            if !replaced_extra && matches_slot(&slot.client.access_token, s_num) {
+                lines.push(format_pool_account_line(new_label, new_token));
+                replaced_extra = true;
+            } else {
+                let lbl = slot.display_label().await;
+                lines.push(format_pool_account_line(&lbl, &slot.client.access_token));
+            }
+        }
+        if replaced_extra {
+            let accounts_text = lines.join("\n");
+            let total = lines.len();
+            let summary_label = format_oauth_summary_label(new_label, total);
+            let mut persist_extra = serde_json::Map::new();
+            persist_extra.insert("accounts".into(), json!(accounts_text));
+            persist_extra.insert("oauth_account_label".into(), json!(summary_label));
+            return OAuthMergePlan {
+                persist_extra,
+                result_access_token: None,
+                result_accounts: Some(accounts_text),
+                summary_label,
+                total_accounts: total,
+                action_kind: "refresh_extra",
+            };
+        }
+
+        let total = 1 + extra_slots.len();
+        let summary_label = format_oauth_summary_label(new_label, total);
+        let mut persist_extra = serde_json::Map::new();
+        persist_extra.insert("access_token".into(), json!(new_token));
+        persist_extra.insert("oauth_account_label".into(), json!(summary_label));
+        OAuthMergePlan {
+            persist_extra,
+            result_access_token: Some(new_token.to_owned()),
+            result_accounts: None,
+            summary_label,
+            total_accounts: total,
+            action_kind: "set_primary",
+        }
     }
 
     #[cfg(test)]
@@ -2191,6 +2390,17 @@ pub async fn exchange_oauth_code_action(params: &Value) -> Result<SourceActionRe
     })
 }
 
+/// OAuth 回调合并进实例多账号池后的写入计划。
+#[derive(Debug, Clone)]
+pub struct OAuthMergePlan {
+    pub persist_extra: serde_json::Map<String, Value>,
+    pub result_access_token: Option<String>,
+    pub result_accounts: Option<String>,
+    pub summary_label: String,
+    pub total_accounts: usize,
+    pub action_kind: &'static str,
+}
+
 #[derive(Debug, Clone)]
 enum HdhavenOAuthStatus {
     Pending,
@@ -2433,7 +2643,56 @@ impl HdhavenOAuthStore {
         }
     }
 
-    pub async fn complete_callback(&self, params: &Value) -> Result<SourceActionResponse> {
+    /// 从回调参数或会话存储中解析目标 `instance_id`（用于定位已有实例实现多账号智能追加）。
+    pub fn resolve_instance_id(&self, params: &Value) -> String {
+        if let Some(iid) = params
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return iid.to_owned();
+        }
+        let callback_raw = params
+            .get("callback_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let parsed_cb = parse_oauth_callback_input(callback_raw);
+        let sid_hint = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(parsed_cb.session_id);
+        if let Some(sid) = sid_hint
+            && let Some(sess) = self.sessions.get(&sid)
+            && !sess.instance_id.is_empty()
+        {
+            return sess.instance_id.clone();
+        }
+        let state_hint = params
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(parsed_cb.state);
+        if let Some(st) = state_hint
+            && let Some(sess) = self.sessions.get(&st)
+            && !sess.instance_id.is_empty()
+        {
+            return sess.instance_id.clone();
+        }
+        String::new()
+    }
+
+    pub async fn complete_callback(
+        &self,
+        params: &Value,
+        existing_source: Option<&HdhavenSource>,
+    ) -> Result<SourceActionResponse> {
         self.prune();
 
         let callback_raw = params
@@ -2692,29 +2951,104 @@ impl HdhavenOAuthStore {
             .scope
             .split_whitespace()
             .any(|s| s == "resources:unlock");
-        let message = if has_unlock {
-            format!("栖影授权成功（{account_label}），凭据已自动填入。")
+
+        let merge_plan = if let Some(src) = existing_source {
+            Some(
+                src.plan_oauth_merge(&tok.access_token, &account_label, user_number)
+                    .await,
+            )
         } else {
-            format!(
-                "栖影授权成功（{account_label}），但未包含「解锁资源」权限（resources:unlock），无法解锁分享链接；建议重新授权并在栖影网页手动勾选「解锁资源」。"
+            None
+        };
+
+        let (
+            oauth_account_label,
+            display_account,
+            total_accounts,
+            merge_action,
+            result_access_token,
+            result_accounts,
+            persist_extra,
+        ) = if let Some(plan) = merge_plan {
+            let display_acc = match plan.action_kind {
+                "append_extra" => {
+                    format!(
+                        "{account_label}（已追加到多账号池，共 {} 个账号）",
+                        plan.total_accounts
+                    )
+                }
+                "refresh_extra" => {
+                    format!(
+                        "{account_label}（已刷新多账号池中该号 Token，共 {} 个账号）",
+                        plan.total_accounts
+                    )
+                }
+                _ => plan.summary_label.clone(),
+            };
+            (
+                plan.summary_label,
+                display_acc,
+                plan.total_accounts,
+                plan.action_kind,
+                plan.result_access_token,
+                plan.result_accounts,
+                Value::Object(plan.persist_extra),
+            )
+        } else {
+            (
+                account_label.clone(),
+                account_label.clone(),
+                1usize,
+                "set_primary",
+                Some(tok.access_token.clone()),
+                None,
+                json!({
+                    "access_token": tok.access_token,
+                    "oauth_account_label": account_label,
+                }),
             )
         };
 
-        let data = json!({
-            "access_token": tok.access_token,
-            "oauth_account_label": account_label,
-            "account": account_label,
-            "nickname": nickname,
-            "user_number": user_number,
-            "token_type": tok.token_type,
-            "scope": tok.scope,
-            "has_unlock_scope": has_unlock,
-            "instance_id": instance_id,
-            "persist_extra": {
-                "access_token": tok.access_token,
-                "oauth_account_label": account_label,
+        let action_desc = match merge_action {
+            "append_extra" => {
+                format!("已保留原主账号并自动追加到多账号池（当前共 {total_accounts} 个账号）")
             }
-        });
+            "refresh_extra" => {
+                format!("已原地刷新多账号池中该账号 Token（当前共 {total_accounts} 个账号）")
+            }
+            "refresh_primary" if total_accounts > 1 => {
+                format!("已原地刷新主账号 Token（多账号池共 {total_accounts} 个账号保持不变）")
+            }
+            _ => "凭据已自动填入".to_owned(),
+        };
+        let message = if has_unlock {
+            format!("栖影授权成功（{account_label}），{action_desc}。")
+        } else {
+            format!(
+                "栖影授权成功（{account_label}），{action_desc}，但未包含「解锁资源」权限（resources:unlock），无法解锁分享链接；建议重新授权并在栖影网页手动勾选「解锁资源」。"
+            )
+        };
+
+        let mut data_map = serde_json::Map::new();
+        if let Some(tok_str) = result_access_token {
+            data_map.insert("access_token".into(), json!(tok_str));
+        }
+        if let Some(acc_text) = result_accounts {
+            data_map.insert("accounts".into(), json!(acc_text));
+        }
+        data_map.insert("oauth_account_label".into(), json!(oauth_account_label));
+        data_map.insert("account".into(), json!(display_account));
+        data_map.insert("authorized_account".into(), json!(account_label));
+        data_map.insert("nickname".into(), json!(nickname));
+        data_map.insert("user_number".into(), json!(user_number));
+        data_map.insert("token_type".into(), json!(tok.token_type));
+        data_map.insert("scope".into(), json!(tok.scope));
+        data_map.insert("has_unlock_scope".into(), json!(has_unlock));
+        data_map.insert("instance_id".into(), json!(instance_id));
+        data_map.insert("merge_action".into(), json!(merge_action));
+        data_map.insert("account_count".into(), json!(total_accounts));
+        data_map.insert("persist_extra".into(), persist_extra);
+        let data = Value::Object(data_map);
 
         if let Some(ref key) = session_key
             && let Some(mut entry) = self.sessions.get_mut(key)
@@ -3745,12 +4079,15 @@ mod tests {
         assert_eq!(store.poll_flow(&sid)["status"], "pending");
 
         let cb_res = store
-            .complete_callback(&json!({
-                "session_id": sid,
-                "code": "hdc_auto",
-                "state": sid,
-                "callback_url": format!("/api/plugins/hdhaven/oauth/callback/{sid}?code=hdc_auto&state={sid}")
-            }))
+            .complete_callback(
+                &json!({
+                    "session_id": sid,
+                    "code": "hdc_auto",
+                    "state": sid,
+                    "callback_url": format!("/api/plugins/hdhaven/oauth/callback/{sid}?code=hdc_auto&state={sid}")
+                }),
+                None,
+            )
             .await
             .unwrap();
         assert!(cb_res.ok);
@@ -3772,7 +4109,7 @@ mod tests {
         assert_eq!(polled["status"], "completed");
         assert_eq!(polled["result"]["access_token"], "hdt_for_hdc_auto");
         let repeated = store
-            .complete_callback(&json!({ "session_id": sid, "code": "hdc_auto" }))
+            .complete_callback(&json!({ "session_id": sid, "code": "hdc_auto" }), None)
             .await
             .unwrap();
         assert_eq!(repeated.data["access_token"], "hdt_for_hdc_auto");
@@ -3790,10 +4127,13 @@ mod tests {
             .unwrap();
         let sid2 = started2["session_id"].as_str().unwrap().to_owned();
         let manual_res = store
-            .complete_callback(&json!({
-                "session_id": sid2,
-                "callback_url": format!("https://lux.example.com/api/plugins/hdhaven/oauth/callback/{sid2}?code=hdc_manual&state={sid2}")
-            }))
+            .complete_callback(
+                &json!({
+                    "session_id": sid2,
+                    "callback_url": format!("https://lux.example.com/api/plugins/hdhaven/oauth/callback/{sid2}?code=hdc_manual&state={sid2}")
+                }),
+                None,
+            )
             .await
             .unwrap();
         assert!(manual_res.ok);
@@ -3813,11 +4153,14 @@ mod tests {
             .unwrap();
         let sid3 = started3["session_id"].as_str().unwrap().to_owned();
         let err = store
-            .complete_callback(&json!({
-                "session_id": sid3,
-                "error": "access_denied",
-                "error_description": "user cancelled"
-            }))
+            .complete_callback(
+                &json!({
+                    "session_id": sid3,
+                    "error": "access_denied",
+                    "error_description": "user cancelled"
+                }),
+                None,
+            )
             .await;
         assert!(err.is_err());
         assert_eq!(store.poll_flow(&sid3)["status"], "failed");
@@ -4174,5 +4517,245 @@ mod tests {
         assert!(diag.ok);
         assert_eq!(diag.sample_count, 1);
         assert_eq!(diag.checks.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_auto_appends_new_accounts_and_refreshes_existing_in_place() {
+        let app = Router::new()
+            .route(
+                "/api/openapi/oauth/token",
+                post(|Json(body): Json<Value>| async move {
+                    let code = body["code"].as_str().unwrap_or("");
+                    let (tok, user_no) = match code {
+                        "code_u2" => ("hdt_u2_v1", 2002),
+                        "code_u3" => ("hdt_u3_v1", 3003),
+                        "code_u1_refresh" => ("hdt_u1_v2", 1001),
+                        "code_u2_refresh" => ("hdt_u2_v2", 2002),
+                        _ => ("hdt_other", 9999),
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": tok,
+                            "token_type": "Bearer",
+                            "scope": "account:read checkin:write resources:read resources:unlock",
+                            "user_number": user_no
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/openapi/v1/me",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    match auth {
+                        "Bearer hdt_u1_v1" | "Bearer hdt_u1_v2" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "success": true,
+                                "data": { "user_number": 1001, "nickname": "大号", "points": 100 }
+                            })),
+                        ),
+                        "Bearer hdt_u2_v1" | "Bearer hdt_u2_v2" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "success": true,
+                                "data": { "user_number": 2002, "nickname": "二号", "points": 80 }
+                            })),
+                        ),
+                        "Bearer hdt_u3_v1" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "success": true,
+                                "data": { "user_number": 3003, "nickname": "三号", "points": 60 }
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "code": "INVALID_TOKEN", "message": "Token 失效" })),
+                        ),
+                    }
+                }),
+            );
+
+        let base_url = spawn_mock_server(app).await;
+        let store = HdhavenOAuthStore::new();
+
+        // 初始已有 1 个主账号（大号 #1001）
+        let src1 = HdhavenSource::from_config(HdhavenConfig {
+            id: "inst-1".into(),
+            base_url: base_url.clone(),
+            client_id: "cid".into(),
+            app_key: "hda_test".into(),
+            use_borrowed_app: false,
+            access_token: "hdt_u1_v1".into(),
+            oauth_account_label: "大号 (#1001)".into(),
+            accounts_raw: String::new(),
+            max_unlock_points: 0,
+            proxy_url: Some("direct".into()),
+            insecure_tls: false,
+            timeout_sec: 10,
+        })
+        .unwrap()
+        .with_min_gap(Duration::ZERO);
+
+        // 1) 无痕窗口授权不同账号（二号 #2002）：保留原主号，自动写入 accounts，且不覆写 access_token
+        let s1 = store
+            .start_flow(
+                &json!({
+                    "instance_id": "inst-1",
+                    "callback_origin": "http://127.0.0.1:2084",
+                    "base_url": base_url,
+                    "proxy_url": "direct"
+                }),
+                Some(&src1),
+            )
+            .unwrap();
+        let sid1 = s1["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            store.resolve_instance_id(&json!({ "session_id": sid1 })),
+            "inst-1"
+        );
+        let r1 = store
+            .complete_callback(
+                &json!({ "session_id": sid1, "code": "code_u2", "state": sid1 }),
+                Some(&src1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.data["merge_action"], "append_extra");
+        assert_eq!(r1.data["account_count"], 2);
+        assert!(r1.data.get("access_token").is_none());
+        assert!(r1.data["persist_extra"].get("access_token").is_none());
+        let accounts_after_2 = r1.data["persist_extra"]["accounts"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(accounts_after_2, "二号 (#2002):hdt_u2_v1");
+        assert_eq!(
+            r1.data["persist_extra"]["oauth_account_label"],
+            "大号 (#1001) 等 2 个账号"
+        );
+
+        // 2) 热重载为 2 账号实例后，再授权三号 #3003：保留二号并追加三号，标签更新为「等 3 个账号」
+        let src2 = HdhavenSource::from_config(HdhavenConfig {
+            id: "inst-1".into(),
+            base_url: base_url.clone(),
+            client_id: "cid".into(),
+            app_key: "hda_test".into(),
+            use_borrowed_app: false,
+            access_token: "hdt_u1_v1".into(),
+            oauth_account_label: "大号 (#1001) 等 2 个账号".into(),
+            accounts_raw: accounts_after_2,
+            max_unlock_points: 0,
+            proxy_url: Some("direct".into()),
+            insecure_tls: false,
+            timeout_sec: 10,
+        })
+        .unwrap()
+        .with_min_gap(Duration::ZERO);
+        assert_eq!(src2.account_count(), 2);
+
+        let s2 = store
+            .start_flow(
+                &json!({
+                    "instance_id": "inst-1",
+                    "callback_origin": "http://127.0.0.1:2084",
+                    "base_url": base_url,
+                    "proxy_url": "direct"
+                }),
+                Some(&src2),
+            )
+            .unwrap();
+        let sid2 = s2["session_id"].as_str().unwrap().to_owned();
+        let r2 = store
+            .complete_callback(
+                &json!({ "session_id": sid2, "code": "code_u3", "state": sid2 }),
+                Some(&src2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.data["merge_action"], "append_extra");
+        assert_eq!(r2.data["account_count"], 3);
+        assert!(r2.data["persist_extra"].get("access_token").is_none());
+        let accounts_after_3 = r2.data["persist_extra"]["accounts"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            accounts_after_3,
+            "二号 (#2002):hdt_u2_v1\n三号 (#3003):hdt_u3_v1"
+        );
+        assert_eq!(
+            r2.data["persist_extra"]["oauth_account_label"],
+            "大号 (#1001) 等 3 个账号"
+        );
+
+        // 3) 3 账号实例下重新授权同一主号（大号 #1001）：原地刷新主 access_token，不动 accounts
+        let src3 = HdhavenSource::from_config(HdhavenConfig {
+            id: "inst-1".into(),
+            base_url: base_url.clone(),
+            client_id: "cid".into(),
+            app_key: "hda_test".into(),
+            use_borrowed_app: false,
+            access_token: "hdt_u1_v1".into(),
+            oauth_account_label: "大号 (#1001) 等 3 个账号".into(),
+            accounts_raw: accounts_after_3,
+            max_unlock_points: 0,
+            proxy_url: Some("direct".into()),
+            insecure_tls: false,
+            timeout_sec: 10,
+        })
+        .unwrap()
+        .with_min_gap(Duration::ZERO);
+        assert_eq!(src3.account_count(), 3);
+
+        let s3 = store
+            .start_flow(
+                &json!({ "instance_id": "inst-1", "base_url": base_url, "proxy_url": "direct" }),
+                Some(&src3),
+            )
+            .unwrap();
+        let sid3 = s3["session_id"].as_str().unwrap().to_owned();
+        let r3 = store
+            .complete_callback(
+                &json!({ "session_id": sid3, "code": "code_u1_refresh", "state": sid3 }),
+                Some(&src3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.data["merge_action"], "refresh_primary");
+        assert_eq!(r3.data["persist_extra"]["access_token"], "hdt_u1_v2");
+        assert!(r3.data["persist_extra"].get("accounts").is_none());
+        assert_eq!(
+            r3.data["persist_extra"]["oauth_account_label"],
+            "大号 (#1001) 等 3 个账号"
+        );
+
+        // 4) 3 账号实例下重新授权已存在的附加号（二号 #2002）：原地替换二号行，不产生重复，不动主号
+        let s4 = store
+            .start_flow(
+                &json!({ "instance_id": "inst-1", "base_url": base_url, "proxy_url": "direct" }),
+                Some(&src3),
+            )
+            .unwrap();
+        let sid4 = s4["session_id"].as_str().unwrap().to_owned();
+        let r4 = store
+            .complete_callback(
+                &json!({ "session_id": sid4, "code": "code_u2_refresh", "state": sid4 }),
+                Some(&src3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.data["merge_action"], "refresh_extra");
+        assert_eq!(r4.data["account_count"], 3);
+        assert!(r4.data["persist_extra"].get("access_token").is_none());
+        assert_eq!(
+            r4.data["persist_extra"]["accounts"],
+            "二号 (#2002):hdt_u2_v2\n三号 (#3003):hdt_u3_v1"
+        );
     }
 }
