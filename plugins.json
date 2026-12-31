@@ -86,7 +86,7 @@
   {
     "id": "org.lux.notifier.wecom-app",
     "binary": "lux-plugin-notifier-wecom-app",
-    "version": "0.1.4",
+    "version": "0.1.5",
     "manifest": "manifests/org.lux.notifier.wecom-app.json"
   },
   {

@@ -466,9 +466,15 @@ async fn delivers_a_text_message_without_leaking_the_credential()
         requests[0]["body"],
         json!({
             "touser": "@all",
-            "msgtype": "text",
+            "msgtype": "news",
             "agentid": 1_000_002,
-            "text": {"content": "媒体新增\n\n新增媒体：2 个\n媒体库：电影"},
+            "news": {
+                "articles": [{
+                    "title": "媒体新增",
+                    "description": "新增媒体：2 个\n媒体库：电影",
+                    "url": "https://work.weixin.qq.com",
+                }]
+            },
         })
     );
     Ok(())
@@ -1282,6 +1288,51 @@ async fn sends_news_article_when_image_url_is_provided() -> Result<(), Box<dyn s
         "https://image.tmdb.org/t/p/w500/poster.jpg"
     );
     assert_eq!(article["url"], "https://lux.example.com/admin/discover");
+    assert_log_has_no_credentials(&stderr);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sends_news_article_without_picurl_when_only_detail_url_is_provided()
+-> Result<(), Box<dyn std::error::Error>> {
+    let upstream = Upstream::default();
+    let app = Router::new()
+        .route("/cgi-bin/gettoken", upstream.token_handler(TOKEN_ONE))
+        .route(
+            "/cgi-bin/message/send",
+            upstream.send_handler(json!({"errcode": 0, "msgid": "msg-news-2"})),
+        );
+    let (base, server) = spawn_server(app).await?;
+    let mut plugin = Plugin::start().await?;
+
+    let mut params = send_params(api_base_config(&base), json!(TEST_SECRET));
+    params["event"]["eventType"] = json!("PLAYBACK_STOPPED");
+    params["event"]["data"] = json!({
+        "title": "⏹️ 大佬 停止播放 · 雪中悍刀行 · 第2集",
+        "content": "○○○○○○○○○○ 4.3% · 01:21 / 31:15\n媒体库：每日更新",
+        "detailUrl": "https://lux.example.com/item/ep-2",
+    });
+
+    let result = plugin.send("news-no-image", params).await?;
+    let stderr = plugin.finish().await?;
+    server.abort();
+
+    assert_eq!(result.status, NotificationSendStatus::Delivered);
+    let requests = upstream.send_requests();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0]["body"];
+    assert_eq!(body["msgtype"], "news");
+    let article = &body["news"]["articles"][0];
+    assert_eq!(article["title"], "⏹️ 大佬 停止播放 · 雪中悍刀行 · 第2集");
+    assert_eq!(
+        article["description"],
+        "○○○○○○○○○○ 4.3% · 01:21 / 31:15\n媒体库：每日更新"
+    );
+    assert_eq!(article["url"], "https://lux.example.com/item/ep-2");
+    assert!(
+        article.get("picurl").is_none(),
+        "picurl must be omitted when no image is available"
+    );
     assert_log_has_no_credentials(&stderr);
     Ok(())
 }

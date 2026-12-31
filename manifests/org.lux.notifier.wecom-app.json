@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "id": "org.lux.notifier.wecom-app",
   "name": "企业微信应用通知",
-  "description": "通过企业微信自建应用发送文本与图文卡片通知，配合 Lux 宿主支持双向回调指令与自定义菜单",
+  "description": "通过企业微信自建应用发送图文卡片通知，配合 Lux 宿主支持双向回调指令与自定义菜单",
   "version": "__VERSION__",
   "apiVersion": 1,
   "runtime": {
