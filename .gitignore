@@ -4,6 +4,7 @@
 /dist-hexgate/
 /hexgate-artifacts/
 /.tmp/
+/.cargo-home/
 __pycache__/
 .DS_Store
 
