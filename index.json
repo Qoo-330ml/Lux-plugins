@@ -840,6 +840,41 @@
       ]
     },
     {
+      "id": "org.lux.payment-economy",
+      "name": "支付与积分体系",
+      "description": "完全独立的会员套餐、XorPay / EPay 支付收银与对账、积分签到/商城/口令红包、宽限期自动封禁与求片积分计费插件（ADR-059）。",
+      "type": "general",
+      "category": "INTEGRATION",
+      "version": "0.1.0",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "ui.panel",
+        "http.public_webhook",
+        "quota.charge_hook"
+      ],
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.payment-economy/org.lux.payment-economy-0.1.0-linux-aarch64.zip",
+          "sha256": "01a96e890d7b6dd3e32c5fe08ce991ba556e5d0cb2317d0bbe11dce2b98392fc"
+        },
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.payment-economy/org.lux.payment-economy-0.1.0-linux-x86_64.zip",
+          "sha256": "9e21a6db64e95f0f273b07ae5056cbea0056077ab328d23aa6c9d6d56908643f"
+        }
+      ]
+    },
+    {
       "id": "org.lux.qoo-ip138",
       "name": "ip138 IP归属地查询",
       "description": "通过 ipshudi.com 查询公网 IP 的归属地信息。",
