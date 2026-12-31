@@ -775,10 +775,10 @@
     {
       "id": "org.lux.notifier.wecom-app",
       "name": "企业微信应用通知",
-      "description": "通过企业微信自建应用发送文本通知",
+      "description": "通过企业微信自建应用发送图文卡片通知，配合 Lux 宿主支持双向回调指令与自定义菜单",
       "type": "notification",
       "category": "NOTIFICATION",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "runtime": "process",
       "transport": "uds-http",
       "providerKey": null,
@@ -794,14 +794,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.wecom-app/org.lux.notifier.wecom-app-0.1.4-linux-aarch64.zip",
-          "sha256": "dbba464b47ce1fde127f4e74b1ebc411f21e5b8390f6c1b0e576088b36b831be"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.wecom-app/org.lux.notifier.wecom-app-0.1.5-linux-aarch64.zip",
+          "sha256": "2056b733ca651952faf7af5bc2ddc498fae9b361e2d7533e84d90e69393610de"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.wecom-app/org.lux.notifier.wecom-app-0.1.4-linux-x86_64.zip",
-          "sha256": "9cb7ba5075818855fd90d8abd77b98822129f5ec4bfba6875efe5186cc76e077"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.wecom-app/org.lux.notifier.wecom-app-0.1.5-linux-x86_64.zip",
+          "sha256": "d027a29f05f1d524740de6edd5d15e7d13423973f2e08c626a4b7df346bf2124"
         }
       ]
     },
