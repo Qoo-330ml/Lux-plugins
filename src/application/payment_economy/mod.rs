@@ -119,7 +119,8 @@ impl PaymentEconomyService {
     pub fn apply_host_config_value(&self, val: &Value) {
         let mut guard = self.settings.write().unwrap_or_else(|err| err.into_inner());
         guard.merge_from_host_config_value(val);
-        if let Ok(key) = resolve_provisioning_key(self.store.state_dir(), &guard.provisioning_secret)
+        if let Ok(key) =
+            resolve_provisioning_key(self.store.state_dir(), &guard.provisioning_secret)
         {
             *self
                 .provisioning_key
@@ -252,31 +253,55 @@ impl PaymentEconomyService {
             "plugin.shutdown" => PluginResponse::ok(req.id, json!({ "acknowledged": true })),
             "quota.reserve" => match serde_json::from_value::<QuotaReserveRequest>(req.params) {
                 Ok(parsed) => match self.economy.quota_reserve(parsed).await {
-                    Ok(res) => PluginResponse::ok(req.id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                    Ok(res) => {
+                        PluginResponse::ok(req.id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
                     Err(err) => rpc_err(req.id, "QUOTA_ERROR", err),
                 },
-                Err(err) => rpc_err(req.id, "INVALID_PARAMS", format!("解析 quota.reserve 参数失败: {err}")),
+                Err(err) => rpc_err(
+                    req.id,
+                    "INVALID_PARAMS",
+                    format!("解析 quota.reserve 参数失败: {err}"),
+                ),
             },
             "quota.commit" => match serde_json::from_value::<QuotaCommitRequest>(req.params) {
                 Ok(parsed) => match self.economy.quota_commit(parsed).await {
-                    Ok(res) => PluginResponse::ok(req.id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                    Ok(res) => {
+                        PluginResponse::ok(req.id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
                     Err(err) => rpc_err(req.id, "QUOTA_ERROR", err),
                 },
-                Err(err) => rpc_err(req.id, "INVALID_PARAMS", format!("解析 quota.commit 参数失败: {err}")),
+                Err(err) => rpc_err(
+                    req.id,
+                    "INVALID_PARAMS",
+                    format!("解析 quota.commit 参数失败: {err}"),
+                ),
             },
             "quota.refund" => match serde_json::from_value::<QuotaRefundRequest>(req.params) {
                 Ok(parsed) => match self.economy.quota_refund(parsed).await {
-                    Ok(res) => PluginResponse::ok(req.id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                    Ok(res) => {
+                        PluginResponse::ok(req.id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
                     Err(err) => rpc_err(req.id, "QUOTA_ERROR", err),
                 },
-                Err(err) => rpc_err(req.id, "INVALID_PARAMS", format!("解析 quota.refund 参数失败: {err}")),
+                Err(err) => rpc_err(
+                    req.id,
+                    "INVALID_PARAMS",
+                    format!("解析 quota.refund 参数失败: {err}"),
+                ),
             },
             "quota.balance" => match serde_json::from_value::<QuotaBalanceRequest>(req.params) {
                 Ok(parsed) => match self.economy.quota_balance(parsed).await {
-                    Ok(res) => PluginResponse::ok(req.id, serde_json::to_value(res).unwrap_or(Value::Null)),
+                    Ok(res) => {
+                        PluginResponse::ok(req.id, serde_json::to_value(res).unwrap_or(Value::Null))
+                    }
                     Err(err) => rpc_err(req.id, "QUOTA_ERROR", err),
                 },
-                Err(err) => rpc_err(req.id, "INVALID_PARAMS", format!("解析 quota.balance 参数失败: {err}")),
+                Err(err) => rpc_err(
+                    req.id,
+                    "INVALID_PARAMS",
+                    format!("解析 quota.balance 参数失败: {err}"),
+                ),
             },
             other => rpc_err(req.id, "METHOD_NOT_FOUND", format!("不支持的方法: {other}")),
         }

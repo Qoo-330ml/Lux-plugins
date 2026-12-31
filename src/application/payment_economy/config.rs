@@ -113,11 +113,7 @@ impl Default for PaymentGatewaySettings {
 impl PaymentGatewaySettings {
     pub fn effective_provider(&self) -> String {
         let p = self.provider.trim().to_ascii_lowercase();
-        if p.is_empty() {
-            "xorpay".to_owned()
-        } else {
-            p
-        }
+        if p.is_empty() { "xorpay".to_owned() } else { p }
     }
 
     pub fn effective_xorpay_api_base(&self) -> String {
@@ -455,8 +451,7 @@ pub fn resolve_provisioning_key(
         }
     }
 
-    std::fs::create_dir_all(state_dir)
-        .map_err(|err| format!("创建插件状态目录失败: {err}"))?;
+    std::fs::create_dir_all(state_dir).map_err(|err| format!("创建插件状态目录失败: {err}"))?;
     let mut key = [0u8; 32];
     OsRng.fill_bytes(&mut key);
     let encoded = hex::encode(key);
@@ -475,8 +470,8 @@ pub fn write_private_json_file<T: Serialize>(path: &Path, value: &T) -> Result<(
         std::fs::create_dir_all(parent).map_err(|err| format!("创建目录失败: {err}"))?;
     }
     let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(value)
-        .map_err(|err| format!("序列化配置文件失败: {err}"))?;
+    let data =
+        serde_json::to_vec_pretty(value).map_err(|err| format!("序列化配置文件失败: {err}"))?;
     std::fs::write(&tmp, data).map_err(|err| format!("写入临时配置文件失败: {err}"))?;
     #[cfg(unix)]
     {

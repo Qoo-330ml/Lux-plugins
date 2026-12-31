@@ -15,9 +15,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
-use super::config::{
-    EconomySettings, PaymentGatewaySettings, write_private_json_file,
-};
+use super::config::{EconomySettings, PaymentGatewaySettings, write_private_json_file};
 
 const SCHEMA_STATEMENTS: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS user_wallets (
@@ -310,12 +308,13 @@ impl PaymentEconomyStore {
     }
 
     pub async fn load_economy_settings(&self) -> EconomySettings {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT value FROM economy_settings WHERE key = 'economy_settings_json'")
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT value FROM economy_settings WHERE key = 'economy_settings_json'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
         if let Some((raw,)) = row
             && let Ok(parsed) = serde_json::from_str::<EconomySettings>(&raw)
         {
@@ -325,8 +324,8 @@ impl PaymentEconomyStore {
     }
 
     pub async fn save_economy_settings(&self, settings: &EconomySettings) -> Result<(), String> {
-        let raw = serde_json::to_string(settings)
-            .map_err(|err| format!("序列化积分设置失败: {err}"))?;
+        let raw =
+            serde_json::to_string(settings).map_err(|err| format!("序列化积分设置失败: {err}"))?;
         sqlx::query(
             "INSERT INTO economy_settings (key, value, updated_at) VALUES ('economy_settings_json', ?, CURRENT_TIMESTAMP)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",

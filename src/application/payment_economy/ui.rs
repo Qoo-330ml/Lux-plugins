@@ -17,12 +17,8 @@ use serde_json::json;
 
 use super::{
     PaymentEconomyService,
-    config::{
-        EconomySettings, PLUGIN_ID, PLUGIN_VERSION, UpdatePaymentGatewaySettingsRequest,
-    },
-    economy::{
-        CreateAdminCouponRequest, CreateUserRedPacketRequest, SavePointsShopItemRequest,
-    },
+    config::{EconomySettings, PLUGIN_ID, PLUGIN_VERSION, UpdatePaymentGatewaySettingsRequest},
+    economy::{CreateAdminCouponRequest, CreateUserRedPacketRequest, SavePointsShopItemRequest},
     payment::{CreateOrderInput, RefundOrderInput, SavePaymentProductRequest},
 };
 
@@ -41,31 +37,73 @@ pub fn build_ui_router(service: Arc<PaymentEconomyService>) -> Router {
         .route("/public/pay", get(serve_public_pay_html))
         // Admin APIs (require X-Lux-Actor-Role: admin)
         .route("/admin/api/overview", get(admin_overview))
-        .route("/admin/api/settings/payment", put(admin_update_payment_settings))
-        .route("/admin/api/settings/economy", put(admin_update_economy_settings))
-        .route("/admin/api/products", get(admin_list_products).post(admin_save_product))
+        .route(
+            "/admin/api/settings/payment",
+            put(admin_update_payment_settings),
+        )
+        .route(
+            "/admin/api/settings/economy",
+            put(admin_update_economy_settings),
+        )
+        .route(
+            "/admin/api/products",
+            get(admin_list_products).post(admin_save_product),
+        )
         .route("/admin/api/products/seed", post(admin_seed_products))
         .route("/admin/api/products/{id}", delete(admin_delete_product))
         .route("/admin/api/orders", get(admin_list_orders))
-        .route("/admin/api/orders/{order_id}/events", get(admin_order_events))
-        .route("/admin/api/orders/{order_id}/resync", post(admin_resync_order))
-        .route("/admin/api/orders/{order_id}/retry-grant", post(admin_retry_grant))
-        .route("/admin/api/orders/{order_id}/close", post(admin_close_order))
-        .route("/admin/api/orders/{order_id}/refund", post(admin_refund_order))
+        .route(
+            "/admin/api/orders/{order_id}/events",
+            get(admin_order_events),
+        )
+        .route(
+            "/admin/api/orders/{order_id}/resync",
+            post(admin_resync_order),
+        )
+        .route(
+            "/admin/api/orders/{order_id}/retry-grant",
+            post(admin_retry_grant),
+        )
+        .route(
+            "/admin/api/orders/{order_id}/close",
+            post(admin_close_order),
+        )
+        .route(
+            "/admin/api/orders/{order_id}/refund",
+            post(admin_refund_order),
+        )
         .route("/admin/api/reconcile/run", post(admin_run_reconcile))
         .route("/admin/api/reconcile/anomalies", get(admin_list_anomalies))
-        .route("/admin/api/reconcile/repair-stock", post(admin_repair_stock))
-        .route("/admin/api/reconcile/export.csv", get(admin_export_reconcile_csv))
-        .route("/admin/api/shop", get(admin_list_shop).post(admin_save_shop))
+        .route(
+            "/admin/api/reconcile/repair-stock",
+            post(admin_repair_stock),
+        )
+        .route(
+            "/admin/api/reconcile/export.csv",
+            get(admin_export_reconcile_csv),
+        )
+        .route(
+            "/admin/api/shop",
+            get(admin_list_shop).post(admin_save_shop),
+        )
         .route("/admin/api/shop/seed", post(admin_seed_shop))
         .route("/admin/api/shop/{id}", delete(admin_delete_shop))
-        .route("/admin/api/coupons", get(admin_list_coupons).post(admin_create_coupon))
+        .route(
+            "/admin/api/coupons",
+            get(admin_list_coupons).post(admin_create_coupon),
+        )
         .route("/admin/api/coupons/{id}/toggle", post(admin_toggle_coupon))
         .route("/admin/api/transactions", get(admin_list_transactions))
         .route("/admin/api/airdrop", post(admin_airdrop))
         .route("/admin/api/grace/run", post(admin_run_grace))
-        .route("/admin/api/users/{user_id}/summary", get(admin_user_summary))
-        .route("/admin/api/users/{user_id}/adjust-points", post(admin_user_adjust_points))
+        .route(
+            "/admin/api/users/{user_id}/summary",
+            get(admin_user_summary),
+        )
+        .route(
+            "/admin/api/users/{user_id}/adjust-points",
+            post(admin_user_adjust_points),
+        )
         // User Portal APIs (require X-Lux-Actor-Id, strictly scoped to actor)
         .route("/portal/api/me", get(portal_me))
         .route("/portal/api/checkin", post(portal_checkin))
@@ -73,13 +111,19 @@ pub fn build_ui_router(service: Arc<PaymentEconomyService>) -> Router {
         .route("/portal/api/coupons/claim", post(portal_claim_coupon))
         .route("/portal/api/coupons/create", post(portal_create_redpacket))
         .route("/portal/api/unban", post(portal_self_unban))
-        .route("/portal/api/preview-discount", post(portal_preview_discount))
+        .route(
+            "/portal/api/preview-discount",
+            post(portal_preview_discount),
+        )
         .route("/portal/api/orders", post(portal_create_order))
         // Public Checkout APIs (rate-limited, no admin/user data leaked)
         .route("/public/pay/api/products", get(public_list_products))
         .route("/public/pay/api/orders", post(public_create_order))
         .route("/public/pay/api/orders/{order_id}", get(public_get_order))
-        .route("/public/pay/api/orders/{order_id}/refresh", post(public_refresh_order))
+        .route(
+            "/public/pay/api/orders/{order_id}/refresh",
+            post(public_refresh_order),
+        )
         .with_state(service)
 }
 
@@ -128,7 +172,11 @@ fn require_admin(headers: &HeaderMap) -> Result<String, Response> {
         return Ok(actor);
     }
     let uname = header_str(headers, "x-lux-actor-username");
-    Ok(if uname.is_empty() { "admin".to_owned() } else { uname })
+    Ok(if uname.is_empty() {
+        "admin".to_owned()
+    } else {
+        uname
+    })
 }
 
 struct ActorContext {
@@ -326,9 +374,11 @@ async fn admin_list_orders(
         )
         .await
     {
-        Ok((orders, total)) => {
-            (StatusCode::OK, Json(json!({ "orders": orders, "total": total }))).into_response()
-        }
+        Ok((orders, total)) => (
+            StatusCode::OK,
+            Json(json!({ "orders": orders, "total": total })),
+        )
+            .into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
@@ -394,7 +444,11 @@ async fn admin_close_order(
         Err(resp) => return resp,
     };
     let reason = body.map(|b| b.0.reason).unwrap_or_default();
-    match service.payment().close_order(&order_id, &actor, &reason).await {
+    match service
+        .payment()
+        .close_order(&order_id, &actor, &reason)
+        .await
+    {
         Ok(order) => (StatusCode::OK, Json(json!({ "order": order }))).into_response(),
         Err(err) => api_error(StatusCode::BAD_REQUEST, err),
     }
@@ -614,9 +668,11 @@ async fn admin_list_transactions(
         .list_transactions(q.user_id.as_deref(), q.limit.unwrap_or(50))
         .await
     {
-        Ok(transactions) => {
-            (StatusCode::OK, Json(json!({ "transactions": transactions }))).into_response()
-        }
+        Ok(transactions) => (
+            StatusCode::OK,
+            Json(json!({ "transactions": transactions })),
+        )
+            .into_response(),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
@@ -793,7 +849,11 @@ async fn portal_me(
     } else {
         actor.username.clone()
     };
-    let wallet = match service.economy().get_or_init_wallet(&actor.user_id, &uname).await {
+    let wallet = match service
+        .economy()
+        .get_or_init_wallet(&actor.user_id, &uname)
+        .await
+    {
         Ok(w) => w,
         Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
@@ -1002,10 +1062,10 @@ async fn public_list_products(
 ) -> Response {
     let settings = service.current_settings();
     let ip = client_ip_from_headers(&headers);
-    if !service
-        .limiter()
-        .allow(&format!("pub-list:{ip}"), settings.rate_limit_per_ip_per_min.clamp(5, 300))
-    {
+    if !service.limiter().allow(
+        &format!("pub-list:{ip}"),
+        settings.rate_limit_per_ip_per_min.clamp(5, 300),
+    ) {
         return api_error(StatusCode::TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试");
     }
     let products = match service.payment().list_products(true).await {
@@ -1032,10 +1092,10 @@ async fn public_create_order(
 ) -> Response {
     let settings = service.current_settings();
     let ip = client_ip_from_headers(&headers);
-    if !service
-        .limiter()
-        .allow(&format!("pub-order:{ip}"), settings.rate_limit_per_ip_per_min.clamp(5, 300))
-    {
+    if !service.limiter().allow(
+        &format!("pub-order:{ip}"),
+        settings.rate_limit_per_ip_per_min.clamp(5, 300),
+    ) {
         return api_error(StatusCode::TOO_MANY_REQUESTS, "下单过于频繁，请稍后再试");
     }
     match service.payment().create_order(input, None, None, &ip).await {

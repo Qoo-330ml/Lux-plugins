@@ -13,7 +13,10 @@ use sqlx::{FromRow, SqlitePool};
 
 use super::{
     config::{EconomySettings, PLUGIN_ID, PaymentGatewaySettings},
-    economy::{BAN_REASON_EXPIRED_GRACE, EconomyEngine, PointsDiscountQuote, calculate_points_discount, extend_expiry_timestamp},
+    economy::{
+        BAN_REASON_EXPIRED_GRACE, EconomyEngine, PointsDiscountQuote, calculate_points_discount,
+        extend_expiry_timestamp,
+    },
     gateways::{
         CreatePayRequest, ProvisioningPayload, REMOTE_STATUS_EXPIRED, REMOTE_STATUS_PAID,
         XorPayClient, build_epay_pay_url, cents_to_yuan, constant_time_eq_ascii_ignore_case,
@@ -351,7 +354,10 @@ impl PaymentEngine {
         .await;
     }
 
-    pub async fn list_products(&self, only_enabled: bool) -> Result<Vec<PaymentProductRow>, String> {
+    pub async fn list_products(
+        &self,
+        only_enabled: bool,
+    ) -> Result<Vec<PaymentProductRow>, String> {
         let sql = if only_enabled {
             "SELECT id, name, description, product_type, price_cents, currency, duration_days,
                     group_id, library_scope, allowed_library_ids_json, badge, features_json,
@@ -562,7 +568,12 @@ impl PaymentEngine {
             .ok_or_else(|| "商品不存在或已下架".to_owned())?;
         let economy_settings = self.economy.settings().await;
         let available = match actor_user_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(uid) => self.economy.get_or_init_wallet(uid, "").await?.balance_granules,
+            Some(uid) => {
+                self.economy
+                    .get_or_init_wallet(uid, "")
+                    .await?
+                    .balance_granules
+            }
             None => 0,
         };
         Ok(calculate_points_discount(
@@ -651,7 +662,9 @@ impl PaymentEngine {
             .await
             .unwrap_or((0,));
             if pending >= pending_limit {
-                return Err(format!("您有 {pending} 笔未支付订单，请先完成或等待超时后再下单"));
+                return Err(format!(
+                    "您有 {pending} 笔未支付订单，请先完成或等待超时后再下单"
+                ));
             }
         } else if !client_ip.trim().is_empty() {
             let (pending,): (i64,) = sqlx::query_as(
@@ -675,7 +688,9 @@ impl PaymentEngine {
             "plan_new" => {
                 let uname = input.username.trim();
                 if !is_valid_plan_new_username(uname) {
-                    return Err("用户名需为 3-32 位字母/数字/下划线/连字符，且不能使用保留名".to_owned());
+                    return Err(
+                        "用户名需为 3-32 位字母/数字/下划线/连字符，且不能使用保留名".to_owned(),
+                    );
                 }
                 if input.password.len() < 6 || input.password.len() > 128 {
                     return Err("密码长度需在 6-128 个字符之间".to_owned());
@@ -697,16 +712,16 @@ impl PaymentEngine {
                 target_username = uname.to_owned();
             }
             "plan_renew" | "points_topup" | "group_upgrade" => {
-                let resolved = if let Some(uid) = actor_user_id.map(str::trim).filter(|s| !s.is_empty())
-                {
-                    self.host.get_user(uid).await?
-                } else if !input.username.trim().is_empty() {
-                    self.host
-                        .resolve_user_by_username(input.username.trim())
-                        .await?
-                } else {
-                    return Err("请先登录或填写要充值的用户名".to_owned());
-                };
+                let resolved =
+                    if let Some(uid) = actor_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+                        self.host.get_user(uid).await?
+                    } else if !input.username.trim().is_empty() {
+                        self.host
+                            .resolve_user_by_username(input.username.trim())
+                            .await?
+                    } else {
+                        return Err("请先登录或填写要充值的用户名".to_owned());
+                    };
                 let Some(user) = resolved else {
                     return Err("未找到目标用户，请核对用户名".to_owned());
                 };
@@ -739,9 +754,9 @@ impl PaymentEngine {
         let economy_settings: EconomySettings = self.economy.settings().await;
         let can_use_points = input.use_points > 0
             && product.product_type != "points_topup"
-            && actor_user_id
-                .map(str::trim)
-                .is_some_and(|uid| !uid.is_empty() && (target_user_id.is_empty() || uid == target_user_id));
+            && actor_user_id.map(str::trim).is_some_and(|uid| {
+                !uid.is_empty() && (target_user_id.is_empty() || uid == target_user_id)
+            });
 
         let quote = if can_use_points {
             let uid = actor_user_id.unwrap_or("");
@@ -750,7 +765,12 @@ impl PaymentEngine {
                 .get_or_init_wallet(uid, actor_username.unwrap_or(&target_username))
                 .await?
                 .balance_granules;
-            calculate_points_discount(&economy_settings, product.price_cents, bal, input.use_points)
+            calculate_points_discount(
+                &economy_settings,
+                product.price_cents,
+                bal,
+                input.use_points,
+            )
         } else {
             PointsDiscountQuote {
                 requested_points: 0,
@@ -849,7 +869,8 @@ impl PaymentEngine {
                 0
             },
         };
-        let entitlement_json = serde_json::to_string(&entitlement_snapshot).unwrap_or_else(|_| "{}".to_owned());
+        let entitlement_json =
+            serde_json::to_string(&entitlement_snapshot).unwrap_or_else(|_| "{}".to_owned());
 
         let mut provider_order_id = String::new();
         let mut qr_code = String::new();
@@ -858,9 +879,7 @@ impl PaymentEngine {
 
         if final_amount > 0 {
             let notify_url = if !public_base.is_empty() {
-                format!(
-                    "{public_base}/api/v1/public/plugins/{PLUGIN_ID}/webhook/{provider}"
-                )
+                format!("{public_base}/api/v1/public/plugins/{PLUGIN_ID}/webhook/{provider}")
             } else {
                 String::new()
             };
@@ -980,8 +999,7 @@ impl PaymentEngine {
             if stock_reserved {
                 self.release_stock(&product.id).await;
             }
-            if points_held
-                && let Some(uid) = actor_user_id.map(str::trim).filter(|s| !s.is_empty())
+            if points_held && let Some(uid) = actor_user_id.map(str::trim).filter(|s| !s.is_empty())
             {
                 let _ = self
                     .economy
@@ -1204,7 +1222,11 @@ impl PaymentEngine {
         if updated.rows_affected() > 0 {
             self.record_event(
                 order_id,
-                if is_late { "late_payment_confirmed" } else { "payment_confirmed" },
+                if is_late {
+                    "late_payment_confirmed"
+                } else {
+                    "payment_confirmed"
+                },
                 actor,
                 &format!("支付已确认（来源：{verify_source}）"),
                 json!({ "providerOrderId": provider_order_id, "latePayment": is_late }),
@@ -1236,7 +1258,11 @@ impl PaymentEngine {
             .ok_or_else(|| "订单不存在".to_owned())
     }
 
-    pub async fn fulfill_order(&self, order_id: &str, actor: &str) -> Result<PaymentOrderRow, String> {
+    pub async fn fulfill_order(
+        &self,
+        order_id: &str,
+        actor: &str,
+    ) -> Result<PaymentOrderRow, String> {
         let claimed = sqlx::query(
             "UPDATE payment_orders
              SET grant_status = 'granting',
@@ -1260,14 +1286,15 @@ impl PaymentEngine {
             .get_order(order_id)
             .await?
             .ok_or_else(|| "订单不存在".to_owned())?;
-        let snapshot: EntitlementSnapshot =
-            serde_json::from_str(&order.entitlement_snapshot_json).unwrap_or(EntitlementSnapshot {
+        let snapshot: EntitlementSnapshot = serde_json::from_str(&order.entitlement_snapshot_json)
+            .unwrap_or(EntitlementSnapshot {
                 duration_days: 0,
                 group_id: String::new(),
                 granules: 0,
             });
 
-        let fulfill_res: Result<(String, String, Value), String> = match order.product_type.as_str() {
+        let fulfill_res: Result<(String, String, Value), String> = match order.product_type.as_str()
+        {
             "plan_new" => {
                 let (enc,): (String,) = sqlx::query_as(
                     "SELECT provisioning_payload_enc FROM payment_orders WHERE order_id = ?",
@@ -1318,7 +1345,8 @@ impl PaymentEngine {
                     .get_user(&order.emby_user_id)
                     .await?
                     .ok_or_else(|| "目标用户不存在".to_owned())?;
-                let next_exp = extend_expiry_timestamp(user.expires_at, snapshot.duration_days.max(1));
+                let next_exp =
+                    extend_expiry_timestamp(user.expires_at, snapshot.duration_days.max(1));
                 let updated = self
                     .host
                     .set_expiration(HostUsersSetExpirationRequest {
@@ -1398,7 +1426,8 @@ impl PaymentEngine {
                     })
                     .await?;
                 if snapshot.duration_days > 0 {
-                    let next_exp = extend_expiry_timestamp(updated.expires_at, snapshot.duration_days);
+                    let next_exp =
+                        extend_expiry_timestamp(updated.expires_at, snapshot.duration_days);
                     let _ = self
                         .host
                         .set_expiration(HostUsersSetExpirationRequest {
@@ -1571,21 +1600,21 @@ impl PaymentEngine {
                AND (? = '' OR order_id LIKE ? OR emby_user_name LIKE ? OR product_name LIKE ?)
              ORDER BY created_at DESC LIMIT ? OFFSET ?"
         ))
-            .bind(uid)
-            .bind(uid)
-            .bind(ps)
-            .bind(ps)
-            .bind(gs)
-            .bind(gs)
-            .bind(q)
-            .bind(&like)
-            .bind(&like)
-            .bind(&like)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(self.pool())
-            .await
-            .map_err(|err| format!("查询订单列表失败: {err}"))?;
+        .bind(uid)
+        .bind(uid)
+        .bind(ps)
+        .bind(ps)
+        .bind(gs)
+        .bind(gs)
+        .bind(q)
+        .bind(&like)
+        .bind(&like)
+        .bind(&like)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool())
+        .await
+        .map_err(|err| format!("查询订单列表失败: {err}"))?;
         Ok((rows, total))
     }
 
@@ -1663,7 +1692,11 @@ impl PaymentEngine {
             .ok_or_else(|| "订单不存在".to_owned())
     }
 
-    async fn expire_unpaid_order(&self, order: &PaymentOrderRow, reason: &str) -> Result<(), String> {
+    async fn expire_unpaid_order(
+        &self,
+        order: &PaymentOrderRow,
+        reason: &str,
+    ) -> Result<(), String> {
         self.release_order_holds(order, "expired", "system", reason)
             .await
     }
@@ -1695,7 +1728,8 @@ impl PaymentEngine {
         if order.stock_reserved != 0 {
             self.release_stock(&order.product_id).await;
         }
-        if order.points_held != 0 && order.points_used > 0 && !order.emby_user_id.trim().is_empty() {
+        if order.points_held != 0 && order.points_used > 0 && !order.emby_user_id.trim().is_empty()
+        {
             let _ = self
                 .economy
                 .apply_wallet_delta(
@@ -1796,16 +1830,18 @@ impl PaymentEngine {
 
         // Optional entitlement revocation.
         let mut revoke_result = json!({ "revoked": false });
-        if input.revoke_entitlement && order.grant_status == "granted" && !order.emby_user_id.is_empty()
+        if input.revoke_entitlement
+            && order.grant_status == "granted"
+            && !order.emby_user_id.is_empty()
         {
-            let snapshot: EntitlementSnapshot =
-                serde_json::from_str(&order.entitlement_snapshot_json).unwrap_or(
-                    EntitlementSnapshot {
-                        duration_days: 0,
-                        group_id: String::new(),
-                        granules: 0,
-                    },
-                );
+            let snapshot: EntitlementSnapshot = serde_json::from_str(
+                &order.entitlement_snapshot_json,
+            )
+            .unwrap_or(EntitlementSnapshot {
+                duration_days: 0,
+                group_id: String::new(),
+                granules: 0,
+            });
             match order.product_type.as_str() {
                 "points_topup" if snapshot.granules > 0 => {
                     let _ = self
@@ -1824,7 +1860,8 @@ impl PaymentEngine {
                             true,
                         )
                         .await;
-                    revoke_result = json!({ "revoked": true, "deductedGranules": snapshot.granules });
+                    revoke_result =
+                        json!({ "revoked": true, "deductedGranules": snapshot.granules });
                 }
                 "plan_renew" if snapshot.duration_days > 0 => {
                     if let Ok(Some(user)) = self.host.get_user(&order.emby_user_id).await {
@@ -1838,7 +1875,8 @@ impl PaymentEngine {
                                 expires_at: next,
                             })
                             .await;
-                        revoke_result = json!({ "revoked": true, "reducedDays": snapshot.duration_days });
+                        revoke_result =
+                            json!({ "revoked": true, "reducedDays": snapshot.duration_days });
                     }
                 }
                 "plan_new" => {
@@ -1925,12 +1963,16 @@ impl PaymentEngine {
             "WHERE pay_status = 'unpaid' AND expires_at < ?
              ORDER BY created_at ASC LIMIT 100"
         ))
-            .bind(&now_iso)
-            .fetch_all(self.pool())
-            .await
-            .map_err(|err| format!("查询超时订单失败: {err}"))?;
+        .bind(&now_iso)
+        .fetch_all(self.pool())
+        .await
+        .map_err(|err| format!("查询超时订单失败: {err}"))?;
         for order in overdue {
-            if self.expire_unpaid_order(&order, "expired_timeout").await.is_ok() {
+            if self
+                .expire_unpaid_order(&order, "expired_timeout")
+                .await
+                .is_ok()
+            {
                 summary.expired_orders += 1;
             } else {
                 summary.errors += 1;
@@ -1944,9 +1986,9 @@ impl PaymentEngine {
                 "WHERE pay_status = 'unpaid' AND provider = 'xorpay'
                  ORDER BY created_at DESC LIMIT 20"
             ))
-                .fetch_all(self.pool())
-                .await
-                .unwrap_or_default();
+            .fetch_all(self.pool())
+            .await
+            .unwrap_or_default();
             for order in pending {
                 summary.queried_remote += 1;
                 match client.query_order(&order.order_id).await {
@@ -1967,7 +2009,11 @@ impl PaymentEngine {
                         }
                     }
                     Ok(remote) if remote.status == REMOTE_STATUS_EXPIRED => {
-                        if self.expire_unpaid_order(&order, "reconcile_expired").await.is_ok() {
+                        if self
+                            .expire_unpaid_order(&order, "reconcile_expired")
+                            .await
+                            .is_ok()
+                        {
                             summary.synced_expired += 1;
                         }
                     }

@@ -201,10 +201,7 @@ fn temp_state_dir(prefix: &str) -> PathBuf {
     let base = std::env::var_os("TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(format!(
-        "lux-pay-test-{prefix}-{}",
-        uuid::Uuid::now_v7()
-    ));
+    let dir = base.join(format!("lux-pay-test-{prefix}-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -231,9 +228,8 @@ async fn send_json(
     let resp = router.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let json_val = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
-    });
+    let json_val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() }));
     (status, json_val)
 }
 
@@ -255,7 +251,10 @@ async fn rpc_lifecycle_and_quota_charge_hook_idempotency() {
         })
         .await;
     assert!(hello.error.is_none());
-    assert_eq!(hello.result.as_ref().unwrap()["id"], "org.lux.payment-economy");
+    assert_eq!(
+        hello.result.as_ref().unwrap()["id"],
+        "org.lux.payment-economy"
+    );
 
     // Initially balance = 0 -> reserve denied.
     let res_denied = service
@@ -275,7 +274,19 @@ async fn rpc_lifecycle_and_quota_charge_hook_idempotency() {
     // Top-up wallet 100 granules.
     service
         .economy()
-        .apply_wallet_delta("u-1", "alice", 100, "admin_adjust", "", "", "", "", "seed", "admin", false)
+        .apply_wallet_delta(
+            "u-1",
+            "alice",
+            100,
+            "admin_adjust",
+            "",
+            "",
+            "",
+            "",
+            "seed",
+            "admin",
+            false,
+        )
         .await
         .unwrap();
 
@@ -412,7 +423,14 @@ async fn public_epay_plan_new_webhook_fulfill_and_refund_revocation() {
     assert_eq!(status, StatusCode::OK);
 
     // Seed default products.
-    let (status, seeded) = send_json(&ui, Method::POST, "/admin/api/products/seed", &admin_hdrs, None).await;
+    let (status, seeded) = send_json(
+        &ui,
+        Method::POST,
+        "/admin/api/products/seed",
+        &admin_hdrs,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(seeded["created"], 3);
 
@@ -432,7 +450,12 @@ async fn public_epay_plan_new_webhook_fulfill_and_refund_revocation() {
     assert_eq!(status, StatusCode::OK);
     let order_id = created["order"]["orderId"].as_str().unwrap().to_owned();
     let token = created["queryToken"].as_str().unwrap().to_owned();
-    assert!(created["order"]["payUrl"].as_str().unwrap().contains("submit.php?"));
+    assert!(
+        created["order"]["payUrl"]
+            .as_str()
+            .unwrap()
+            .contains("submit.php?")
+    );
 
     // Wrong token rejected.
     let (status, _) = send_json(
@@ -482,7 +505,9 @@ async fn public_epay_plan_new_webhook_fulfill_and_refund_revocation() {
     assert_eq!(ok_resp.status(), StatusCode::OK);
 
     // Verify user created, order granted, provisioning payload wiped, cashback awarded.
-    let created_user = host.user_by_username("alice_new").expect("alice_new created");
+    let created_user = host
+        .user_by_username("alice_new")
+        .expect("alice_new created");
     assert!(!created_user.is_disabled);
     assert!(created_user.expires_at.is_some());
 
@@ -504,14 +529,20 @@ async fn public_epay_plan_new_webhook_fulfill_and_refund_revocation() {
             .fetch_one(service.store().pool())
             .await
             .unwrap();
-    assert!(enc_left.is_empty(), "encrypted password must be wiped after creation");
+    assert!(
+        enc_left.is_empty(),
+        "encrypted password must be wiped after creation"
+    );
 
     let wallet = service
         .economy()
         .get_or_init_wallet(&created_user.id, "alice_new")
         .await
         .unwrap();
-    assert_eq!(wallet.balance_granules, 150, "15 yuan * 10 cashback = 150 granules");
+    assert_eq!(
+        wallet.balance_granules, 150,
+        "15 yuan * 10 cashback = 150 granules"
+    );
 
     // Admin refund revokes account & claws back cashback.
     let (status, _) = send_json(
@@ -525,7 +556,10 @@ async fn public_epay_plan_new_webhook_fulfill_and_refund_revocation() {
     assert_eq!(status, StatusCode::OK);
     let after_user = host.user_by_username("alice_new").unwrap();
     assert!(after_user.is_disabled);
-    assert_eq!(after_user.disabled_reason.as_deref(), Some("order_refunded"));
+    assert_eq!(
+        after_user.disabled_reason.as_deref(),
+        Some("order_refunded")
+    );
     let wallet_after = service
         .economy()
         .get_or_init_wallet(&created_user.id, "alice_new")
@@ -601,7 +635,14 @@ async fn xorpay_mock_gateway_and_signed_webhook_renew() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let _ = send_json(&ui, Method::POST, "/admin/api/products/seed", &admin_hdrs, None).await;
+    let _ = send_json(
+        &ui,
+        Method::POST,
+        "/admin/api/products/seed",
+        &admin_hdrs,
+        None,
+    )
+    .await;
 
     // Portal renew order by bob.
     let bob_hdrs = [
@@ -625,7 +666,13 @@ async fn xorpay_mock_gateway_and_signed_webhook_renew() {
 
     // Send signed XorPay webhook.
     let pay_time = "2026-01-01 12:00:00";
-    let sign = sign_xorpay_callback("AOID-MOCK-1", &order_id, "15.00", pay_time, "xorpay-secret-1");
+    let sign = sign_xorpay_callback(
+        "AOID-MOCK-1",
+        &order_id,
+        "15.00",
+        pay_time,
+        "xorpay-secret-1",
+    );
     let form = format!(
         "aoid=AOID-MOCK-1&order_id={}&pay_price=15.00&pay_time={}&sign={}",
         urlencoding::encode(&order_id),
@@ -722,12 +769,16 @@ async fn portal_checkin_coupon_shop_grace_and_self_unban() {
     assert_eq!(grace.banned_users, 1);
     assert!(!host.notifications().is_empty());
     assert_eq!(
-        host.user_by_username("carol").unwrap().disabled_reason.as_deref(),
+        host.user_by_username("carol")
+            .unwrap()
+            .disabled_reason
+            .as_deref(),
         Some(BAN_REASON_EXPIRED_GRACE)
     );
 
     // Carol self-unbans using points.
-    let (status, unban) = send_json(&ui, Method::POST, "/portal/api/unban", &carol_hdrs, None).await;
+    let (status, unban) =
+        send_json(&ui, Method::POST, "/portal/api/unban", &carol_hdrs, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(unban["result"]["costGranules"], 200);
     assert!(!host.user_by_username("carol").unwrap().is_disabled);
@@ -788,12 +839,10 @@ async fn import_legacy_migrates_hexgate_db_and_yaml_idempotently() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO emby_user_accounts VALUES ('u-legacy-1', 'dave', 320, 'vip', NULL)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO emby_user_accounts VALUES ('u-legacy-1', 'dave', 320, 'vip', NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     sqlx::query(
         "CREATE TABLE payment_products (
@@ -824,7 +873,10 @@ async fn import_legacy_migrates_hexgate_db_and_yaml_idempotently() {
         .await
         .unwrap();
     assert_eq!(first.migrated_wallets, 1);
-    assert_eq!(first.migrated_tables.get("payment_products").copied(), Some(1));
+    assert_eq!(
+        first.migrated_tables.get("payment_products").copied(),
+        Some(1)
+    );
     assert!(first.imported_provider_config);
 
     // Second run is idempotent.
@@ -832,13 +884,21 @@ async fn import_legacy_migrates_hexgate_db_and_yaml_idempotently() {
         .await
         .unwrap();
     assert_eq!(second.migrated_wallets, 0);
-    assert_eq!(second.migrated_tables.get("payment_products").copied(), Some(0));
+    assert_eq!(
+        second.migrated_tables.get("payment_products").copied(),
+        Some(0)
+    );
 
     // Verify migrated data via PaymentEconomyService.
-    let svc = PaymentEconomyService::new(target_state.clone(), Arc::new(MockHostGateway::default()))
+    let svc =
+        PaymentEconomyService::new(target_state.clone(), Arc::new(MockHostGateway::default()))
+            .await
+            .unwrap();
+    let w = svc
+        .economy()
+        .get_or_init_wallet("u-legacy-1", "")
         .await
         .unwrap();
-    let w = svc.economy().get_or_init_wallet("u-legacy-1", "").await.unwrap();
     assert_eq!(w.balance_granules, 320);
     assert_eq!(w.membership_tier, "vip");
     assert_eq!(svc.current_settings().xorpay_aid, "legacy-aid");

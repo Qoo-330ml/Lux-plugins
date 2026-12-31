@@ -56,7 +56,10 @@ pub fn is_valid_plan_new_username(username: &str) -> bool {
     trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        && trimmed.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,12 +74,12 @@ pub fn encrypt_provisioning_payload(
     key: &[u8; 32],
     payload: &ProvisioningPayload,
 ) -> Result<String, String> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|err| format!("初始化开号加密器失败: {err}"))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|err| format!("初始化开号加密器失败: {err}"))?;
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
-    let plaintext = serde_json::to_vec(payload)
-        .map_err(|err| format!("序列化开号凭据失败: {err}"))?;
+    let plaintext =
+        serde_json::to_vec(payload).map_err(|err| format!("序列化开号凭据失败: {err}"))?;
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_slice())
         .map_err(|err| format!("加密开号凭据失败: {err}"))?;
@@ -101,8 +104,8 @@ pub fn decrypt_provisioning_payload(
         return Err("开号凭据密文长度不足".to_owned());
     }
     let (nonce_bytes, ciphertext) = combined.split_at(12);
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|err| format!("初始化开号解密器失败: {err}"))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|err| format!("初始化开号解密器失败: {err}"))?;
     let plaintext = cipher
         .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
         .map_err(|_| "解密开号凭据失败（密钥不匹配或密文损坏）".to_owned())?;
@@ -224,7 +227,10 @@ pub fn normalize_public_base_url(raw: &str) -> String {
 pub fn inspect_notify_url(raw_url: &str) -> (&'static str, String) {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
-        return ("missing", "未配置公网回调基址，异步支付通知无法触达".to_owned());
+        return (
+            "missing",
+            "未配置公网回调基址，异步支付通知无法触达".to_owned(),
+        );
     }
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return ("invalid", "回调 URL 格式无效".to_owned());
@@ -442,7 +448,11 @@ impl XorPayClient {
             form.push(("expire", req.expire_seconds.to_string()));
         }
 
-        let endpoint = format!("{}/api/pay/{}", self.api_base, urlencoding::encode(&self.aid));
+        let endpoint = format!(
+            "{}/api/pay/{}",
+            self.api_base,
+            urlencoding::encode(&self.aid)
+        );
         let resp = self
             .http
             .post(&endpoint)
@@ -588,11 +598,7 @@ impl XorPayClient {
         }
         let price = cents_to_yuan(amount_cents);
         let sign = md5_lower_hex(&[&price, &self.app_secret]);
-        let endpoint = format!(
-            "{}/api/refund/{}",
-            self.api_base,
-            urlencoding::encode(aoid)
-        );
+        let endpoint = format!("{}/api/refund/{}", self.api_base, urlencoding::encode(aoid));
         let resp = self
             .http
             .post(&endpoint)
@@ -668,8 +674,7 @@ pub fn build_epay_pay_url(
     const SUBMIT_SUFFIX: &[u8] = b"/submit.php";
     let base_bytes = base.as_bytes();
     if base_bytes.len() >= SUBMIT_SUFFIX.len()
-        && base_bytes[base_bytes.len() - SUBMIT_SUFFIX.len()..]
-            .eq_ignore_ascii_case(SUBMIT_SUFFIX)
+        && base_bytes[base_bytes.len() - SUBMIT_SUFFIX.len()..].eq_ignore_ascii_case(SUBMIT_SUFFIX)
     {
         base = base[..base_bytes.len() - SUBMIT_SUFFIX.len()].trim_end_matches('/');
     }

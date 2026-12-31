@@ -4,12 +4,7 @@
 //! migrates all 11 payment/economy tables + `emby_user_accounts` balances into the plugin's
 //! independent `<state-dir>/payment.db` and `provider-settings.json` (`0600`).
 
-use std::{
-    collections::BTreeMap,
-    path::Path,
-    str::FromStr,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, str::FromStr, time::Duration};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -74,11 +69,7 @@ async fn table_columns(pool: &SqlitePool, table: &str) -> Result<Vec<String>, St
     Ok(cols)
 }
 
-async fn copy_table_rows(
-    src: &SqlitePool,
-    dst: &SqlitePool,
-    table: &str,
-) -> Result<usize, String> {
+async fn copy_table_rows(src: &SqlitePool, dst: &SqlitePool, table: &str) -> Result<usize, String> {
     if !table_exists(src, table).await {
         return Ok(0);
     }
@@ -100,7 +91,8 @@ async fn copy_table_rows(
     let placeholders = vec!["?"; shared_cols.len()].join(", ");
 
     let select_sql = format!("SELECT {quoted_cols} FROM \"{table}\"");
-    let insert_sql = format!("INSERT OR IGNORE INTO \"{table}\" ({quoted_cols}) VALUES ({placeholders})");
+    let insert_sql =
+        format!("INSERT OR IGNORE INTO \"{table}\" ({quoted_cols}) VALUES ({placeholders})");
 
     let rows = sqlx::query(sqlx::AssertSqlSafe(select_sql))
         .fetch_all(src)
@@ -253,7 +245,8 @@ fn import_legacy_provider_config(
     if let Some(v) = str_at(pay, "notify_base_url").or_else(|| str_at(pay, "notifyBaseUrl")) {
         settings.notify_base_url = v;
     }
-    if let Some(v) = str_at(pay, "provisioning_secret").or_else(|| str_at(pay, "provisioningSecret"))
+    if let Some(v) =
+        str_at(pay, "provisioning_secret").or_else(|| str_at(pay, "provisioningSecret"))
     {
         settings.provisioning_secret = v;
     }

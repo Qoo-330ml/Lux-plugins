@@ -45,7 +45,9 @@ fn merge_params(
             .unwrap_or("")
             .to_ascii_lowercase();
         if content_type.contains("application/json") {
-            if let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice::<serde_json::Value>(body) {
+            if let Ok(serde_json::Value::Object(obj)) =
+                serde_json::from_slice::<serde_json::Value>(body)
+            {
                 for (k, v) in obj {
                     let s = match v {
                         serde_json::Value::String(s) => s,

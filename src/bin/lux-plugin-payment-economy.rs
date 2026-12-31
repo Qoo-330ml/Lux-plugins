@@ -13,16 +13,15 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use luxd::{
     application::payment_economy::{
-        PaymentEconomyService,
-        host_client::UdsHostGateway,
-        legacy_import::import_legacy,
-        ui::build_ui_router,
-        webhook::build_webhook_router,
+        PaymentEconomyService, host_client::UdsHostGateway, legacy_import::import_legacy,
+        ui::build_ui_router, webhook::build_webhook_router,
     },
     plugin_sdk::{HostRpcClient, UdsCliArgs, serve_uds_rpc_with_ui_and_webhook},
 };
 
-fn parse_import_legacy_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>, PathBuf), String> {
+fn parse_import_legacy_args(
+    args: &[String],
+) -> Result<(PathBuf, Option<PathBuf>, PathBuf), String> {
     let mut hexgate_db: Option<PathBuf> = None;
     let mut legacy_config: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
@@ -79,7 +78,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let host_rpc = HostRpcClient::from_args(&uds_args)?;
     let host_gateway = Arc::new(UdsHostGateway::new(host_rpc));
-    let service = Arc::new(PaymentEconomyService::new(uds_args.state_dir.clone(), host_gateway).await?);
+    let service =
+        Arc::new(PaymentEconomyService::new(uds_args.state_dir.clone(), host_gateway).await?);
 
     let config_path = std::env::var_os("LUX_PLUGIN_CONFIG_PATH").map(PathBuf::from);
     service.sync_from_host_config_file(config_path.as_deref());

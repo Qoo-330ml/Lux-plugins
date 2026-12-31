@@ -746,9 +746,7 @@ impl EconomyEngine {
         .await
         .ok()
         .flatten();
-        let checked_in_today = latest
-            .as_ref()
-            .is_some_and(|(d, _)| d == &today_str);
+        let checked_in_today = latest.as_ref().is_some_and(|(d, _)| d == &today_str);
         let yesterday_str = (today - ChronoDuration::days(1))
             .format("%Y-%m-%d")
             .to_string();
@@ -764,7 +762,10 @@ impl EconomyEngine {
         })
     }
 
-    pub async fn list_shop_items(&self, only_enabled: bool) -> Result<Vec<PointsShopItemRow>, String> {
+    pub async fn list_shop_items(
+        &self,
+        only_enabled: bool,
+    ) -> Result<Vec<PointsShopItemRow>, String> {
         let query = if only_enabled {
             "SELECT id, name, description, item_type, cost_granules, duration_days, ip_delta,
                     group_id, valid_days, stock, sold, per_user_limit, badge, features_json,
@@ -800,7 +801,8 @@ impl EconomyEngine {
             .id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("shop-{}", generate_random_hex(6)));
-        let features_json = serde_json::to_string(&req.features).unwrap_or_else(|_| "[]".to_owned());
+        let features_json =
+            serde_json::to_string(&req.features).unwrap_or_else(|_| "[]".to_owned());
         sqlx::query(
             "INSERT INTO points_shop_items (
                 id, name, description, item_type, cost_granules, duration_days, ip_delta,
@@ -1014,7 +1016,10 @@ impl EconomyEngine {
                     json!({ "groupId": updated.group_id }),
                 ))
             }
-            _ => Ok((format!("已兑换 {}", item.name), json!({ "itemId": item.id }))),
+            _ => Ok((
+                format!("已兑换 {}", item.name),
+                json!({ "itemId": item.id }),
+            )),
         };
 
         let (summary, result_val) = match fulfill_result {
@@ -1108,7 +1113,11 @@ impl EconomyEngine {
         }
     }
 
-    pub async fn self_unban(&self, user_id: &str, username: &str) -> Result<SelfUnbanResult, String> {
+    pub async fn self_unban(
+        &self,
+        user_id: &str,
+        username: &str,
+    ) -> Result<SelfUnbanResult, String> {
         let settings = self.settings().await;
         let user = self
             .host
@@ -1146,7 +1155,8 @@ impl EconomyEngine {
             (w.balance_granules, true)
         };
 
-        let next_exp = extend_expiry_timestamp(user.expires_at, settings.self_unban_extend_days.max(1));
+        let next_exp =
+            extend_expiry_timestamp(user.expires_at, settings.self_unban_extend_days.max(1));
         if let Err(err) = self
             .host
             .set_expiration(HostUsersSetExpirationRequest {
@@ -1229,9 +1239,10 @@ impl EconomyEngine {
             .map(|c| c.trim().to_ascii_uppercase())
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| format!("LUX-{}", generate_random_hex(4).to_ascii_uppercase()));
-        let expires_at = req.expires_in_hours.filter(|&h| h > 0).map(|h| {
-            (Utc::now() + ChronoDuration::hours(h)).to_rfc3339()
-        });
+        let expires_at = req
+            .expires_in_hours
+            .filter(|&h| h > 0)
+            .map(|h| (Utc::now() + ChronoDuration::hours(h)).to_rfc3339());
         sqlx::query(
             "INSERT INTO points_coupons (
                 id, code, title, creator_type, creator_emby_user_id, creator_name,
@@ -1391,7 +1402,10 @@ impl EconomyEngine {
                 .min(coupon.remaining_granules - (remaining_slots - 1));
             rand_range_inclusive(1, max_pick.max(1))
         } else {
-            coupon.per_claim_granules.min(coupon.remaining_granules).max(1)
+            coupon
+                .per_claim_granules
+                .min(coupon.remaining_granules)
+                .max(1)
         };
 
         let mut tx = self
@@ -1492,7 +1506,11 @@ impl EconomyEngine {
         }
     }
 
-    pub async fn toggle_coupon(&self, coupon_id: &str, enabled: bool) -> Result<PointsCouponRow, String> {
+    pub async fn toggle_coupon(
+        &self,
+        coupon_id: &str,
+        enabled: bool,
+    ) -> Result<PointsCouponRow, String> {
         sqlx::query(
             "UPDATE points_coupons SET enabled = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         )
@@ -1580,12 +1598,11 @@ impl EconomyEngine {
     }
 
     pub async fn economy_stats(&self) -> Result<EconomyStats, String> {
-        let (total_wallets, total_balance): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM(balance_granules), 0) FROM user_wallets",
-        )
-        .fetch_one(self.pool())
-        .await
-        .unwrap_or((0, 0));
+        let (total_wallets, total_balance): (i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(balance_granules), 0) FROM user_wallets")
+                .fetch_one(self.pool())
+                .await
+                .unwrap_or((0, 0));
         let (minted,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(SUM(amount_granules), 0) FROM wallet_transactions WHERE amount_granules > 0",
         )
@@ -1605,11 +1622,10 @@ impl EconomyEngine {
                 .fetch_one(self.pool())
                 .await
                 .unwrap_or((0,));
-        let (redeems,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM points_redeem_orders")
-                .fetch_one(self.pool())
-                .await
-                .unwrap_or((0,));
+        let (redeems,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM points_redeem_orders")
+            .fetch_one(self.pool())
+            .await
+            .unwrap_or((0,));
         let (active_coupons,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM points_coupons WHERE enabled = 1 AND claimed_count < max_claims",
         )
@@ -1629,7 +1645,10 @@ impl EconomyEngine {
     }
 
     /// ADR-059 Primitive 4: `quota.reserve`
-    pub async fn quota_reserve(&self, req: QuotaReserveRequest) -> Result<QuotaReserveResult, String> {
+    pub async fn quota_reserve(
+        &self,
+        req: QuotaReserveRequest,
+    ) -> Result<QuotaReserveResult, String> {
         let key = req.idempotency_key.trim();
         let user_id = req.user_id.trim();
         if key.is_empty() || user_id.is_empty() {
@@ -1637,7 +1656,10 @@ impl EconomyEngine {
         }
         let settings = self.settings().await;
         // Idempotent replay check.
-        if let Some((receipt_id, amount_granules, status)) = sqlx::query_as::<_, (String, i64, String)>(
+        if let Some((receipt_id, amount_granules, status)) = sqlx::query_as::<
+            _,
+            (String, i64, String),
+        >(
             "SELECT receipt_id, amount_granules, status FROM quota_holds WHERE idempotency_key = ?",
         )
         .bind(key)
@@ -1848,7 +1870,9 @@ impl EconomyEngine {
                 .await?;
             bal
         } else {
-            self.get_or_init_wallet(&user_id, "").await?.balance_granules
+            self.get_or_init_wallet(&user_id, "")
+                .await?
+                .balance_granules
         };
 
         Ok(QuotaRefundResult {
@@ -1860,14 +1884,20 @@ impl EconomyEngine {
     }
 
     /// ADR-059 Primitive 4: `quota.balance`
-    pub async fn quota_balance(&self, req: QuotaBalanceRequest) -> Result<QuotaBalanceResult, String> {
+    pub async fn quota_balance(
+        &self,
+        req: QuotaBalanceRequest,
+    ) -> Result<QuotaBalanceResult, String> {
         let settings = self.settings().await;
         let wallet = self.get_or_init_wallet(&req.user_id, "").await?;
         Ok(QuotaBalanceResult {
             user_id: wallet.user_id,
             balance: wallet.balance_granules,
             currency: Some(settings.currency_name.clone()),
-            label: Some(format!("{} {}", wallet.balance_granules, settings.currency_name)),
+            label: Some(format!(
+                "{} {}",
+                wallet.balance_granules, settings.currency_name
+            )),
         })
     }
 
