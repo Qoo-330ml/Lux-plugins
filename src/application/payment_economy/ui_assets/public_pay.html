@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <!--LUX_UI_BASE_META-->
+  <title>自助开通与续费 · Lux</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0f1117; --panel: #171a23; --border: #262b38; --text: #e6e9f2; --muted: #8b93a7; --accent: #3b82f6; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+    .wrap { max-width: 820px; margin: 0 auto; padding: 24px 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+    .prod { cursor: pointer; transition: border-color .15s; }
+    .prod.selected { border-color: var(--accent); }
+    .muted { color: var(--muted); font-size: 12px; }
+    .price { font-size: 22px; font-weight: 700; margin: 8px 0; }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+    input { background: #0d1017; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; font-size: 14px; }
+    button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; cursor: pointer; font-size: 14px; width: 100%; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1 style="margin-top:0">自助开通 / 续费收银台</h1>
+    <div id="products" class="grid">正在加载套餐...</div>
+    <div id="checkout" class="card"></div>
+    <div id="order-box" class="card" style="display:none"></div>
+  </div>
+  <script>
+    const UI_BASE = (document.querySelector('meta[name="lux-ui-base"]')?.content || '').replace(/\/$/, '');
+    let products = [], selected = null, currentOrder = null, queryToken = '';
+    function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    async function load() {
+      const res = await fetch(`${UI_BASE}/public/pay/api/products`);
+      const data = await res.json();
+      products = data.products || [];
+      selected = products[0] || null;
+      renderProducts(); renderCheckout();
+      const qs = new URLSearchParams(location.search);
+      if (qs.get('orderId') && qs.get('token')) {
+        queryToken = qs.get('token');
+        pollOrder(qs.get('orderId'));
+      }
+    }
+    function renderProducts() {
+      document.getElementById('products').innerHTML = products.map(p => `
+        <div class="card prod ${selected?.id===p.id ? 'selected' : ''}" onclick="pick('${esc(p.id)}')">
+          <strong>${esc(p.name)}</strong>
+          <div class="price">¥${(p.priceCents/100).toFixed(2)}</div>
+          <div class="muted">${esc(p.description)}</div>
+        </div>`).join('') || '<div class="muted">当前暂无在售套餐</div>';
+    }
+    function pick(id) { selected = products.find(p => p.id === id) || null; renderProducts(); renderCheckout(); }
+    function renderCheckout() {
+      if (!selected) { document.getElementById('checkout').innerHTML = '<div class="muted">请选择套餐</div>'; return; }
+      const isNew = selected.productType === 'plan_new';
+      document.getElementById('checkout').innerHTML = `
+        <strong>已选：${esc(selected.name)}（¥${(selected.priceCents/100).toFixed(2)}）</strong>
+        <div class="field" style="margin-top:10px;"><label>${isNew ? '新账号用户名' : '已有 Lux 用户名'}</label><input id="f-user" placeholder="3-32位字母/数字/下划线" /></div>
+        ${isNew ? '<div class="field"><label>登录密码</label><input id="f-pass" type="password" placeholder="至少 6 位密码" /></div>' : ''}
+        <button onclick="submitOrder()">立即创建订单</button>`;
+    }
+    async function submitOrder() {
+      const body = {
+        productId: selected.id,
+        username: document.getElementById('f-user').value,
+        password: document.getElementById('f-pass')?.value || '',
+      };
+      const res = await fetch(`${UI_BASE}/public/pay/api/orders`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) { alert(data?.error?.message || '下单失败'); return; }
+      currentOrder = data.order; queryToken = data.queryToken;
+      renderOrder();
+    }
+    function renderOrder() {
+      const o = currentOrder;
+      const box = document.getElementById('order-box');
+      box.style.display = 'block';
+      box.innerHTML = `
+        <strong>订单 ${esc(o.orderId)}</strong>
+        <p>状态：${esc(o.payStatus)} / 履约：${esc(o.grantStatus)} · 实付：¥${(o.amountCents/100).toFixed(2)}</p>
+        ${o.payUrl ? `<p><a href="${esc(o.payUrl)}" target="_blank" rel="noopener">点击跳转支付</a></p>` : ''}
+        ${o.qrCode ? `<p class="muted">支付二维码内容：<code>${esc(o.qrCode)}</code></p>` : ''}
+        <button onclick="pollOrder('${esc(o.orderId)}')">刷新订单状态</button>`;
+    }
+    async function pollOrder(orderId) {
+      const res = await fetch(`${UI_BASE}/public/pay/api/orders/${encodeURIComponent(orderId)}/refresh?token=${encodeURIComponent(queryToken)}`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.order) { currentOrder = data.order; renderOrder(); }
+    }
+    load();
+  </script>
+</body>
+</html>

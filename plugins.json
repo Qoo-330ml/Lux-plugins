@@ -106,5 +106,11 @@
     "binary": "lux-plugin-p115-void",
     "version": "0.1.0",
     "manifest": "manifests/org.lux.p115-void.json"
+  },
+  {
+    "id": "org.lux.payment-economy",
+    "binary": "lux-plugin-payment-economy",
+    "version": "0.1.0",
+    "manifest": "manifests/org.lux.payment-economy.json"
   }
 ]

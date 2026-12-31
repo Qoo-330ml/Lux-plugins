@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <!--LUX_UI_BASE_META-->
+  <title>会员与积分中心 · Lux</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0f1117; --panel: #171a23; --border: #262b38; --text: #e6e9f2; --muted: #8b93a7; --accent: #3b82f6; --ok: #22c55e; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .val { font-size: 24px; font-weight: 700; margin-top: 6px; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    input, select { background: #0d1017; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px; font-size: 13px; }
+    button { background: var(--accent); color: #fff; border: 0; border-radius: 7px; padding: 8px 14px; cursor: pointer; font-size: 13px; }
+    button.sec { background: #232837; border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); }
+    .toast { position: fixed; right: 16px; bottom: 16px; background: #1f2636; border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="app" class="muted">正在加载会员与积分中心...</div>
+  </div>
+  <div class="toast" id="toast"></div>
+  <script>
+    const UI_BASE = (document.querySelector('meta[name="lux-ui-base"]')?.content || '').replace(/\/$/, '');
+    function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    function toast(msg) { const el = document.getElementById('toast'); el.textContent = msg; el.style.display = 'block'; clearTimeout(el._t); el._t = setTimeout(() => el.style.display = 'none', 3200); }
+    async function api(path, opts = {}) {
+      const res = await fetch(`${UI_BASE}${path}`, { headers: { 'Content-Type': 'application/json' }, ...opts });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function load() {
+      try {
+        const d = await api('/portal/api/me');
+        const cur = d.economySettings?.currencyName || '积分';
+        const w = d.wallet || {};
+        const cal = d.calendar || {};
+        const u = d.user || {};
+        const shopCards = (d.shopItems || []).map(it => `
+          <div class="card">
+            <strong>${esc(it.name)}</strong>
+            <div class="muted" style="margin:6px 0">${esc(it.description)}</div>
+            <div class="row" style="justify-content:space-between;margin-top:8px;">
+              <span>${it.costGranules} ${esc(cur)}</span>
+              <button onclick="redeem('${esc(it.id)}')">立即兑换</button>
+            </div>
+          </div>`).join('');
+        const prodCards = (d.products || []).filter(p => p.productType !== 'plan_new').map(p => `
+          <div class="card">
+            <strong>${esc(p.name)}</strong>
+            <div class="muted" style="margin:6px 0">${esc(p.description)}</div>
+            <div class="row" style="justify-content:space-between;margin-top:8px;">
+              <span>¥${(p.priceCents/100).toFixed(2)}</span>
+              <button onclick="buy('${esc(p.id)}')">购买 / 续费</button>
+            </div>
+          </div>`).join('');
+        const txRows = (d.transactions || []).slice(0, 15).map(t => `<tr><td>${esc(t.createdAt)}</td><td>${esc(t.txType)}</td><td>${t.amountGranules > 0 ? '+' : ''}${t.amountGranules}</td><td>${t.balanceAfter}</td><td>${esc(t.note)}</td></tr>`).join('');
+        document.getElementById('app').innerHTML = `
+          <div class="grid">
+            <div class="card"><div class="muted">当前${esc(cur)}余额</div><div class="val">${w.balanceGranules ?? 0}</div></div>
+            <div class="card"><div class="muted">连续签到</div><div class="val">${cal.currentStreak ?? 0} 天</div><div style="margin-top:8px;"><button ${cal.checkedInToday ? 'disabled' : ''} onclick="checkin()">${cal.checkedInToday ? '今日已签到' : '每日签到'}</button></div></div>
+            <div class="card"><div class="muted">账号状态</div><div class="val">${u.isDisabled ? '已停用' : '正常'}</div>${u.isDisabled && u.disabledReason === 'expired_grace' ? `<button style="margin-top:8px" onclick="selfUnban()">消耗 ${d.economySettings?.selfUnbanCostGranules||200} ${esc(cur)}自助复活</button>` : ''}</div>
+          </div>
+          <div class="card">
+            <strong>口令红包兑换</strong>
+            <div class="row" style="margin-top:8px;">
+              <input id="claim-code" placeholder="输入口令码，如 LUX-XXXX" />
+              <button onclick="claimCoupon()">领取口令</button>
+            </div>
+          </div>
+          <div class="card"><strong>积分商城</strong><div class="grid" style="margin-top:10px;">${shopCards || '<div class="muted">暂无可兑换商品</div>'}</div></div>
+          <div class="card"><strong>在线续费与积分充值</strong><div class="grid" style="margin-top:10px;">${prodCards || '<div class="muted">暂无上架套餐</div>'}</div><div id="pay-result" style="margin-top:10px"></div></div>
+          <div class="card"><strong>最近账单流水</strong><table><thead><tr><th>时间</th><th>类型</th><th>变动</th><th>余额</th><th>说明</th></tr></thead><tbody>${txRows || '<tr><td colspan="5" class="muted">暂无记录</td></tr>'}</tbody></table></div>`;
+      } catch (e) {
+        document.getElementById('app').textContent = '加载失败：' + e.message;
+      }
+    }
+
+    async function checkin() { try { const r = await api('/portal/api/checkin', { method: 'POST' }); toast(`签到成功 +${r.checkin.totalReward}`); load(); } catch (e) { toast(e.message); } }
+    async function redeem(id) { try { const r = await api(`/portal/api/shop/${encodeURIComponent(id)}/redeem`, { method: 'POST' }); toast(r.redeemOrder.resultSummary || '兑换成功'); load(); } catch (e) { toast(e.message); } }
+    async function claimCoupon() { try { const r = await api('/portal/api/coupons/claim', { method: 'POST', body: JSON.stringify({ code: document.getElementById('claim-code').value }) }); toast(`领取成功 +${r.claim.amountGranules}`); load(); } catch (e) { toast(e.message); } }
+    async function selfUnban() { try { await api('/portal/api/unban', { method: 'POST' }); toast('自助复活成功'); load(); } catch (e) { toast(e.message); } }
+    async function buy(productId) {
+      try {
+        const r = await api('/portal/api/orders', { method: 'POST', body: JSON.stringify({ productId, usePoints: 0 }) });
+        const o = r.order;
+        const link = o.payUrl ? `<a href="${esc(o.payUrl)}" target="_blank" rel="noopener">前往支付</a>` : '';
+        document.getElementById('pay-result').innerHTML = `订单 <code>${esc(o.orderId)}</code> 已创建（实付 ¥${(o.amountCents/100).toFixed(2)}，状态：${esc(o.payStatus)}） ${link} ${o.qrCode ? `<div class="muted">二维码链接：${esc(o.qrCode)}</div>` : ''}`;
+        toast('订单已创建');
+      } catch (e) { toast(e.message); }
+    }
+    load();
+  </script>
+</body>
+</html>

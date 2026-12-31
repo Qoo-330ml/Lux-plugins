@@ -337,7 +337,11 @@ fn plugin_response_to_http(response: PluginResponse) -> Response {
     (StatusCode::OK, Json(json!({ "result": result }))).into_response()
 }
 
-fn build_uds_router(state: UdsServerState, ui_router: Option<Router>) -> Router {
+fn build_uds_router(
+    state: UdsServerState,
+    ui_router: Option<Router>,
+    webhook_router: Option<Router>,
+) -> Router {
     let mut router = Router::new()
         .route("/v1/health", get(handle_health))
         .route("/v1/manifest", get(handle_manifest))
@@ -351,6 +355,9 @@ fn build_uds_router(state: UdsServerState, ui_router: Option<Router>) -> Router 
         .with_state(state);
     if let Some(ui) = ui_router {
         router = router.nest_service("/ui", ui);
+    }
+    if let Some(webhook) = webhook_router {
+        router = router.nest_service("/webhook", webhook);
     }
     router.layer(DefaultBodyLimit::max(MAX_UDS_REQUEST_BODY_BYTES))
 }
@@ -482,7 +489,7 @@ where
     F: Fn(PluginRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = PluginResponse> + Send + 'static,
 {
-    serve_uds_rpc_inner(args, handler, None).await
+    serve_uds_rpc_inner(args, handler, None, None).await
 }
 
 /// Starts the unified `lux-uds.v1` HTTP/1.1 server over Unix Domain Socket, mounting `ui_router`
@@ -497,7 +504,24 @@ where
     F: Fn(PluginRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = PluginResponse> + Send + 'static,
 {
-    serve_uds_rpc_inner(args, handler, Some(ui_router)).await
+    serve_uds_rpc_inner(args, handler, Some(ui_router), None).await
+}
+
+/// Starts the unified `lux-uds.v1` HTTP/1.1 server over Unix Domain Socket, mounting `ui_router`
+/// under `/ui` and `webhook_router` under `/webhook` for plugins declaring `ui.panel` and
+/// `http.public_webhook` (ADR-059).
+#[cfg(unix)]
+pub async fn serve_uds_rpc_with_ui_and_webhook<F, Fut>(
+    args: UdsCliArgs,
+    handler: F,
+    ui_router: Router,
+    webhook_router: Router,
+) -> io::Result<()>
+where
+    F: Fn(PluginRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = PluginResponse> + Send + 'static,
+{
+    serve_uds_rpc_inner(args, handler, Some(ui_router), Some(webhook_router)).await
 }
 
 #[cfg(unix)]
@@ -505,6 +529,7 @@ async fn serve_uds_rpc_inner<F, Fut>(
     args: UdsCliArgs,
     handler: F,
     ui_router: Option<Router>,
+    webhook_router: Option<Router>,
 ) -> io::Result<()>
 where
     F: Fn(PluginRequest) -> Fut + Send + Sync + 'static,
@@ -534,7 +559,7 @@ where
         boot_id: generate_boot_id(),
         shutdown: Arc::clone(&shutdown),
     };
-    let router = build_uds_router(state, ui_router);
+    let router = build_uds_router(state, ui_router, webhook_router);
     let shutdown_fut = wait_for_shutdown(args.watch_stdin, shutdown);
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_fut)

@@ -1,0 +1,216 @@
+{
+  "formatVersion": 1,
+  "id": "org.lux.payment-economy",
+  "name": "支付与积分体系",
+  "description": "完全独立的会员套餐、XorPay / EPay 支付收银与对账、积分签到/商城/口令红包、宽限期自动封禁与求片积分计费插件（ADR-059）。",
+  "version": "__VERSION__",
+  "apiVersion": 3,
+  "runtime": {
+    "kind": "process",
+    "entrypoint": "__ENTRYPOINT__",
+    "transport": "uds-http"
+  },
+  "type": "general",
+  "category": "INTEGRATION",
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
+  "capabilities": [
+    "ui.panel",
+    "http.public_webhook",
+    "quota.charge_hook"
+  ],
+  "uiPanel": {
+    "title": "支付与积分",
+    "entryPath": "/admin"
+  },
+  "uiMounts": [
+    {
+      "id": "console",
+      "placement": "admin_nav",
+      "label": "支付与积分",
+      "icon": "credit-card",
+      "entryPath": "/admin",
+      "order": 60
+    },
+    {
+      "id": "user-detail",
+      "placement": "admin_user_detail_section",
+      "label": "会员与积分",
+      "icon": "coins",
+      "entryPath": "/admin/user",
+      "order": 20
+    },
+    {
+      "id": "member-portal",
+      "placement": "user_portal_nav",
+      "label": "会员中心",
+      "icon": "sparkles",
+      "entryPath": "/portal",
+      "order": 20,
+      "allowedPathPrefixes": [
+        "/portal"
+      ]
+    },
+    {
+      "id": "public-checkout",
+      "placement": "public_page",
+      "label": "自助续费与购买",
+      "icon": "shopping-bag",
+      "publicSlug": "pay",
+      "entryPath": "/public/pay",
+      "order": 10,
+      "allowedPathPrefixes": [
+        "/public/pay"
+      ]
+    }
+  ],
+  "publicWebhooks": [
+    {
+      "id": "xorpay",
+      "pathPrefix": "/xorpay",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "id": "epay",
+      "pathPrefix": "/epay",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    }
+  ],
+  "configFields": [
+    {
+      "key": "provider",
+      "label": "支付通道",
+      "type": "select",
+      "required": false,
+      "defaultValue": "xorpay",
+      "options": [
+        {
+          "value": "xorpay",
+          "label": "XorPay"
+        },
+        {
+          "value": "epay",
+          "label": "EPay（彩虹易支付）"
+        },
+        {
+          "value": "disabled",
+          "label": "仅积分体系（关闭在线支付）"
+        }
+      ],
+      "description": "选择启用的在线支付网关；所有商户凭据仅存于插件独立配置与私有状态目录。"
+    },
+    {
+      "key": "xorpayAid",
+      "label": "XorPay AID",
+      "type": "text",
+      "required": false,
+      "description": "XorPay 商户应用 AID。"
+    },
+    {
+      "key": "xorpayAppSecret",
+      "label": "XorPay App Secret",
+      "type": "password",
+      "sensitive": true,
+      "required": false,
+      "description": "XorPay 签名与回调验签密钥。"
+    },
+    {
+      "key": "xorpayApiBase",
+      "label": "XorPay API 地址",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://xorpay.com",
+      "description": "默认 https://xorpay.com。"
+    },
+    {
+      "key": "xorpayPayType",
+      "label": "XorPay 默认支付方式",
+      "type": "select",
+      "required": false,
+      "defaultValue": "alipay",
+      "options": [
+        {
+          "value": "alipay",
+          "label": "支付宝（alipay）"
+        },
+        {
+          "value": "native",
+          "label": "微信扫码（native）"
+        }
+      ]
+    },
+    {
+      "key": "epayGatewayUrl",
+      "label": "EPay 网关基址",
+      "type": "text",
+      "required": false,
+      "description": "例如 https://pay.example.com（无需附加 /submit.php）。"
+    },
+    {
+      "key": "epayPid",
+      "label": "EPay 商户 PID",
+      "type": "text",
+      "required": false
+    },
+    {
+      "key": "epayKey",
+      "label": "EPay 商户密钥",
+      "type": "password",
+      "sensitive": true,
+      "required": false
+    },
+    {
+      "key": "epayPayType",
+      "label": "EPay 默认支付方式",
+      "type": "select",
+      "required": false,
+      "defaultValue": "alipay",
+      "options": [
+        {
+          "value": "alipay",
+          "label": "支付宝（alipay）"
+        },
+        {
+          "value": "wxpay",
+          "label": "微信支付（wxpay）"
+        }
+      ]
+    },
+    {
+      "key": "notifyBaseUrl",
+      "label": "回调公网基址（可选）",
+      "type": "text",
+      "required": false,
+      "description": "留空时自动通过宿主 runtime.public_url 获取站点公网地址。"
+    },
+    {
+      "key": "provisioningSecret",
+      "label": "开号凭据加密密钥（可选）",
+      "type": "password",
+      "sensitive": true,
+      "required": false,
+      "description": "用于 AES-256-GCM 加密待付款新账号密码；留空时自动在插件私有目录生成 0600 密钥。"
+    }
+  ],
+  "permissions": {
+    "network": [
+      "xorpay.com",
+      "api.xorpay.com"
+    ],
+    "filesystem": [],
+    "hostApi": [
+      "users.read",
+      "users.lifecycle",
+      "notifications.send",
+      "runtime.public_url"
+    ]
+  },
+  "files": []
+}
