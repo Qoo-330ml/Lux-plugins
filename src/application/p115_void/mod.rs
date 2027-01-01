@@ -46,7 +46,7 @@ use self::{
 
 pub const PLUGIN_ID: &str = "org.lux.p115-void";
 pub const PLUGIN_NAME: &str = "115 虚空库工作台";
-pub const PLUGIN_VERSION: &str = "0.1.0";
+pub const PLUGIN_VERSION: &str = "0.1.1";
 pub const PLUGIN_API_VERSION: u32 = 3;
 const MAX_SCAN_PATHS_PER_CALL: usize = 500;
 
@@ -373,10 +373,14 @@ impl P115VoidService {
                 let settings = self.store.settings().await;
                 let stats = self.store.stats().await;
                 let configured = settings.is_ready_for_playback();
+                // Always `ok`: the process fully serves RPC and the workbench even before the 115
+                // Cookie / temp CID are set, and the workbench is where they are configured. Older
+                // Lux hosts refuse to start a UDS plugin whose startup health is not `ok`, which
+                // would make the workbench unreachable. `configured` + `message` carry the state.
                 PluginResponse {
                     id: request.id,
                     result: Some(json!({
-                        "status": if configured { "ok" } else { "degraded" },
+                        "status": "ok",
                         "available": true,
                         "configured": configured,
                         "message": if configured {

@@ -24,6 +24,16 @@
     "title": "115 虚空库工作台",
     "entryPath": "/"
   },
+  "uiMounts": [
+    {
+      "id": "workbench",
+      "placement": "admin_nav",
+      "label": "115 虚空库",
+      "icon": "layers",
+      "entryPath": "/",
+      "order": 40
+    }
+  ],
   "configFields": [
     {
       "key": "cookie",

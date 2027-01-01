@@ -450,7 +450,8 @@ async fn p115_void_full_uds_workflow_preview_commit_resolve_lru_reorganize_and_d
         .build()
         .expect("uds http client");
 
-    // 1. Health before configuration -> degraded.
+    // 1. Health before configuration stays `ok` (the workbench must stay reachable so the admin
+    //    can configure it) while `configured: false` reports the missing setup.
     let health: Value = client
         .get("http://localhost/v1/health")
         .send()
@@ -459,7 +460,7 @@ async fn p115_void_full_uds_workflow_preview_commit_resolve_lru_reorganize_and_d
         .json()
         .await
         .expect("health json");
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["configured"], false);
 
     // 2. UI root injects X-Lux-Plugin-Ui-Base meta tag.
