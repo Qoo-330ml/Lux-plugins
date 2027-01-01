@@ -14,10 +14,10 @@ use serde_json::{Value, json};
 
 use super::{
     DeleteLedgerRequest, P115VoidService, PreviewItemDto, PreviewStatus, ReorganizeItemInput,
-    ShareCommitRequest, SharePreviewRequest, UpdateSettingsRequest,
+    ShareCommitRequest, SharePreviewRequest, UpdateSettingsRequest, UpdateTemplatesRequest,
     parser::MediaKind,
     render_sample_previews,
-    template::{NamingTemplates, TemplateContext, render_strm_relative_path},
+    template::{TemplateContext, render_strm_relative_path},
 };
 
 const WORKBENCH_HTML: &str = include_str!("workbench.html");
@@ -34,6 +34,7 @@ pub fn build_ui_router(service: Arc<P115VoidService>) -> Router {
         .route("/api/ledger/reorganize", post(api_ledger_reorganize))
         .route("/api/ledger/delete", post(api_ledger_delete))
         .route("/api/ledger/check", post(api_ledger_check))
+        .route("/api/ledger/rehost", post(api_ledger_rehost))
         .route("/api/templates", put(api_update_templates))
         .route("/api/settings", put(api_update_settings))
         .route("/api/settings/test", post(api_test_connection))
@@ -68,7 +69,7 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
 
 async fn api_bootstrap(State(service): State<Arc<P115VoidService>>) -> Response {
     let boot = service.bootstrap().await;
-    let samples = render_sample_previews(&boot.settings.templates);
+    let samples = render_sample_previews(&boot.effective_templates);
     (
         StatusCode::OK,
         Json(json!({
@@ -77,6 +78,12 @@ async fn api_bootstrap(State(service): State<Arc<P115VoidService>>) -> Response 
             "libraries": boot.libraries,
             "libraryError": boot.library_error,
             "settings": boot.settings,
+            "effectiveTemplates": boot.effective_templates,
+            "usingHostNaming": boot.using_host_naming,
+            "hostNaming": boot.host_naming,
+            "hostAccounts": boot.host_accounts,
+            "hostP115Available": boot.host_p115_available,
+            "hostP115Error": boot.host_p115_error,
             "stats": boot.stats,
             "samplePreviews": samples,
         })),
@@ -111,7 +118,7 @@ async fn api_preview_render(
     State(service): State<Arc<P115VoidService>>,
     Json(mut req): Json<RenderPreviewRequest>,
 ) -> Response {
-    let settings = service.store().settings().await;
+    let (effective_templates, _, _) = service.effective_templates().await;
     let ledger = service.store().ledger_snapshot().await;
     let existing_paths: std::collections::HashMap<String, String> = ledger
         .records
@@ -140,7 +147,7 @@ async fn api_preview_render(
             rel_dir: item.rel_dir.clone(),
             use_fallback: item.use_fallback,
         };
-        match render_strm_relative_path(&settings.templates, &ctx) {
+        match render_strm_relative_path(&effective_templates, &ctx) {
             Ok(rel_path) => {
                 item.relative_path = rel_path.clone();
                 item.conflict_record_id = None;
@@ -285,16 +292,34 @@ async fn api_ledger_check(
     }
 }
 
+async fn api_ledger_rehost(
+    State(service): State<Arc<P115VoidService>>,
+    Json(body): Json<CheckBatchBody>,
+) -> Response {
+    match service.rehost_batch(&body.batch_id).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
 async fn api_update_templates(
     State(service): State<Arc<P115VoidService>>,
-    Json(templates): Json<NamingTemplates>,
+    Json(req): Json<UpdateTemplatesRequest>,
 ) -> Response {
-    match service.update_templates(templates).await {
-        Ok(saved) => {
-            let samples = render_sample_previews(&saved);
+    match service.update_templates(req).await {
+        Ok((naming_mode, saved)) => {
+            let (effective, using_host_naming, host_naming) = service.effective_templates().await;
+            let samples = render_sample_previews(&effective);
             (
                 StatusCode::OK,
-                Json(json!({ "templates": saved, "samplePreviews": samples })),
+                Json(json!({
+                    "namingMode": naming_mode,
+                    "templates": saved,
+                    "effectiveTemplates": effective,
+                    "usingHostNaming": using_host_naming,
+                    "hostNaming": host_naming,
+                    "samplePreviews": samples
+                })),
             )
                 .into_response()
         }

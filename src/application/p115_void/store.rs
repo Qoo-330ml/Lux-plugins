@@ -23,6 +23,7 @@ const DEFAULT_LRU_MAX_ITEMS: usize = 20;
 const DEFAULT_LRU_MAX_GB: u64 = 100;
 const DEFAULT_DELAYED_DELETE_MINUTES: u64 = 30;
 const DEFAULT_URL_CACHE_TTL_SECS: u64 = 300;
+const DEFAULT_SELF_HOST_BATCH_SIZE: usize = 50;
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -35,9 +36,45 @@ pub enum CleanupPolicy {
     ImmediateDelete,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NamingMode {
+    #[default]
+    Host,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AccountMode {
+    #[default]
+    Host,
+    PluginCookie,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ImportMode {
+    #[default]
+    DirectReference,
+    SelfRehost,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoidPluginSettings {
+    #[serde(default)]
+    pub naming_mode: NamingMode,
+    #[serde(default)]
+    pub account_mode: AccountMode,
+    #[serde(default)]
+    pub host_account_name: String,
+    #[serde(default)]
+    pub share_owner_account_name: String,
+    #[serde(default)]
+    pub default_import_mode: ImportMode,
+    #[serde(default = "default_self_host_batch_size")]
+    pub self_host_batch_size: usize,
     #[serde(default)]
     pub cookie: String,
     #[serde(default)]
@@ -63,6 +100,12 @@ pub struct VoidPluginSettings {
 impl Default for VoidPluginSettings {
     fn default() -> Self {
         Self {
+            naming_mode: NamingMode::Host,
+            account_mode: AccountMode::Host,
+            host_account_name: String::new(),
+            share_owner_account_name: String::new(),
+            default_import_mode: ImportMode::DirectReference,
+            self_host_batch_size: default_self_host_batch_size(),
             cookie: String::new(),
             temp_dir_cid: String::new(),
             cleanup_policy: CleanupPolicy::LruPool,
@@ -77,6 +120,9 @@ impl Default for VoidPluginSettings {
     }
 }
 
+fn default_self_host_batch_size() -> usize {
+    DEFAULT_SELF_HOST_BATCH_SIZE
+}
 fn default_lru_max_items() -> usize {
     DEFAULT_LRU_MAX_ITEMS
 }
@@ -94,6 +140,12 @@ fn default_url_cache_ttl_secs() -> u64 {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaskedPluginSettings {
+    pub naming_mode: NamingMode,
+    pub account_mode: AccountMode,
+    pub host_account_name: String,
+    pub share_owner_account_name: String,
+    pub default_import_mode: ImportMode,
+    pub self_host_batch_size: usize,
     pub cookie_configured: bool,
     pub cookie_masked: String,
     pub temp_dir_cid: String,
@@ -111,6 +163,12 @@ impl VoidPluginSettings {
     pub fn to_masked(&self) -> MaskedPluginSettings {
         let cookie_configured = !self.cookie.trim().is_empty();
         MaskedPluginSettings {
+            naming_mode: self.naming_mode,
+            account_mode: self.account_mode,
+            host_account_name: self.host_account_name.clone(),
+            share_owner_account_name: self.share_owner_account_name.clone(),
+            default_import_mode: self.default_import_mode,
+            self_host_batch_size: self.self_host_batch_size,
             cookie_configured,
             cookie_masked: if cookie_configured {
                 mask_cookie(&self.cookie)
@@ -130,9 +188,18 @@ impl VoidPluginSettings {
     }
 
     pub fn is_ready_for_playback(&self) -> bool {
-        !self.cookie.trim().is_empty()
-            && !self.temp_dir_cid.trim().is_empty()
-            && self.temp_dir_cid.trim() != "0"
+        self.is_ready_for_playback_with_host(false)
+    }
+
+    pub fn is_ready_for_playback_with_host(&self, host_p115_available: bool) -> bool {
+        let cid_ok = !self.temp_dir_cid.trim().is_empty() && self.temp_dir_cid.trim() != "0";
+        if !cid_ok {
+            return false;
+        }
+        match self.account_mode {
+            AccountMode::Host => host_p115_available || !self.cookie.trim().is_empty(),
+            AccountMode::PluginCookie => !self.cookie.trim().is_empty(),
+        }
     }
 }
 
@@ -157,6 +224,10 @@ pub struct ShareBatchRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub last_checked_at: Option<i64>,
+    #[serde(default)]
+    pub self_hosted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_share_code: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -195,6 +266,10 @@ pub struct VoidStrmRecord {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_played_at: Option<i64>,
+    #[serde(default)]
+    pub self_hosted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_share_code: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

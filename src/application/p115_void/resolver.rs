@@ -16,8 +16,12 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::{
     PLUGIN_ID,
-    p115_client::{DriveFileEntry, P115Backend, P115Error, UA_DEFAULT_PLAYER},
-    store::{CleanupPolicy, TempCacheEntry, VoidStateStore, VoidStrmRecord, now_unix_secs},
+    host_client::{HostGateway, is_host_capability_unavailable},
+    p115_client::{DriveFileEntry, P115AccountTarget, P115Error, P115Executor, UA_DEFAULT_PLAYER},
+    store::{
+        AccountMode, CleanupPolicy, TempCacheEntry, VoidPluginSettings, VoidStateStore,
+        VoidStrmRecord, now_unix_secs,
+    },
 };
 
 const TARGET_PREFIX: &str = "lux-plugin://org.lux.p115-void/v1/";
@@ -54,16 +58,22 @@ pub enum ResolveOutcome {
 
 pub struct VoidStrmResolver {
     store: Arc<VoidStateStore>,
-    p115: Arc<dyn P115Backend>,
+    host: Arc<dyn HostGateway>,
+    executor: Arc<P115Executor>,
     url_cache: RwLock<HashMap<(String, String), CachedDirectUrl>>,
     inflight_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl VoidStrmResolver {
-    pub fn new(store: Arc<VoidStateStore>, p115: Arc<dyn P115Backend>) -> Self {
+    pub fn new(
+        store: Arc<VoidStateStore>,
+        host: Arc<dyn HostGateway>,
+        executor: Arc<P115Executor>,
+    ) -> Self {
         Self {
             store,
-            p115,
+            host,
+            executor,
             url_cache: RwLock::new(HashMap::new()),
             inflight_locks: Mutex::new(HashMap::new()),
         }
@@ -71,6 +81,44 @@ impl VoidStrmResolver {
 
     pub async fn clear_url_cache(&self) {
         self.url_cache.write().await.clear();
+    }
+
+    async fn resolve_target(
+        &self,
+        settings: &VoidPluginSettings,
+    ) -> Result<P115AccountTarget, String> {
+        match settings.account_mode {
+            AccountMode::PluginCookie => {
+                if settings.cookie.trim().is_empty() {
+                    Err("115 Cookie 尚未配置，请先在插件工作台「账号与策略」中设置".to_owned())
+                } else {
+                    Ok(P115AccountTarget::PluginCookie(settings.cookie.clone()))
+                }
+            }
+            AccountMode::Host => match self.host.p115_list_accounts().await {
+                Ok(res) if res.accounts.iter().any(|a| a.enabled) => {
+                    let chosen = settings.host_account_name.trim();
+                    Ok(P115AccountTarget::HostAccount(
+                        (!chosen.is_empty()).then(|| chosen.to_owned()),
+                    ))
+                }
+                Ok(_) => {
+                    if !settings.cookie.trim().is_empty() {
+                        Ok(P115AccountTarget::PluginCookie(settings.cookie.clone()))
+                    } else {
+                        Err("宿主 115 账号池尚未配置可用账号，请先在 Lux 网盘设置中添加账号或切换为插件独立 Cookie".to_owned())
+                    }
+                }
+                Err(err) if is_host_capability_unavailable(&err) => {
+                    if !settings.cookie.trim().is_empty() {
+                        Ok(P115AccountTarget::PluginCookie(settings.cookie.clone()))
+                    } else {
+                        Err("当前宿主未启用 115 账号池代理，请在「账号与策略」切换为插件独立 Cookie 并填写 Cookie".to_owned())
+                    }
+                }
+                Err(err) => Err(format!("查询宿主 115 账号池失败: {err}")),
+            },
+        }
     }
 
     pub async fn resolve(
@@ -105,9 +153,7 @@ impl VoidStrmResolver {
             format!("虚空账本中不存在该记录 ({PLUGIN_ID}/{record_id})，可能已被删除")
         })?;
         let settings = self.store.settings().await;
-        if settings.cookie.trim().is_empty() {
-            return Err("115 Cookie 尚未配置，请先在插件工作台「账号与策略」中设置".to_owned());
-        }
+        let account_target = self.resolve_target(&settings).await?;
         let temp_cid = settings.temp_dir_cid.trim();
         if temp_cid.is_empty() || temp_cid == "0" {
             return Err(
@@ -119,8 +165,8 @@ impl VoidStrmResolver {
         // Fast path: reuse existing temp-dir cache entry if still valid in 115.
         if let Some(existing) = self.store.get_temp_cache(record_id).await {
             match self
-                .p115
-                .download_url_with_ua(&settings.cookie, &existing.pick_code, eff_ua)
+                .executor
+                .download_url_with_ua(&account_target, &existing.pick_code, eff_ua)
                 .await
             {
                 Ok(url) => {
@@ -161,9 +207,9 @@ impl VoidStrmResolver {
         }
 
         // Cold path: single-file transfer into isolated temp_dir_cid -> locate fid/pc -> downurl.
-        self.p115
+        self.executor
             .share_receive(
-                &settings.cookie,
+                &account_target,
                 &record.share_code,
                 &record.receive_code,
                 temp_cid,
@@ -173,12 +219,12 @@ impl VoidStrmResolver {
             .map_err(|err| format!("转存分享文件到临时目录失败: {err}"))?;
 
         let received = self
-            .locate_received_file(&settings.cookie, temp_cid, &record)
+            .locate_received_file(&account_target, temp_cid, &record)
             .await?;
 
         let url = self
-            .p115
-            .download_url_with_ua(&settings.cookie, &received.pick_code, eff_ua)
+            .executor
+            .download_url_with_ua(&account_target, &received.pick_code, eff_ua)
             .await
             .map_err(|err| format!("换取 115 直链失败: {err}"))?;
 
@@ -186,13 +232,13 @@ impl VoidStrmResolver {
         match settings.cleanup_policy {
             CleanupPolicy::ImmediateDelete => {
                 let _ = self
-                    .p115
-                    .delete_files(&settings.cookie, std::slice::from_ref(&received.fid))
+                    .executor
+                    .delete_files(&account_target, std::slice::from_ref(&received.fid))
                     .await;
                 if settings.clean_recycle_bin {
                     let _ = self
-                        .p115
-                        .clean_recycle_bin(&settings.cookie, &settings.recycle_password)
+                        .executor
+                        .clean_recycle_bin(&account_target, &settings.recycle_password)
                         .await;
                 }
             }
@@ -252,11 +298,11 @@ impl VoidStrmResolver {
                     && !evicted.is_empty()
                 {
                     let fids: Vec<String> = evicted.into_iter().map(|e| e.temp_fid).collect();
-                    let _ = self.p115.delete_files(&settings.cookie, &fids).await;
+                    let _ = self.executor.delete_files(&account_target, &fids).await;
                     if settings.clean_recycle_bin {
                         let _ = self
-                            .p115
-                            .clean_recycle_bin(&settings.cookie, &settings.recycle_password)
+                            .executor
+                            .clean_recycle_bin(&account_target, &settings.recycle_password)
                             .await;
                     }
                 }
@@ -271,7 +317,7 @@ impl VoidStrmResolver {
 
     async fn locate_received_file(
         &self,
-        cookie: &str,
+        account_target: &P115AccountTarget,
         temp_cid: &str,
         record: &VoidStrmRecord,
     ) -> Result<DriveFileEntry, String> {
@@ -280,7 +326,11 @@ impl VoidStrmResolver {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(350)).await;
             }
-            match self.p115.list_dir_files(cookie, temp_cid, 200).await {
+            match self
+                .executor
+                .list_dir_files(account_target, temp_cid, 200)
+                .await
+            {
                 Ok(entries) => {
                     if let Some(found) = match_received_entry(&entries, record) {
                         return Ok(found);
@@ -303,9 +353,9 @@ impl VoidStrmResolver {
     /// Reaps expired temp files for `DelayedDelete` mode.
     pub async fn sweep_expired_temp_files(&self) -> usize {
         let settings = self.store.settings().await;
-        if settings.cookie.trim().is_empty() {
+        let Ok(account_target) = self.resolve_target(&settings).await else {
             return 0;
-        }
+        };
         let Ok(expired) = self.store.take_expired_temp_cache(now_unix_secs()).await else {
             return 0;
         };
@@ -314,11 +364,11 @@ impl VoidStrmResolver {
         }
         let count = expired.len();
         let fids: Vec<String> = expired.into_iter().map(|e| e.temp_fid).collect();
-        let _ = self.p115.delete_files(&settings.cookie, &fids).await;
+        let _ = self.executor.delete_files(&account_target, &fids).await;
         if settings.clean_recycle_bin {
             let _ = self
-                .p115
-                .clean_recycle_bin(&settings.cookie, &settings.recycle_password)
+                .executor
+                .clean_recycle_bin(&account_target, &settings.recycle_password)
                 .await;
         }
         count
@@ -333,16 +383,16 @@ impl VoidStrmResolver {
             return Ok(0);
         }
         let count = entries.len();
-        if !settings.cookie.trim().is_empty() {
+        if let Ok(account_target) = self.resolve_target(&settings).await {
             let fids: Vec<String> = entries.into_iter().map(|e| e.temp_fid).collect();
-            self.p115
-                .delete_files(&settings.cookie, &fids)
+            self.executor
+                .delete_files(&account_target, &fids)
                 .await
                 .map_err(|err| format!("清理 115 临时目录失败: {err}"))?;
             if settings.clean_recycle_bin {
                 let _ = self
-                    .p115
-                    .clean_recycle_bin(&settings.cookie, &settings.recycle_password)
+                    .executor
+                    .clean_recycle_bin(&account_target, &settings.recycle_password)
                     .await;
             }
         }

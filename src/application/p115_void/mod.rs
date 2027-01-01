@@ -18,6 +18,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -28,16 +29,19 @@ use crate::application::plugin_protocol::{PluginRequest, PluginResponse, PluginR
 use self::{
     host_client::{
         HostGateway, HostLibrarySummary, HostMetadataSearchItem, HostMetadataSearchRequest,
-        HostStrmDeleteRequest, HostStrmTriggerScanRequest, HostStrmUpsertRequest,
+        HostOrganizerNamingConfigResult, HostP115AccountSummary, HostStrmDeleteRequest,
+        HostStrmTriggerScanRequest, HostStrmUpsertRequest, is_host_capability_unavailable,
     },
     p115_client::{
-        AccountProfile, P115Backend, P115Client, P115Endpoints, normalize_cookie, parse_share_links,
+        AccountProfile, DriveFileEntry, P115AccountTarget, P115Backend, P115Client, P115Endpoints,
+        P115Executor, ShareFileEntry, normalize_cookie, parse_share_links,
     },
     parser::{MediaKind, parse_share_media_file},
     resolver::{ResolveOutcome, VoidStrmResolver, build_strm_target},
     store::{
-        CleanupPolicy, LedgerStats, MaskedPluginSettings, RecordStatus, ShareBatchRecord,
-        VoidStateStore, VoidStrmRecord, generate_record_id, now_unix_secs,
+        AccountMode, CleanupPolicy, ImportMode, LedgerStats, MaskedPluginSettings, NamingMode,
+        RecordStatus, ShareBatchRecord, VoidPluginSettings, VoidStateStore, VoidStrmRecord,
+        generate_record_id, now_unix_secs,
     },
     template::{
         NamingTemplates, TemplateContext, normalize_relative_strm_path, render_strm_relative_path,
@@ -46,7 +50,7 @@ use self::{
 
 pub const PLUGIN_ID: &str = "org.lux.p115-void";
 pub const PLUGIN_NAME: &str = "115 虚空库工作台";
-pub const PLUGIN_VERSION: &str = "0.1.1";
+pub const PLUGIN_VERSION: &str = "0.2.0";
 pub const PLUGIN_API_VERSION: u32 = 3;
 const MAX_SCAN_PATHS_PER_CALL: usize = 500;
 
@@ -180,6 +184,8 @@ pub struct ShareCommitRequest {
     pub items: Vec<CommitItemInput>,
     #[serde(default = "default_true")]
     pub trigger_scan: bool,
+    #[serde(default)]
+    pub import_mode: Option<ImportMode>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -187,9 +193,21 @@ pub struct ShareCommitRequest {
 pub struct ShareCommitResponse {
     pub created_count: usize,
     pub updated_count: usize,
+    pub self_hosted_count: usize,
     pub failed: Vec<CommitFailure>,
+    pub rehost_warnings: Vec<String>,
     pub scan_job_ids: Vec<String>,
     pub record_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RehostBatchResponse {
+    pub batch_id: String,
+    pub rehosted_count: usize,
+    pub failed_count: usize,
+    pub new_share_codes: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -266,6 +284,12 @@ pub struct BootstrapResponse {
     pub libraries: Vec<HostLibrarySummary>,
     pub library_error: Option<String>,
     pub settings: MaskedPluginSettings,
+    pub effective_templates: NamingTemplates,
+    pub using_host_naming: bool,
+    pub host_naming: Option<HostOrganizerNamingConfigResult>,
+    pub host_accounts: Vec<HostP115AccountSummary>,
+    pub host_p115_available: bool,
+    pub host_p115_error: Option<String>,
     pub stats: LedgerStats,
 }
 
@@ -279,7 +303,28 @@ pub struct LedgerViewResponse {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UpdateTemplatesRequest {
+    #[serde(default)]
+    pub naming_mode: Option<NamingMode>,
+    #[serde(flatten)]
+    pub templates: NamingTemplates,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateSettingsRequest {
+    #[serde(default)]
+    pub naming_mode: Option<NamingMode>,
+    #[serde(default)]
+    pub account_mode: Option<AccountMode>,
+    #[serde(default)]
+    pub host_account_name: Option<String>,
+    #[serde(default)]
+    pub share_owner_account_name: Option<String>,
+    #[serde(default)]
+    pub default_import_mode: Option<ImportMode>,
+    #[serde(default)]
+    pub self_host_batch_size: Option<usize>,
     #[serde(default)]
     pub cookie: Option<String>,
     #[serde(default)]
@@ -316,8 +361,8 @@ pub struct ConnectionTestResponse {
 
 pub struct P115VoidService {
     store: Arc<VoidStateStore>,
-    p115: Arc<dyn P115Backend>,
     host: Arc<dyn HostGateway>,
+    executor: Arc<P115Executor>,
     resolver: Arc<VoidStrmResolver>,
 }
 
@@ -338,11 +383,16 @@ impl P115VoidService {
         p115: Arc<dyn P115Backend>,
     ) -> Result<Self, String> {
         let store = Arc::new(VoidStateStore::open(state_dir)?);
-        let resolver = Arc::new(VoidStrmResolver::new(Arc::clone(&store), Arc::clone(&p115)));
+        let executor = Arc::new(P115Executor::new(Arc::clone(&host), p115));
+        let resolver = Arc::new(VoidStrmResolver::new(
+            Arc::clone(&store),
+            Arc::clone(&host),
+            Arc::clone(&executor),
+        ));
         Ok(Self {
             store,
-            p115,
             host,
+            executor,
             resolver,
         })
     }
@@ -353,6 +403,83 @@ impl P115VoidService {
 
     pub fn resolver(&self) -> &Arc<VoidStrmResolver> {
         &self.resolver
+    }
+
+    /// Returns `(effective_templates, using_host_naming, host_naming_snapshot)`.
+    pub async fn effective_templates(
+        &self,
+    ) -> (
+        NamingTemplates,
+        bool,
+        Option<HostOrganizerNamingConfigResult>,
+    ) {
+        let settings = self.store.settings().await;
+        let host_cfg = match self.host.get_organizer_naming_config().await {
+            Ok(cfg) if cfg.available => Some(cfg),
+            _ => None,
+        };
+        if settings.naming_mode == NamingMode::Host
+            && let Some(ref cfg) = host_cfg
+        {
+            return (settings.templates.merge_with_host(cfg), true, host_cfg);
+        }
+        (settings.templates, false, host_cfg)
+    }
+
+    async fn host_accounts_info(&self) -> (Vec<HostP115AccountSummary>, bool, Option<String>) {
+        match self.host.p115_list_accounts().await {
+            Ok(res) => {
+                let available = res.accounts.iter().any(|a| a.enabled);
+                (res.accounts, available, None)
+            }
+            Err(err) if is_host_capability_unavailable(&err) => (Vec::new(), false, None),
+            Err(err) => (Vec::new(), false, Some(err)),
+        }
+    }
+
+    async fn resolve_account_target(
+        &self,
+        settings: &VoidPluginSettings,
+        for_share_owner: bool,
+    ) -> Result<P115AccountTarget, String> {
+        match settings.account_mode {
+            AccountMode::PluginCookie => {
+                if settings.cookie.trim().is_empty() {
+                    Err("请先在「账号与策略」中配置 115 Cookie".to_owned())
+                } else {
+                    Ok(P115AccountTarget::PluginCookie(settings.cookie.clone()))
+                }
+            }
+            AccountMode::Host => match self.host.p115_list_accounts().await {
+                Ok(res) if res.accounts.iter().any(|a| a.enabled) => {
+                    let selected = if for_share_owner
+                        && !settings.share_owner_account_name.trim().is_empty()
+                    {
+                        Some(settings.share_owner_account_name.trim().to_owned())
+                    } else if !settings.host_account_name.trim().is_empty() {
+                        Some(settings.host_account_name.trim().to_owned())
+                    } else {
+                        None
+                    };
+                    Ok(P115AccountTarget::HostAccount(selected))
+                }
+                Ok(_) => {
+                    if !settings.cookie.trim().is_empty() {
+                        Ok(P115AccountTarget::PluginCookie(settings.cookie.clone()))
+                    } else {
+                        Err("宿主 115 账号池中尚无已启用账号，请在 Lux 网盘配置中添加账号或切换为插件独立 Cookie".to_owned())
+                    }
+                }
+                Err(err) if is_host_capability_unavailable(&err) => {
+                    if !settings.cookie.trim().is_empty() {
+                        Ok(P115AccountTarget::PluginCookie(settings.cookie.clone()))
+                    } else {
+                        Err("当前宿主未启用 115 账号池代理（纯 Lux 版或未授予 p115.proxy），请在「账号与策略」中填写插件独立 Cookie".to_owned())
+                    }
+                }
+                Err(err) => Err(format!("读取宿主 115 账号池失败: {err}")),
+            },
+        }
     }
 
     /// Dispatches `lux-uds.v1` lifecycle and RPC requests.
@@ -372,7 +499,15 @@ impl P115VoidService {
             "plugin.health" => {
                 let settings = self.store.settings().await;
                 let stats = self.store.stats().await;
-                let configured = settings.is_ready_for_playback();
+                let (_, host_p115_available, _) = self.host_accounts_info().await;
+                let configured = settings.is_ready_for_playback_with_host(host_p115_available);
+                let message = if configured {
+                    "115 虚空库就绪"
+                } else if settings.account_mode == AccountMode::Host && host_p115_available {
+                    "已连接宿主 115 账号池，请在插件工作台配置隔离临时目录 CID"
+                } else {
+                    "请在插件工作台配置 115 账号与隔离临时目录 CID"
+                };
                 // Always `ok`: the process fully serves RPC and the workbench even before the 115
                 // Cookie / temp CID are set, and the workbench is where they are configured. Older
                 // Lux hosts refuse to start a UDS plugin whose startup health is not `ok`, which
@@ -383,14 +518,11 @@ impl P115VoidService {
                         "status": "ok",
                         "available": true,
                         "configured": configured,
-                        "message": if configured {
-                            "115 虚空库就绪"
-                        } else {
-                            "请在插件工作台配置 115 Cookie 与隔离临时目录 CID"
-                        },
+                        "message": message,
                         "details": {
                             "recordCount": stats.record_count,
-                            "tempCacheCount": stats.temp_cache_count
+                            "tempCacheCount": stats.temp_cache_count,
+                            "hostP115Available": host_p115_available
                         }
                     })),
                     error: None,
@@ -482,6 +614,9 @@ impl P115VoidService {
             Ok(libs) => (libs, None),
             Err(err) => (Vec::new(), Some(err)),
         };
+        let (effective_templates, using_host_naming, host_naming) =
+            self.effective_templates().await;
+        let (host_accounts, host_p115_available, host_p115_error) = self.host_accounts_info().await;
         let settings = self.store.settings().await.to_masked();
         let stats = self.store.stats().await;
         BootstrapResponse {
@@ -490,6 +625,12 @@ impl P115VoidService {
             libraries,
             library_error,
             settings,
+            effective_templates,
+            using_host_naming,
+            host_naming,
+            host_accounts,
+            host_p115_available,
+            host_p115_error,
             stats,
         }
     }
@@ -501,7 +642,7 @@ impl P115VoidService {
         year: Option<i32>,
         limit: Option<u32>,
     ) -> Result<Vec<HostMetadataSearchItem>, String> {
-        let settings = self.store.settings().await;
+        let (effective_templates, _, _) = self.effective_templates().await;
         let normalized_type = if item_type.eq_ignore_ascii_case("SERIES")
             || item_type.eq_ignore_ascii_case("SPECIAL")
         {
@@ -515,7 +656,7 @@ impl P115VoidService {
                 query: query.trim().to_owned(),
                 item_type: normalized_type,
                 year,
-                language: Some(settings.templates.language),
+                language: Some(effective_templates.language),
                 limit: Some(limit.unwrap_or(10).clamp(1, 25)),
             })
             .await?;
@@ -535,9 +676,8 @@ impl P115VoidService {
             );
         }
         let settings = self.store.settings().await;
-        if settings.cookie.trim().is_empty() {
-            return Err("请先在「账号与策略」中配置 115 Cookie".to_owned());
-        }
+        let account_target = self.resolve_account_target(&settings, false).await?;
+        let (effective_templates, _, _) = self.effective_templates().await;
 
         let libraries = self.host.list_libraries().await?;
         let library = libraries
@@ -561,9 +701,9 @@ impl P115VoidService {
 
         for link in links {
             let browse = match self
-                .p115
+                .executor
                 .list_share_recursive(
-                    &settings.cookie,
+                    &account_target,
                     &link.share_code,
                     &link.receive_code,
                     req.max_depth,
@@ -589,8 +729,8 @@ impl P115VoidService {
                     &browse.share_title,
                     file.size,
                     &library.library_type,
-                    &settings.templates.video_extensions,
-                    settings.templates.min_size_mb,
+                    &effective_templates.video_extensions,
+                    effective_templates.min_size_mb,
                 );
                 let group_media_kind = match parsed.media_kind {
                     MediaKind::Special => MediaKind::Series,
@@ -690,7 +830,7 @@ impl P115VoidService {
                         query: group.title.clone(),
                         item_type: item_type.to_owned(),
                         year: group.year,
-                        language: Some(settings.templates.language.clone()),
+                        language: Some(effective_templates.language.clone()),
                         limit: Some(5),
                     })
                     .await;
@@ -744,7 +884,7 @@ impl P115VoidService {
                 rel_dir: item.rel_dir.clone(),
                 use_fallback: item.use_fallback,
             };
-            match render_strm_relative_path(&settings.templates, &ctx) {
+            match render_strm_relative_path(&effective_templates, &ctx) {
                 Ok(rel_path) => {
                     item.relative_path = rel_path.clone();
                     if let Some(existing_id) = existing_paths.get(&rel_path) {
@@ -799,6 +939,8 @@ impl P115VoidService {
         if req.items.is_empty() {
             return Err("提交列表为空，请至少勾选 1 个条目".to_owned());
         }
+        let settings = self.store.settings().await;
+        let effective_import_mode = req.import_mode.unwrap_or(settings.default_import_mode);
         let library_name = if req.library_name.trim().is_empty() {
             self.host
                 .list_libraries()
@@ -811,15 +953,76 @@ impl P115VoidService {
             req.library_name.trim().to_owned()
         };
 
+        let mut failed = Vec::new();
+        let mut rehost_warnings = Vec::new();
+        let mut rehosted_map: HashMap<usize, RehostedMapping> = HashMap::new();
+        let mut self_hosted_count = 0usize;
+
+        if effective_import_mode == ImportMode::SelfRehost {
+            let source_items: Vec<RehostSourceItem> = req
+                .items
+                .iter()
+                .enumerate()
+                .map(|(idx, it)| RehostSourceItem {
+                    key: idx.to_string(),
+                    share_code: it.share_code.clone(),
+                    receive_code: it.receive_code.clone(),
+                    file_id: it.file_id.clone(),
+                    file_name: it.file_name.clone(),
+                    size: it.size,
+                    sha1: it.sha1.clone(),
+                })
+                .collect();
+            let outcome = self.rehost_source_items(&settings, source_items).await?;
+            rehost_warnings.extend(outcome.warnings);
+            for (idx, item) in req.items.iter().enumerate() {
+                if let Some(mapped) = outcome.mapped.get(&idx.to_string()) {
+                    rehosted_map.insert(idx, mapped.clone());
+                } else {
+                    let err = outcome
+                        .errors
+                        .get(&idx.to_string())
+                        .cloned()
+                        .unwrap_or_else(|| "自持洗链失败：未能生成自持分享映射".to_owned());
+                    failed.push(CommitFailure {
+                        file_name: item.file_name.clone(),
+                        relative_path: item.relative_path.clone(),
+                        error: err,
+                    });
+                }
+            }
+        }
+
         let now = now_unix_secs();
         let mut created_count = 0usize;
         let mut updated_count = 0usize;
-        let mut failed = Vec::new();
         let mut written_paths = Vec::new();
         let mut record_ids = Vec::new();
         let mut share_batch_ids: HashMap<(String, String), String> = HashMap::new();
 
-        for item in req.items {
+        for (idx, item) in req.items.into_iter().enumerate() {
+            let (eff_share_code, eff_receive_code, eff_file_id, self_hosted, origin_share_code) =
+                if effective_import_mode == ImportMode::SelfRehost {
+                    let Some(mapped) = rehosted_map.remove(&idx) else {
+                        continue;
+                    };
+                    (
+                        mapped.new_share_code,
+                        mapped.new_receive_code,
+                        mapped.new_file_id,
+                        true,
+                        Some(mapped.origin_share_code),
+                    )
+                } else {
+                    (
+                        item.share_code.clone(),
+                        item.receive_code.clone(),
+                        item.file_id.clone(),
+                        false,
+                        None,
+                    )
+                };
+
             let normalized_path = match normalize_relative_strm_path(&item.relative_path) {
                 Ok(p) => p,
                 Err(err) => {
@@ -862,7 +1065,7 @@ impl P115VoidService {
                 .await;
             match upsert_res {
                 Ok(res) => {
-                    let batch_key = (item.share_code.clone(), item.receive_code.clone());
+                    let batch_key = (eff_share_code.clone(), eff_receive_code.clone());
                     let batch_id = share_batch_ids
                         .entry(batch_key)
                         .or_insert_with(|| generate_record_id("batch"))
@@ -875,9 +1078,9 @@ impl P115VoidService {
                     let rec = VoidStrmRecord {
                         record_id: record_id.clone(),
                         batch_id: batch_id.clone(),
-                        share_code: item.share_code.clone(),
-                        receive_code: item.receive_code.clone(),
-                        file_id: item.file_id,
+                        share_code: eff_share_code.clone(),
+                        receive_code: eff_receive_code.clone(),
+                        file_id: eff_file_id,
                         file_name: item.file_name,
                         rel_path: item.rel_path,
                         size: item.size,
@@ -898,6 +1101,8 @@ impl P115VoidService {
                         created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
                         updated_at: now,
                         last_played_at: existing.as_ref().and_then(|r| r.last_played_at),
+                        self_hosted,
+                        origin_share_code: origin_share_code.clone(),
                     };
 
                     self.store
@@ -908,11 +1113,17 @@ impl P115VoidService {
                                 .and_modify(|b| {
                                     b.updated_at = now;
                                     b.status = RecordStatus::Active;
+                                    if self_hosted {
+                                        b.self_hosted = true;
+                                        if b.origin_share_code.is_none() {
+                                            b.origin_share_code = origin_share_code.clone();
+                                        }
+                                    }
                                 })
                                 .or_insert_with(|| ShareBatchRecord {
                                     batch_id: batch_id.clone(),
-                                    share_code: item.share_code,
-                                    receive_code: item.receive_code,
+                                    share_code: eff_share_code,
+                                    receive_code: eff_receive_code,
                                     share_title: batch_title,
                                     library_id: req.library_id.clone(),
                                     library_name: library_name.clone(),
@@ -920,6 +1131,8 @@ impl P115VoidService {
                                     created_at: now,
                                     updated_at: now,
                                     last_checked_at: Some(now),
+                                    self_hosted,
+                                    origin_share_code,
                                 });
                             ledger.records.insert(record_id.clone(), rec);
                         })
@@ -929,6 +1142,9 @@ impl P115VoidService {
                         created_count += 1;
                     } else {
                         updated_count += 1;
+                    }
+                    if self_hosted {
+                        self_hosted_count += 1;
                     }
                     written_paths.push(normalized_path);
                     record_ids.push(record_id);
@@ -964,9 +1180,305 @@ impl P115VoidService {
         Ok(ShareCommitResponse {
             created_count,
             updated_count,
+            self_hosted_count,
             failed,
+            rehost_warnings,
             scan_job_ids,
             record_ids,
+        })
+    }
+
+    /// Rehosts an existing external share batch into self-owned long-lived 115 share(s), then
+    /// deletes the temporary source files and atomically updates the ledger without changing
+    /// `record_id` or `.strm` files on disk (ADR-060).
+    pub async fn rehost_batch(&self, batch_id: &str) -> Result<RehostBatchResponse, String> {
+        let settings = self.store.settings().await;
+        let ledger = self.store.ledger_snapshot().await;
+        let batch = ledger
+            .batches
+            .get(batch_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到分享批次: {batch_id}"))?;
+        let batch_records: Vec<VoidStrmRecord> = ledger
+            .records
+            .values()
+            .filter(|r| r.batch_id == batch_id)
+            .cloned()
+            .collect();
+        if batch_records.is_empty() {
+            return Err("该分享批次下没有可洗链的虚空 STRM 记录".to_owned());
+        }
+
+        let source_items: Vec<RehostSourceItem> = batch_records
+            .iter()
+            .map(|r| RehostSourceItem {
+                key: r.record_id.clone(),
+                share_code: r.share_code.clone(),
+                receive_code: r.receive_code.clone(),
+                file_id: r.file_id.clone(),
+                file_name: r.file_name.clone(),
+                size: r.size,
+                sha1: r.sha1.clone(),
+            })
+            .collect();
+
+        let outcome = self.rehost_source_items(&settings, source_items).await?;
+        let rehosted_count = outcome.mapped.len();
+        let failed_count = batch_records.len().saturating_sub(rehosted_count);
+        let mut warnings = outcome.warnings;
+        for (rec_id, err) in &outcome.errors {
+            warnings.push(format!("{rec_id}: {err}"));
+        }
+
+        if rehosted_count == 0 {
+            let reason = warnings
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "未能成功创建自持分享".to_owned());
+            return Err(format!("洗链转自持失败: {reason}"));
+        }
+
+        let mut new_share_codes: Vec<String> = Vec::new();
+        let mut primary_new_share: Option<(String, String)> = None;
+        for mapped in outcome.mapped.values() {
+            if primary_new_share.is_none() {
+                primary_new_share = Some((
+                    mapped.new_share_code.clone(),
+                    mapped.new_receive_code.clone(),
+                ));
+            }
+            if !new_share_codes.contains(&mapped.new_share_code) {
+                new_share_codes.push(mapped.new_share_code.clone());
+            }
+        }
+
+        let now = now_unix_secs();
+        let old_batch_share_code = batch.origin_share_code.clone().unwrap_or(batch.share_code);
+        self.store
+            .mutate_ledger(|state| {
+                for (record_id, mapped) in &outcome.mapped {
+                    if let Some(rec) = state.records.get_mut(record_id) {
+                        rec.origin_share_code = Some(
+                            rec.origin_share_code
+                                .clone()
+                                .unwrap_or_else(|| mapped.origin_share_code.clone()),
+                        );
+                        rec.share_code = mapped.new_share_code.clone();
+                        rec.receive_code = mapped.new_receive_code.clone();
+                        rec.file_id = mapped.new_file_id.clone();
+                        rec.self_hosted = true;
+                        rec.status = RecordStatus::Active;
+                        rec.updated_at = now;
+                    }
+                }
+                if let Some(b) = state.batches.get_mut(batch_id)
+                    && let Some((ref new_code, ref new_rc)) = primary_new_share
+                {
+                    b.origin_share_code = Some(old_batch_share_code.clone());
+                    b.share_code = new_code.clone();
+                    b.receive_code = new_rc.clone();
+                    b.self_hosted = true;
+                    b.status = RecordStatus::Active;
+                    b.last_checked_at = Some(now);
+                    b.updated_at = now;
+                }
+            })
+            .await?;
+
+        Ok(RehostBatchResponse {
+            batch_id: batch_id.to_owned(),
+            rehosted_count,
+            failed_count,
+            new_share_codes,
+            warnings,
+        })
+    }
+
+    async fn rehost_source_items(
+        &self,
+        settings: &VoidPluginSettings,
+        items: Vec<RehostSourceItem>,
+    ) -> Result<RehostExecutionOutcome, String> {
+        let playback_target = self.resolve_account_target(settings, false).await?;
+        let owner_target = self.resolve_account_target(settings, true).await?;
+        let using_separate_owner = owner_target != playback_target;
+
+        let (work_cid, created_owner_dir) = if using_separate_owner {
+            let dir_name = format!("LuxVoidRehost_{}", now_unix_secs());
+            let cid = self
+                .executor
+                .create_dir(&owner_target, "0", &dir_name)
+                .await
+                .map_err(|err| format!("在洗链建链账号下创建临时目录失败: {err}"))?;
+            (cid, true)
+        } else {
+            let cid = settings.temp_dir_cid.trim();
+            if cid.is_empty() || cid == "0" {
+                return Err("启用「自持洗链」需要先配置隔离临时目录 CID（禁止根目录 0）".to_owned());
+            }
+            (cid.to_owned(), false)
+        };
+
+        let chunk_size = settings.self_host_batch_size.clamp(1, 200);
+        let mut grouped: BTreeMap<(String, String), Vec<RehostSourceItem>> = BTreeMap::new();
+        for item in items {
+            grouped
+                .entry((item.share_code.clone(), item.receive_code.clone()))
+                .or_default()
+                .push(item);
+        }
+
+        let mut mapped: HashMap<String, RehostedMapping> = HashMap::new();
+        let mut errors: HashMap<String, String> = HashMap::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        for ((share_code, receive_code), group_items) in grouped {
+            for chunk in group_items.chunks(chunk_size) {
+                let src_ids: Vec<String> = chunk.iter().map(|i| i.file_id.clone()).collect();
+                if let Err(err) = self
+                    .executor
+                    .share_receive(
+                        &owner_target,
+                        &share_code,
+                        &receive_code,
+                        &work_cid,
+                        &src_ids,
+                    )
+                    .await
+                {
+                    let msg = format!("批量转存原分享 {share_code} 失败: {err}");
+                    for it in chunk {
+                        errors.insert(it.key.clone(), msg.clone());
+                    }
+                    continue;
+                }
+
+                // Locate transferred temp fids in work_cid (bounded retry for 115 eventual consistency).
+                let mut matched_temp: Vec<(usize, DriveFileEntry)> = Vec::new();
+                let mut last_list_err: Option<String> = None;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    match self
+                        .executor
+                        .list_dir_files(&owner_target, &work_cid, 500)
+                        .await
+                    {
+                        Ok(entries) => {
+                            matched_temp = match_chunk_temp_entries(&entries, chunk);
+                            if matched_temp.len() == chunk.len() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            last_list_err = Some(err.to_string());
+                        }
+                    }
+                }
+
+                if matched_temp.is_empty() {
+                    let msg = match last_list_err {
+                        Some(e) => format!("转存后读取临时目录失败: {e}"),
+                        None => format!("转存后在临时目录中未定位到 {share_code} 的文件"),
+                    };
+                    for it in chunk {
+                        errors.insert(it.key.clone(), msg.clone());
+                    }
+                    continue;
+                }
+
+                let temp_fids: Vec<String> =
+                    matched_temp.iter().map(|(_, e)| e.fid.clone()).collect();
+                let send_res = self
+                    .executor
+                    .share_send(&owner_target, &temp_fids, None, Some(-1))
+                    .await;
+
+                let share_browse_res = match send_res {
+                    Ok(sent) => match self
+                        .executor
+                        .list_share_recursive(
+                            &owner_target,
+                            &sent.share_code,
+                            &sent.receive_code,
+                            4,
+                        )
+                        .await
+                    {
+                        Ok(browse) => Ok((sent, browse.files)),
+                        Err(err) => Err(format!(
+                            "自持分享 {} 创建成功，但反查文件 ID 失败: {err}",
+                            sent.share_code
+                        )),
+                    },
+                    Err(err) => Err(format!("创建自持长期分享失败: {err}")),
+                };
+
+                // Always delete temporary source files so cloud drive capacity is reclaimed
+                // regardless of whether listing the new share succeeded.
+                if let Err(err) = self.executor.delete_files(&owner_target, &temp_fids).await {
+                    warnings.push(format!(
+                        "清理洗链临时源文件失败（请手动检查临时目录）: {err}"
+                    ));
+                } else if settings.clean_recycle_bin {
+                    let _ = self
+                        .executor
+                        .clean_recycle_bin(&owner_target, &settings.recycle_password)
+                        .await;
+                }
+
+                match share_browse_res {
+                    Ok((sent, new_files)) => {
+                        let matched_new = match_chunk_share_entries(&new_files, chunk);
+                        for (idx, item) in chunk.iter().enumerate() {
+                            if let Some(new_entry) = matched_new.get(&idx) {
+                                mapped.insert(
+                                    item.key.clone(),
+                                    RehostedMapping {
+                                        new_share_code: sent.share_code.clone(),
+                                        new_receive_code: sent.receive_code.clone(),
+                                        new_file_id: new_entry.file_id.clone(),
+                                        origin_share_code: share_code.clone(),
+                                    },
+                                );
+                            } else {
+                                errors.insert(
+                                    item.key.clone(),
+                                    format!(
+                                        "新自持分享 {} 中未匹配到文件 {}",
+                                        sent.share_code, item.file_name
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        for it in chunk {
+                            errors.insert(it.key.clone(), err.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if created_owner_dir {
+            let _ = self
+                .executor
+                .delete_files(&owner_target, std::slice::from_ref(&work_cid))
+                .await;
+            if settings.clean_recycle_bin {
+                let _ = self
+                    .executor
+                    .clean_recycle_bin(&owner_target, &settings.recycle_password)
+                    .await;
+            }
+        }
+
+        Ok(RehostExecutionOutcome {
+            mapped,
+            errors,
+            warnings,
         })
     }
 
@@ -974,7 +1486,7 @@ impl P115VoidService {
         &self,
         items: Vec<ReorganizeItemInput>,
     ) -> Result<ReorganizeResponse, String> {
-        let settings = self.store.settings().await;
+        let (effective_templates, _, _) = self.effective_templates().await;
         let now = now_unix_secs();
         let mut updated_count = 0usize;
         let mut renamed_count = 0usize;
@@ -1005,7 +1517,7 @@ impl P115VoidService {
             {
                 Some(explicit) => normalize_relative_strm_path(explicit),
                 None => render_strm_relative_path(
-                    &settings.templates,
+                    &effective_templates,
                     &TemplateContext {
                         media_kind: Some(item.media_kind),
                         title: item.title.clone(),
@@ -1222,9 +1734,7 @@ impl P115VoidService {
 
     pub async fn check_batch_validity(&self, batch_id: &str) -> Result<RecordStatus, String> {
         let settings = self.store.settings().await;
-        if settings.cookie.trim().is_empty() {
-            return Err("请先配置 115 Cookie".to_owned());
-        }
+        let account_target = self.resolve_account_target(&settings, false).await?;
         let ledger = self.store.ledger_snapshot().await;
         let batch = ledger
             .batches
@@ -1232,8 +1742,8 @@ impl P115VoidService {
             .cloned()
             .ok_or_else(|| format!("未找到分享批次: {batch_id}"))?;
         let new_status = match self
-            .p115
-            .list_share_recursive(&settings.cookie, &batch.share_code, &batch.receive_code, 1)
+            .executor
+            .list_share_recursive(&account_target, &batch.share_code, &batch.receive_code, 1)
             .await
         {
             Ok(_) => RecordStatus::Active,
@@ -1261,16 +1771,19 @@ impl P115VoidService {
 
     pub async fn update_templates(
         &self,
-        templates: NamingTemplates,
-    ) -> Result<NamingTemplates, String> {
+        req: UpdateTemplatesRequest,
+    ) -> Result<(NamingMode, NamingTemplates), String> {
         let updated = self
             .store
             .update_settings(|s| {
-                s.templates = templates;
+                if let Some(mode) = req.naming_mode {
+                    s.naming_mode = mode;
+                }
+                s.templates = req.templates;
                 Ok(())
             })
             .await?;
-        Ok(updated.templates)
+        Ok((updated.naming_mode, updated.templates))
     }
 
     pub async fn update_settings(
@@ -1278,6 +1791,20 @@ impl P115VoidService {
         req: UpdateSettingsRequest,
     ) -> Result<MaskedPluginSettings, String> {
         let current = self.store.settings().await;
+        let next_account_mode = req.account_mode.unwrap_or(current.account_mode);
+        let next_host_account_name = req
+            .host_account_name
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_owned)
+            .unwrap_or_else(|| current.host_account_name.clone());
+        let next_share_owner_name = req
+            .share_owner_account_name
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_owned)
+            .unwrap_or_else(|| current.share_owner_account_name.clone());
+
         let mut next_cookie = if req.clear_cookie {
             String::new()
         } else if let Some(raw_cookie) = req
@@ -1304,12 +1831,16 @@ impl P115VoidService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if next_cookie.is_empty() {
-                return Err("请先填写有效的 115 Cookie 再一键创建隔离临时目录".to_owned());
-            }
+            let mut preview_settings = current.clone();
+            preview_settings.account_mode = next_account_mode;
+            preview_settings.host_account_name = next_host_account_name.clone();
+            preview_settings.cookie = next_cookie.clone();
+            let account_target = self
+                .resolve_account_target(&preview_settings, false)
+                .await?;
             next_cid = self
-                .p115
-                .create_dir(&next_cookie, "0", dir_name)
+                .executor
+                .create_dir(&account_target, "0", dir_name)
                 .await
                 .map_err(|err| format!("创建隔离临时目录失败: {err}"))?;
         }
@@ -1318,9 +1849,24 @@ impl P115VoidService {
             return Err("隔离临时目录 CID 禁止设置为网盘根目录 0，请使用专用子目录".to_owned());
         }
 
+        let account_changed = current.account_mode != next_account_mode
+            || current.host_account_name != next_host_account_name;
+
         let updated = self
             .store
             .update_settings(|s| {
+                if let Some(mode) = req.naming_mode {
+                    s.naming_mode = mode;
+                }
+                s.account_mode = next_account_mode;
+                s.host_account_name = next_host_account_name;
+                s.share_owner_account_name = next_share_owner_name;
+                if let Some(import_mode) = req.default_import_mode {
+                    s.default_import_mode = import_mode;
+                }
+                if let Some(batch_size) = req.self_host_batch_size {
+                    s.self_host_batch_size = batch_size.clamp(1, 200);
+                }
                 s.cookie = std::mem::take(&mut next_cookie);
                 s.temp_dir_cid = next_cid;
                 if let Some(policy) = req.cleanup_policy {
@@ -1348,22 +1894,33 @@ impl P115VoidService {
             })
             .await?;
 
+        if account_changed {
+            let _ = self
+                .store
+                .mutate_ledger(|ledger| {
+                    ledger.temp_cache.clear();
+                })
+                .await;
+        }
         self.resolver.clear_url_cache().await;
         Ok(updated.to_masked())
     }
 
     pub async fn test_connection(&self) -> ConnectionTestResponse {
         let settings = self.store.settings().await;
-        if settings.cookie.trim().is_empty() {
-            return ConnectionTestResponse {
-                ok: false,
-                profile: None,
-                temp_dir_readable: false,
-                temp_dir_file_count: 0,
-                message: "尚未配置 115 Cookie".to_owned(),
-            };
-        }
-        let profile = match self.p115.test_connection(&settings.cookie).await {
+        let account_target = match self.resolve_account_target(&settings, false).await {
+            Ok(t) => t,
+            Err(message) => {
+                return ConnectionTestResponse {
+                    ok: false,
+                    profile: None,
+                    temp_dir_readable: false,
+                    temp_dir_file_count: 0,
+                    message,
+                };
+            }
+        };
+        let profile = match self.executor.test_connection(&account_target).await {
             Ok(p) => p,
             Err(err) => {
                 return ConnectionTestResponse {
@@ -1371,7 +1928,7 @@ impl P115VoidService {
                     profile: None,
                     temp_dir_readable: false,
                     temp_dir_file_count: 0,
-                    message: format!("115 Cookie 验证失败: {err}"),
+                    message: format!("115 账号验证失败: {err}"),
                 };
             }
         };
@@ -1382,10 +1939,10 @@ impl P115VoidService {
                 profile: Some(profile),
                 temp_dir_readable: false,
                 temp_dir_file_count: 0,
-                message: "Cookie 有效，但尚未配置隔离临时目录 CID".to_owned(),
+                message: "115 账号有效，但尚未配置隔离临时目录 CID".to_owned(),
             };
         }
-        match self.p115.list_dir_files(&settings.cookie, cid, 50).await {
+        match self.executor.list_dir_files(&account_target, cid, 50).await {
             Ok(entries) => ConnectionTestResponse {
                 ok: true,
                 profile: Some(profile),
@@ -1398,7 +1955,7 @@ impl P115VoidService {
                 profile: Some(profile),
                 temp_dir_readable: false,
                 temp_dir_file_count: 0,
-                message: format!("Cookie 有效，但隔离临时目录不可读: {err}"),
+                message: format!("115 账号有效，但隔离临时目录不可读: {err}"),
             },
         }
     }
@@ -1442,6 +1999,108 @@ impl P115VoidService {
             stats,
         }
     }
+}
+
+struct RehostSourceItem {
+    key: String,
+    share_code: String,
+    receive_code: String,
+    file_id: String,
+    file_name: String,
+    size: u64,
+    sha1: String,
+}
+
+#[derive(Clone, Debug)]
+struct RehostedMapping {
+    new_share_code: String,
+    new_receive_code: String,
+    new_file_id: String,
+    origin_share_code: String,
+}
+
+struct RehostExecutionOutcome {
+    mapped: HashMap<String, RehostedMapping>,
+    errors: HashMap<String, String>,
+    warnings: Vec<String>,
+}
+
+fn match_chunk_temp_entries(
+    entries: &[DriveFileEntry],
+    chunk: &[RehostSourceItem],
+) -> Vec<(usize, DriveFileEntry)> {
+    let files: Vec<&DriveFileEntry> = entries
+        .iter()
+        .filter(|e| !e.is_dir && !e.fid.is_empty())
+        .collect();
+    let mut used_fids: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (idx, item) in chunk.iter().enumerate() {
+        let matched = if !item.sha1.is_empty() {
+            files
+                .iter()
+                .find(|e| !used_fids.contains(&e.fid) && e.sha1.eq_ignore_ascii_case(&item.sha1))
+        } else {
+            None
+        }
+        .or_else(|| {
+            if item.size > 0 {
+                files.iter().find(|e| {
+                    !used_fids.contains(&e.fid) && e.name == item.file_name && e.size == item.size
+                })
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            files
+                .iter()
+                .find(|e| !used_fids.contains(&e.fid) && e.name == item.file_name)
+        });
+        if let Some(entry) = matched {
+            used_fids.insert(entry.fid.clone());
+            out.push((idx, (*entry).clone()));
+        }
+    }
+    out
+}
+
+fn match_chunk_share_entries(
+    entries: &[ShareFileEntry],
+    chunk: &[RehostSourceItem],
+) -> HashMap<usize, ShareFileEntry> {
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut out = HashMap::new();
+    for (idx, item) in chunk.iter().enumerate() {
+        let matched = if !item.sha1.is_empty() {
+            entries
+                .iter()
+                .find(|e| !used_ids.contains(&e.file_id) && e.sha1.eq_ignore_ascii_case(&item.sha1))
+        } else {
+            None
+        }
+        .or_else(|| {
+            if item.size > 0 {
+                entries.iter().find(|e| {
+                    !used_ids.contains(&e.file_id)
+                        && e.name == item.file_name
+                        && e.size == item.size
+                })
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| !used_ids.contains(&e.file_id) && e.name == item.file_name)
+        });
+        if let Some(entry) = matched {
+            used_ids.insert(entry.file_id.clone());
+            out.insert(idx, entry.clone());
+        }
+    }
+    out
 }
 
 fn pick_best_metadata_match<'a>(

@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     pin::Pin,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,7 +22,15 @@ use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::m115;
+use super::{
+    host_client::{
+        HostGateway, HostP115CleanRecycleBinRequest, HostP115CreateDirRequest,
+        HostP115DeleteFilesRequest, HostP115GetAccountProfileRequest, HostP115ListDirFilesRequest,
+        HostP115ListShareRecursiveRequest, HostP115ResolveDownloadUrlRequest,
+        HostP115ShareReceiveRequest, HostP115ShareSendRequest,
+    },
+    m115,
+};
 
 pub const UA_115_DISK: &str = "Mozilla/5.0 115disk/30.5.1";
 pub const UA_DEFAULT_PLAYER: &str = "Mozilla/5.0";
@@ -30,6 +38,7 @@ pub const UA_DEFAULT_PLAYER: &str = "Mozilla/5.0";
 pub const API_USER_INFO: &str = "https://my.115.com/?ct=ajax&ac=nav";
 pub const API_SHARE_SNAP: &str = "https://115cdn.com/webapi/share/snap";
 pub const API_SHARE_RECEIVE: &str = "https://webapi.115.com/share/receive";
+pub const API_SHARE_SEND: &str = "https://webapi.115.com/share/send";
 pub const API_FILE_LIST: &str = "https://webapi.115.com/files";
 pub const API_DIR_ADD: &str = "https://webapi.115.com/files/add";
 pub const API_FILE_DELETE: &str = "https://webapi.115.com/rb/delete";
@@ -41,6 +50,7 @@ pub struct P115Endpoints {
     pub user_info: String,
     pub share_snap: String,
     pub share_receive: String,
+    pub share_send: String,
     pub file_list: String,
     pub dir_add: String,
     pub file_delete: String,
@@ -54,6 +64,7 @@ impl Default for P115Endpoints {
             user_info: API_USER_INFO.to_owned(),
             share_snap: API_SHARE_SNAP.to_owned(),
             share_receive: API_SHARE_RECEIVE.to_owned(),
+            share_send: API_SHARE_SEND.to_owned(),
             file_list: API_FILE_LIST.to_owned(),
             dir_add: API_DIR_ADD.to_owned(),
             file_delete: API_FILE_DELETE.to_owned(),
@@ -61,6 +72,15 @@ impl Default for P115Endpoints {
             download_get_url: API_DOWNLOAD_GET_URL.to_owned(),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSendResult {
+    pub share_code: String,
+    pub receive_code: String,
+    pub share_url: String,
+    pub share_id: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -830,6 +850,81 @@ impl P115Client {
         let _ = parse_checked_json(status.as_u16(), &body)?;
         Ok(())
     }
+
+    pub async fn share_send(
+        &self,
+        cookie: &str,
+        file_ids: &[String],
+        receive_code: Option<&str>,
+        share_duration_days: Option<i64>,
+    ) -> Result<ShareSendResult, P115Error> {
+        let clean: Vec<&str> = file_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return Err(P115Error::NotFound("file_ids 不能为空".to_owned()));
+        }
+        let headers = self.auth_headers(cookie, None)?;
+        let mut form = vec![
+            ("file_ids".to_owned(), clean.join(",")),
+            ("is_asc".to_owned(), "1".to_owned()),
+            ("order".to_owned(), "file_name".to_owned()),
+            ("ignore_warn".to_owned(), "1".to_owned()),
+        ];
+        if let Some(uid_raw) = extract_cookie_field(cookie, "UID")
+            && let Some(numeric_uid) = uid_raw.split('_').next()
+            && !numeric_uid.is_empty()
+            && numeric_uid.chars().all(|c| c.is_ascii_digit())
+        {
+            form.push(("user_id".to_owned(), numeric_uid.to_owned()));
+        }
+        if let Some(rc) = receive_code.map(str::trim).filter(|s| !s.is_empty()) {
+            form.push(("receive_code".to_owned(), rc.to_owned()));
+        }
+        if let Some(days) = share_duration_days {
+            form.push(("share_duration".to_owned(), days.to_string()));
+        }
+        let resp = self
+            .http
+            .post(&self.endpoints.share_send)
+            .headers(headers)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|err| P115Error::Network(err.to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|err| P115Error::Network(err.to_string()))?;
+        let json = parse_checked_json(status.as_u16(), &body)?;
+        let data = json.get("data").unwrap_or(&json);
+        let share_code = json_str(data, &["share_code"]).unwrap_or_default();
+        let receive_code_out = json_str(data, &["receive_code"]).unwrap_or_default();
+        let share_id = json_str(data, &["share_id"]).unwrap_or_default();
+        let mut share_url = json_str(data, &["share_url"]).unwrap_or_default();
+        if share_url.is_empty() && !share_code.is_empty() {
+            share_url = if receive_code_out.is_empty() {
+                format!("https://115cdn.com/s/{share_code}")
+            } else {
+                format!("https://115cdn.com/s/{share_code}?password={receive_code_out}")
+            };
+        }
+        if share_code.is_empty() && share_url.is_empty() {
+            return Err(P115Error::Upstream {
+                code: 0,
+                message: "115 share/send 未返回有效 share_code".to_owned(),
+            });
+        }
+        Ok(ShareSendResult {
+            share_code,
+            receive_code: receive_code_out,
+            share_url,
+            share_id,
+        })
+    }
 }
 
 pub type P115Future<'a, T> = Pin<Box<dyn Future<Output = Result<T, P115Error>> + Send + 'a>>;
@@ -858,6 +953,13 @@ pub trait P115Backend: Send + Sync + 'static {
         dst_dir_id: &'a str,
         file_ids: &'a [String],
     ) -> P115Future<'a, ()>;
+    fn share_send<'a>(
+        &'a self,
+        cookie: &'a str,
+        file_ids: &'a [String],
+        receive_code: Option<&'a str>,
+        share_duration_days: Option<i64>,
+    ) -> P115Future<'a, ShareSendResult>;
     fn list_dir_files<'a>(
         &'a self,
         cookie: &'a str,
@@ -922,6 +1024,22 @@ impl P115Backend for P115Client {
         ))
     }
 
+    fn share_send<'a>(
+        &'a self,
+        cookie: &'a str,
+        file_ids: &'a [String],
+        receive_code: Option<&'a str>,
+        share_duration_days: Option<i64>,
+    ) -> P115Future<'a, ShareSendResult> {
+        Box::pin(P115Client::share_send(
+            self,
+            cookie,
+            file_ids,
+            receive_code,
+            share_duration_days,
+        ))
+    }
+
     fn list_dir_files<'a>(
         &'a self,
         cookie: &'a str,
@@ -948,6 +1066,347 @@ impl P115Backend for P115Client {
 
     fn clean_recycle_bin<'a>(&'a self, cookie: &'a str, password: &'a str) -> P115Future<'a, ()> {
         Box::pin(P115Client::clean_recycle_bin(self, cookie, password))
+    }
+}
+
+/// Resolved execution target for a 115 operation: either Lux host's Hexgate `Pool115` proxy
+/// (ADR-060) or the plugin's own fallback cookie.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum P115AccountTarget {
+    HostAccount(Option<String>),
+    PluginCookie(String),
+}
+
+/// Unified 115 executor routing operations transparently between `host.p115.*` RPCs and the
+/// direct plugin HTTP client.
+pub struct P115Executor {
+    host: Arc<dyn HostGateway>,
+    direct: Arc<dyn P115Backend>,
+}
+
+impl P115Executor {
+    pub fn new(host: Arc<dyn HostGateway>, direct: Arc<dyn P115Backend>) -> Self {
+        Self { host, direct }
+    }
+
+    pub async fn test_connection(
+        &self,
+        target: &P115AccountTarget,
+    ) -> Result<AccountProfile, P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let profile = self
+                    .host
+                    .p115_get_account_profile(HostP115GetAccountProfileRequest {
+                        account_name: account_name.clone(),
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                Ok(AccountProfile {
+                    user_id: profile.user_id,
+                    user_name: if profile.user_name.is_empty() {
+                        profile.account_name
+                    } else {
+                        profile.user_name
+                    },
+                    is_vip: profile.is_vip,
+                    level_name: if profile.is_vip {
+                        "宿主 115 VIP".to_owned()
+                    } else {
+                        "宿主 115 普通用户".to_owned()
+                    },
+                })
+            }
+            P115AccountTarget::PluginCookie(cookie) => self.direct.test_connection(cookie).await,
+        }
+    }
+
+    pub async fn create_dir(
+        &self,
+        target: &P115AccountTarget,
+        parent_cid: &str,
+        name: &str,
+    ) -> Result<String, P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let res = self
+                    .host
+                    .p115_create_dir(HostP115CreateDirRequest {
+                        account_name: account_name.clone(),
+                        parent_cid: parent_cid.to_owned(),
+                        name: name.to_owned(),
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                Ok(res.cid)
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct.create_dir(cookie, parent_cid, name).await
+            }
+        }
+    }
+
+    pub async fn list_share_recursive(
+        &self,
+        target: &P115AccountTarget,
+        share_code: &str,
+        receive_code: &str,
+        max_depth: usize,
+    ) -> Result<ShareBrowseResult, P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let eff_depth = if max_depth == 0 {
+                    4
+                } else {
+                    max_depth.min(8) as u32
+                };
+                let res = self
+                    .host
+                    .p115_list_share_recursive(HostP115ListShareRecursiveRequest {
+                        account_name: account_name.clone(),
+                        share_code: share_code.to_owned(),
+                        receive_code: receive_code.to_owned(),
+                        max_depth: Some(eff_depth),
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                let files = res
+                    .files
+                    .into_iter()
+                    .filter(|f| !f.is_dir && !f.file_id.is_empty())
+                    .map(|f| {
+                        let rel_path = if f.rel_dir.trim().is_empty() {
+                            f.name.clone()
+                        } else {
+                            format!("{}/{}", f.rel_dir.trim_end_matches('/'), f.name)
+                        };
+                        ShareFileEntry {
+                            file_id: f.file_id,
+                            name: f.name,
+                            rel_dir: f.rel_dir,
+                            rel_path,
+                            size: f.size,
+                            sha1: f.sha1,
+                        }
+                    })
+                    .collect();
+                Ok(ShareBrowseResult {
+                    share_code: share_code.to_owned(),
+                    receive_code: receive_code.to_owned(),
+                    share_title: res.share_title,
+                    files,
+                    truncated: false,
+                })
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct
+                    .list_share_recursive(cookie, share_code, receive_code, max_depth)
+                    .await
+            }
+        }
+    }
+
+    pub async fn share_receive(
+        &self,
+        target: &P115AccountTarget,
+        share_code: &str,
+        receive_code: &str,
+        dst_dir_id: &str,
+        file_ids: &[String],
+    ) -> Result<(), P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                self.host
+                    .p115_share_receive(HostP115ShareReceiveRequest {
+                        account_name: account_name.clone(),
+                        share_code: share_code.to_owned(),
+                        receive_code: receive_code.to_owned(),
+                        dst_dir_id: dst_dir_id.to_owned(),
+                        file_ids: file_ids.to_vec(),
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                Ok(())
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct
+                    .share_receive(cookie, share_code, receive_code, dst_dir_id, file_ids)
+                    .await
+            }
+        }
+    }
+
+    pub async fn share_send(
+        &self,
+        target: &P115AccountTarget,
+        file_ids: &[String],
+        receive_code: Option<&str>,
+        share_duration_days: Option<i64>,
+    ) -> Result<ShareSendResult, P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let res = self
+                    .host
+                    .p115_share_send(HostP115ShareSendRequest {
+                        account_name: account_name.clone(),
+                        file_ids: file_ids.to_vec(),
+                        receive_code: receive_code.map(str::to_owned),
+                        share_duration_days,
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                Ok(ShareSendResult {
+                    share_code: res.share_code,
+                    receive_code: res.receive_code,
+                    share_url: res.share_url,
+                    share_id: res.share_id,
+                })
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct
+                    .share_send(cookie, file_ids, receive_code, share_duration_days)
+                    .await
+            }
+        }
+    }
+
+    pub async fn list_dir_files(
+        &self,
+        target: &P115AccountTarget,
+        cid: &str,
+        limit: usize,
+    ) -> Result<Vec<DriveFileEntry>, P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let res = self
+                    .host
+                    .p115_list_dir_files(HostP115ListDirFilesRequest {
+                        account_name: account_name.clone(),
+                        cid: cid.to_owned(),
+                        limit: Some(limit.clamp(1, 500) as u32),
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                Ok(res
+                    .files
+                    .into_iter()
+                    .map(|f| DriveFileEntry {
+                        fid: f.fid,
+                        cid: cid.to_owned(),
+                        name: f.name,
+                        size: f.size,
+                        pick_code: f.pick_code,
+                        sha1: f.sha1,
+                        is_dir: false,
+                    })
+                    .collect())
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct.list_dir_files(cookie, cid, limit).await
+            }
+        }
+    }
+
+    pub async fn download_url_with_ua(
+        &self,
+        target: &P115AccountTarget,
+        pick_code: &str,
+        user_agent: &str,
+    ) -> Result<String, P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let ua = user_agent.trim();
+                let res = self
+                    .host
+                    .p115_resolve_download_url(HostP115ResolveDownloadUrlRequest {
+                        account_name: account_name.clone(),
+                        pick_code: pick_code.to_owned(),
+                        user_agent: (!ua.is_empty()).then(|| ua.to_owned()),
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                Ok(res.url)
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct
+                    .download_url_with_ua(cookie, pick_code, user_agent)
+                    .await
+            }
+        }
+    }
+
+    pub async fn delete_files(
+        &self,
+        target: &P115AccountTarget,
+        file_ids: &[String],
+    ) -> Result<(), P115Error> {
+        if file_ids.is_empty() {
+            return Ok(());
+        }
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                for chunk in file_ids.chunks(200) {
+                    self.host
+                        .p115_delete_files(HostP115DeleteFilesRequest {
+                            account_name: account_name.clone(),
+                            file_ids: chunk.to_vec(),
+                        })
+                        .await
+                        .map_err(map_host_rpc_error)?;
+                }
+                Ok(())
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct.delete_files(cookie, file_ids).await
+            }
+        }
+    }
+
+    pub async fn clean_recycle_bin(
+        &self,
+        target: &P115AccountTarget,
+        password: &str,
+    ) -> Result<(), P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let trimmed = password.trim();
+                self.host
+                    .p115_clean_recycle_bin(HostP115CleanRecycleBinRequest {
+                        account_name: account_name.clone(),
+                        password: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                        rids: None,
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                Ok(())
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct.clean_recycle_bin(cookie, password).await
+            }
+        }
+    }
+}
+
+fn map_host_rpc_error(err: String) -> P115Error {
+    let (code, msg) = match err.split_once(':') {
+        Some((c, m)) => (c.trim(), m.trim().to_owned()),
+        None => ("", err),
+    };
+    match code {
+        "P115_AUTH_ERROR" => P115Error::AuthFailed(msg),
+        "P115_RISK_LIMITED" => P115Error::RiskOrRateLimit(msg),
+        "P115_NOT_FOUND" | "HOST_NOT_FOUND" => P115Error::NotFound(msg),
+        "P115_UPSTREAM_ERROR" if msg.contains("分享") || msg.contains("违规") => {
+            P115Error::ShareUnavailable(msg)
+        }
+        _ => P115Error::Upstream {
+            code: 0,
+            message: if code.is_empty() {
+                msg
+            } else {
+                format!("{code}: {msg}")
+            },
+        },
     }
 }
 

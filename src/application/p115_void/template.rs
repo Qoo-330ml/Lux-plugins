@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::parser::{MediaKind, default_video_extensions};
+use super::{
+    host_client::HostOrganizerNamingConfigResult,
+    parser::{MediaKind, default_video_extensions},
+};
 
 pub const DEFAULT_MOVIE_TEMPLATE: &str =
     "{title} ({year}) [tmdbid={tmdb_id}]/{title} ({year}){edition_tag}.strm";
@@ -42,6 +45,82 @@ impl Default for NamingTemplates {
             language: default_language(),
         }
     }
+}
+
+impl NamingTemplates {
+    /// Overlays Hexgate's host organizer movie/tv templates and language on top of this plugin's
+    /// special/fallback/filter settings (ADR-060).
+    pub fn merge_with_host(&self, host: &HostOrganizerNamingConfigResult) -> Self {
+        let mut merged = self.clone();
+        if !host.movie_template.trim().is_empty() {
+            merged.movie = adapt_host_template_to_strm(&host.movie_template);
+        }
+        if !host.tv_template.trim().is_empty() {
+            merged.series = adapt_host_template_to_strm(&host.tv_template);
+        }
+        if !host.language.trim().is_empty() {
+            merged.language = host.language.trim().to_owned();
+        }
+        merged
+    }
+}
+
+/// Adapts a Hexgate organizer media template (e.g. `{title} ({year})/{title} ({year}){ext}`)
+/// into a `.strm` template compatible with `render_pattern`.
+pub fn adapt_host_template_to_strm(raw: &str) -> String {
+    let mut s = raw.trim().to_owned();
+    if s.is_empty() {
+        return s;
+    }
+    s = s
+        .replace(".{ext}", ".strm")
+        .replace("{ext}", ".strm")
+        .replace("{quality}", "{resolution}");
+    for unsupported in [
+        "{episode_end:02}",
+        "{episode_end}",
+        "{audio_codec}",
+        "{video_codec}",
+        "{codec}",
+        "{source}",
+        "{release_type}",
+        "{hdr}",
+        "{effect}",
+        "{audio_channels}",
+        "{audio_language}",
+        "{subtitle}",
+        "{release_group}",
+        "{color_depth}",
+        "{frame_rate}",
+        "{part}",
+        "{custom}",
+    ] {
+        s = s.replace(unsupported, "");
+    }
+    // Collapse redundant spaces/empty wrappers left behind by stripped Hexgate-only tokens.
+    let collapsed_segments: Vec<String> = s
+        .replace('\\', "/")
+        .split('/')
+        .map(|seg| {
+            let cleaned = seg
+                .replace("[]", "")
+                .replace("()", "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace(" ]", "]")
+                .replace("[ ", "[")
+                .replace(" )", ")")
+                .replace("( ", "(");
+            cleaned.trim().to_owned()
+        })
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    let mut out = collapsed_segments.join("/");
+    if !out.to_ascii_lowercase().ends_with(".strm") {
+        out.push_str(".strm");
+    }
+    out
 }
 
 fn default_movie_template() -> String {
@@ -328,5 +407,40 @@ mod tests {
         )
         .expect("fallback render");
         assert_eq!(fb, "待整理/合集分享/DirA/SubB/RawVideo01.strm");
+    }
+
+    #[test]
+    fn adapts_host_hexgate_templates_to_strm_and_merges() {
+        let host = HostOrganizerNamingConfigResult {
+            available: true,
+            movie_template: "{title} ({year})/{title} ({year}) [{quality} {codec}]{ext}".to_owned(),
+            tv_template:
+                "{title} ({year})/Season {season}/{title} - S{season:02}E{episode:02}{ext}"
+                    .to_owned(),
+            language: "zh-CN".to_owned(),
+            region: "CN".to_owned(),
+        };
+        let merged = NamingTemplates::default().merge_with_host(&host);
+        assert_eq!(
+            merged.movie,
+            "{title} ({year})/{title} ({year}) [{resolution}].strm"
+        );
+        assert_eq!(
+            merged.series,
+            "{title} ({year})/Season {season}/{title} - S{season:02}E{episode:02}.strm"
+        );
+        let rendered_tv = render_strm_relative_path(
+            &merged,
+            &TemplateContext {
+                media_kind: Some(MediaKind::Series),
+                title: "三体".to_owned(),
+                year: Some(2023),
+                season: Some(1),
+                episode: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("render host tv");
+        assert_eq!(rendered_tv, "三体 (2023)/Season 1/三体 - S01E02.strm");
     }
 }

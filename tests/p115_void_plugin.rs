@@ -21,7 +21,7 @@ use luxd::{
         host_client::UdsHostGateway,
         p115_client::{
             AccountProfile, DriveFileEntry, P115Backend, P115Client, P115Endpoints, P115Error,
-            P115Future, ShareBrowseResult, ShareFileEntry,
+            P115Future, ShareBrowseResult, ShareFileEntry, ShareSendResult,
         },
         ui::build_ui_router,
     },
@@ -31,12 +31,21 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 type ScanCall = (String, Vec<String>, Vec<String>);
+type ShareSendCall = (Option<String>, Vec<String>, Option<i64>);
+type DownloadCall = (Option<String>, String, String);
 
 #[derive(Default)]
 struct MockHostState {
     written_strms: Mutex<BTreeMap<(String, String), String>>,
     deleted_strms: Mutex<Vec<(String, String)>>,
     scan_calls: Mutex<Vec<ScanCall>>,
+    hexgate_enabled: bool,
+    host_temp_dir: Mutex<Vec<DriveFileEntry>>,
+    host_share_send_calls: Mutex<Vec<ShareSendCall>>,
+    host_delete_calls: Mutex<Vec<Vec<String>>>,
+    host_download_calls: Mutex<Vec<DownloadCall>>,
+    host_self_shares: Mutex<BTreeMap<String, Vec<ShareFileEntry>>>,
+    host_next_seq: AtomicU64,
 }
 
 async fn spawn_mock_host_uds(
@@ -196,6 +205,297 @@ async fn spawn_mock_host_uds(
                                 })),
                             )
                         }
+                        "host.organizer.getNamingConfig" => {
+                            if !host.hexgate_enabled {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "error": { "code": "HOST_UNAVAILABLE", "message": "hexgate unavailable" } })),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "result": {
+                                        "available": true,
+                                        "movieTemplate": "{title} ({year})/{title} ({year}) [{quality}]{ext}",
+                                        "tvTemplate": "{title} ({year})/Season {season}/{title} - S{season:02}E{episode:02}{ext}",
+                                        "language": "zh-CN",
+                                        "region": "CN"
+                                    }
+                                })),
+                            )
+                        }
+                        "host.p115.listAccounts" => {
+                            if !host.hexgate_enabled {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "error": { "code": "HOST_UNAVAILABLE", "message": "hexgate unavailable" } })),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "result": {
+                                        "accounts": [
+                                            {
+                                                "name": "primary",
+                                                "uidMasked": "1234****78",
+                                                "enabled": true,
+                                                "isPrimary": true,
+                                                "isGuest": false,
+                                                "vipActive": true
+                                            },
+                                            {
+                                                "name": "share-owner",
+                                                "uidMasked": "9876****12",
+                                                "enabled": true,
+                                                "isPrimary": false,
+                                                "isGuest": false,
+                                                "vipActive": true
+                                            }
+                                        ]
+                                    }
+                                })),
+                            )
+                        }
+                        "host.p115.getAccountProfile" => {
+                            let acc = params
+                                .get("accountName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("primary");
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "result": {
+                                        "accountName": acc,
+                                        "userId": "12345678",
+                                        "userName": format!("HostUser-{acc}"),
+                                        "isVip": true,
+                                        "spaceTotal": 1000000,
+                                        "spaceUsed": 200000
+                                    }
+                                })),
+                            )
+                        }
+                        "host.p115.createDir" => (
+                            StatusCode::OK,
+                            Json(json!({ "result": { "cid": "77665544" } })),
+                        ),
+                        "host.p115.listShareRecursive" => {
+                            let share_code = params["shareCode"].as_str().unwrap_or("");
+                            let self_shares = host.host_self_shares.lock().await;
+                            let files = if let Some(list) = self_shares.get(share_code) {
+                                list.iter()
+                                    .map(|f| {
+                                        json!({
+                                            "fileId": f.file_id,
+                                            "name": f.name,
+                                            "relDir": f.rel_dir,
+                                            "size": f.size,
+                                            "sha1": f.sha1,
+                                            "isDir": false
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            } else {
+                                vec![
+                                    json!({
+                                        "fileId": "ext-f1",
+                                        "name": "Three.Body.S01E01.2160p.DV.mkv",
+                                        "relDir": "Three.Body.2023",
+                                        "size": 4_000_000_000u64,
+                                        "sha1": "SHA1_HOST_EP01",
+                                        "isDir": false
+                                    }),
+                                    json!({
+                                        "fileId": "ext-f2",
+                                        "name": "Three.Body.S01E02.2160p.DV.mkv",
+                                        "relDir": "Three.Body.2023",
+                                        "size": 4_100_000_000u64,
+                                        "sha1": "SHA1_HOST_EP02",
+                                        "isDir": false
+                                    }),
+                                ]
+                            };
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "result": {
+                                        "shareTitle": "Three.Body.2023.4K",
+                                        "files": files
+                                    }
+                                })),
+                            )
+                        }
+                        "host.p115.shareReceive" => {
+                            let share_code = params["shareCode"].as_str().unwrap_or("");
+                            let dst = params["dstDirId"].as_str().unwrap_or("");
+                            let file_ids: Vec<String> = params["fileIds"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let self_shares = host.host_self_shares.lock().await;
+                            let mut temp_dir = host.host_temp_dir.lock().await;
+                            for fid in file_ids {
+                                let seq = host.host_next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                                let (name, size, sha1) = if let Some(entry) = self_shares
+                                    .get(share_code)
+                                    .and_then(|list| list.iter().find(|f| f.file_id == fid))
+                                {
+                                    (entry.name.clone(), entry.size, entry.sha1.clone())
+                                } else if fid == "ext-f1" {
+                                    (
+                                        "Three.Body.S01E01.2160p.DV.mkv".to_owned(),
+                                        4_000_000_000u64,
+                                        "SHA1_HOST_EP01".to_owned(),
+                                    )
+                                } else {
+                                    (
+                                        "Three.Body.S01E02.2160p.DV.mkv".to_owned(),
+                                        4_100_000_000u64,
+                                        "SHA1_HOST_EP02".to_owned(),
+                                    )
+                                };
+                                temp_dir.insert(
+                                    0,
+                                    DriveFileEntry {
+                                        fid: format!("host-temp-{seq}"),
+                                        cid: dst.to_owned(),
+                                        name,
+                                        size,
+                                        pick_code: format!("host-pc-{fid}"),
+                                        sha1,
+                                        is_dir: false,
+                                    },
+                                );
+                            }
+                            (StatusCode::OK, Json(json!({ "result": { "ok": true } })))
+                        }
+                        "host.p115.listDirFiles" => {
+                            let files: Vec<Value> = host
+                                .host_temp_dir
+                                .lock()
+                                .await
+                                .iter()
+                                .map(|f| {
+                                    json!({
+                                        "fid": f.fid,
+                                        "pickCode": f.pick_code,
+                                        "name": f.name,
+                                        "size": f.size,
+                                        "sha1": f.sha1,
+                                        "updatedAt": 1_700_000_000i64
+                                    })
+                                })
+                                .collect();
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "result": { "files": files } })),
+                            )
+                        }
+                        "host.p115.shareSend" => {
+                            let acc = params
+                                .get("accountName")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let file_ids: Vec<String> = params["fileIds"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let duration = params.get("shareDurationDays").and_then(Value::as_i64);
+                            host.host_share_send_calls
+                                .lock()
+                                .await
+                                .push((acc, file_ids.clone(), duration));
+                            let seq = host.host_next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            let new_code = format!("swself{seq:04}");
+                            let new_rc = "s9k2".to_owned();
+                            let temp_snapshot = host.host_temp_dir.lock().await.clone();
+                            let mut share_entries = Vec::new();
+                            for (i, tfid) in file_ids.iter().enumerate() {
+                                if let Some(entry) = temp_snapshot.iter().find(|e| e.fid == *tfid) {
+                                    share_entries.push(ShareFileEntry {
+                                        file_id: format!("self-fid-{seq}-{i}"),
+                                        name: entry.name.clone(),
+                                        rel_dir: String::new(),
+                                        rel_path: entry.name.clone(),
+                                        size: entry.size,
+                                        sha1: entry.sha1.clone(),
+                                    });
+                                }
+                            }
+                            host.host_self_shares
+                                .lock()
+                                .await
+                                .insert(new_code.clone(), share_entries);
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "result": {
+                                        "shareCode": new_code,
+                                        "receiveCode": new_rc,
+                                        "shareUrl": format!("https://115cdn.com/s/{new_code}?password={new_rc}"),
+                                        "shareId": format!("sid-{seq}")
+                                    }
+                                })),
+                            )
+                        }
+                        "host.p115.resolveDownloadUrl" => {
+                            let acc = params
+                                .get("accountName")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let pc = params["pickCode"].as_str().unwrap_or("").to_owned();
+                            let ua = params["userAgent"].as_str().unwrap_or("").to_owned();
+                            host.host_download_calls
+                                .lock()
+                                .await
+                                .push((acc, pc.clone(), ua.clone()));
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "result": {
+                                        "url": format!("https://cdn.host.invalid/stream/{pc}?ua={ua}")
+                                    }
+                                })),
+                            )
+                        }
+                        "host.p115.deleteFiles" => {
+                            let file_ids: Vec<String> = params["fileIds"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            host.host_delete_calls.lock().await.push(file_ids.clone());
+                            host.host_temp_dir
+                                .lock()
+                                .await
+                                .retain(|e| !file_ids.iter().any(|id| id == &e.fid));
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "result": {
+                                        "ok": true,
+                                        "deletedCount": file_ids.len()
+                                    }
+                                })),
+                            )
+                        }
+                        "host.p115.cleanRecycleBin" => (
+                            StatusCode::OK,
+                            Json(json!({ "result": { "ok": true, "cleanedCount": 0 } })),
+                        ),
                         other => (
                             StatusCode::NOT_FOUND,
                             Json(json!({ "error": { "code": "METHOD_NOT_FOUND", "message": other } })),
@@ -344,6 +644,27 @@ impl P115Backend for MockP115Backend {
                 );
             }
             Ok(())
+        })
+    }
+
+    fn share_send<'a>(
+        &'a self,
+        _cookie: &'a str,
+        file_ids: &'a [String],
+        receive_code: Option<&'a str>,
+        _share_duration_days: Option<i64>,
+    ) -> P115Future<'a, ShareSendResult> {
+        Box::pin(async move {
+            let seq = self.next_fid.fetch_add(1, Ordering::Relaxed);
+            let share_code = format!("swmockself{seq}");
+            let rc = receive_code.unwrap_or("abcd").to_owned();
+            let _ = file_ids;
+            Ok(ShareSendResult {
+                share_url: format!("https://115cdn.com/s/{share_code}?password={rc}"),
+                share_code,
+                receive_code: rc,
+                share_id: format!("mock-sid-{seq}"),
+            })
         })
     }
 
@@ -850,6 +1171,20 @@ async fn p115_client_http_endpoints_work_against_mock_http_server() {
             post(|| async move { Json(json!({ "state": true })) }),
         )
         .route(
+            "/share/send",
+            post(|| async move {
+                Json(json!({
+                    "state": true,
+                    "data": {
+                        "share_code": "swcreated01",
+                        "receive_code": "z9x8",
+                        "share_url": "https://115cdn.com/s/swcreated01?password=z9x8",
+                        "share_id": "share-id-1"
+                    }
+                }))
+            }),
+        )
+        .route(
             "/files",
             get(|| async move {
                 Json(json!({
@@ -883,6 +1218,7 @@ async fn p115_client_http_endpoints_work_against_mock_http_server() {
         user_info: format!("{base}/user"),
         share_snap: format!("{base}/share/snap"),
         share_receive: format!("{base}/share/receive"),
+        share_send: format!("{base}/share/send"),
         file_list: format!("{base}/files"),
         dir_add: format!("{base}/files/add"),
         file_delete: format!("{base}/rb/delete"),
@@ -926,7 +1262,271 @@ async fn p115_client_http_endpoints_work_against_mock_http_server() {
         .delete_files(cookie, &["tf-1".to_owned()])
         .await
         .expect("delete");
+    let sent = client
+        .share_send(cookie, &["tf-1".to_owned()], None, Some(-1))
+        .await
+        .expect("share_send");
+    assert_eq!(sent.share_code, "swcreated01");
+    assert_eq!(sent.receive_code, "z9x8");
     client.clean_recycle_bin(cookie, "").await.expect("clean");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn adr060_host_naming_host_p115_proxy_and_self_rehosting_work_without_plugin_cookie() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host_sock = dir.path().join("host-hexgate.sock");
+    let plugin_sock = dir.path().join("p115-void-hexgate.sock");
+    let state_dir = dir.path().join("state");
+
+    let host_state = Arc::new(MockHostState {
+        hexgate_enabled: true,
+        ..Default::default()
+    });
+    let host_task = spawn_mock_host_uds(
+        host_sock.clone(),
+        "hexgate-token".to_owned(),
+        Arc::clone(&host_state),
+    )
+    .await;
+    wait_for_socket(&host_sock).await;
+
+    let host_client = HostRpcClient::new(&host_sock, "hexgate-token").expect("host client");
+    let host_gateway = Arc::new(UdsHostGateway::new(Some(host_client)));
+    let mock_p115 = Arc::new(MockP115Backend::new());
+    let service = Arc::new(
+        P115VoidService::with_backend(state_dir.clone(), host_gateway, mock_p115.clone())
+            .expect("init service"),
+    );
+
+    let uds_args = UdsCliArgs {
+        socket_path: plugin_sock.clone(),
+        state_dir: state_dir.clone(),
+        watch_stdin: false,
+        allow_standalone: true,
+        host_socket: Some(host_sock.clone()),
+    };
+    let ui_router = build_ui_router(Arc::clone(&service));
+    let rpc_service = Arc::clone(&service);
+    let plugin_task = tokio::spawn(async move {
+        serve_uds_rpc_with_ui(
+            uds_args,
+            move |req| {
+                let svc = Arc::clone(&rpc_service);
+                async move { svc.handle_rpc(req).await }
+            },
+            ui_router,
+        )
+        .await
+    });
+    wait_for_socket(&plugin_sock).await;
+
+    let client = reqwest::Client::builder()
+        .unix_socket(plugin_sock.clone())
+        .no_proxy()
+        .build()
+        .expect("uds http client");
+
+    // 1. Bootstrap reports host naming & host 115 accounts with zero plugin cookie configured.
+    let boot: Value = client
+        .get("http://localhost/ui/api/bootstrap")
+        .send()
+        .await
+        .expect("bootstrap")
+        .json()
+        .await
+        .expect("bootstrap json");
+    assert_eq!(boot["usingHostNaming"], true);
+    assert_eq!(boot["hostP115Available"], true);
+    assert_eq!(boot["hostAccounts"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        boot["effectiveTemplates"]["series"],
+        "{title} ({year})/Season {season}/{title} - S{season:02}E{episode:02}.strm"
+    );
+
+    // 2. Create temp dir through host 115 proxy with zero plugin cookie, and set shareOwnerAccountName.
+    let set_resp = client
+        .put("http://localhost/ui/api/settings")
+        .json(&json!({
+            "accountMode": "HOST",
+            "hostAccountName": "primary",
+            "shareOwnerAccountName": "share-owner",
+            "createTempDirName": "LuxVoidTemp"
+        }))
+        .send()
+        .await
+        .expect("settings");
+    assert_eq!(set_resp.status(), StatusCode::OK);
+    let set_body: Value = set_resp.json().await.expect("settings json");
+    assert_eq!(set_body["settings"]["cookieConfigured"], false);
+    assert_eq!(set_body["settings"]["tempDirCid"], "77665544");
+
+    // 3. Health is now configured=true even though plugin cookie is empty!
+    let health: Value = client
+        .get("http://localhost/v1/health")
+        .send()
+        .await
+        .expect("health")
+        .json()
+        .await
+        .expect("health json");
+    assert_eq!(health["configured"], true);
+
+    // 4. Preview uses host naming template (Season 1 instead of Season 01) & host 115 share browse.
+    let preview: Value = client
+        .post("http://localhost/ui/api/shares/preview")
+        .json(&json!({
+            "linksText": "https://115cdn.com/s/swext001?password=1234",
+            "libraryId": "lib-tv",
+            "autoMatchMetadata": true
+        }))
+        .send()
+        .await
+        .expect("preview")
+        .json()
+        .await
+        .expect("preview json");
+    let items = preview["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0]["relativePath"],
+        "三体 (2023)/Season 1/三体 - S01E01.strm"
+    );
+
+    // 5. Commit with DIRECT_REFERENCE first, then one-click rehostBatch -> rewrites ledger to self-hosted share!
+    let commit_items: Vec<Value> = items
+        .iter()
+        .map(|i| {
+            json!({
+                "shareCode": i["shareCode"],
+                "receiveCode": i["receiveCode"],
+                "shareTitle": i["shareTitle"],
+                "fileId": i["fileId"],
+                "fileName": i["fileName"],
+                "relPath": i["relPath"],
+                "size": i["size"],
+                "sha1": i["sha1"],
+                "mediaKind": i["mediaKind"],
+                "title": i["title"],
+                "originalTitle": i["originalTitle"],
+                "year": i["year"],
+                "tmdbId": i["tmdbId"],
+                "season": i["season"],
+                "episode": i["episode"],
+                "resolution": i["resolution"],
+                "edition": i["edition"],
+                "relativePath": i["relativePath"],
+                "overwrite": false
+            })
+        })
+        .collect();
+    let commit_body: Value = client
+        .post("http://localhost/ui/api/shares/commit")
+        .json(&json!({
+            "libraryId": "lib-tv",
+            "libraryName": "剧集虚空库",
+            "importMode": "DIRECT_REFERENCE",
+            "items": commit_items,
+            "triggerScan": true
+        }))
+        .send()
+        .await
+        .expect("commit")
+        .json()
+        .await
+        .expect("commit json");
+    assert_eq!(commit_body["createdCount"], 2);
+    assert_eq!(commit_body["selfHostedCount"], 0);
+    let record_id_0 = commit_body["recordIds"][0]
+        .as_str()
+        .expect("rec 0")
+        .to_owned();
+
+    let ledger_before: Value = client
+        .get("http://localhost/ui/api/ledger")
+        .send()
+        .await
+        .expect("ledger before")
+        .json()
+        .await
+        .expect("ledger before json");
+    let batch_id = ledger_before["batches"][0]["batchId"]
+        .as_str()
+        .expect("batchId")
+        .to_owned();
+    assert_eq!(ledger_before["batches"][0]["selfHosted"], false);
+    let strms_before = host_state.written_strms.lock().await.clone();
+
+    // 6. Trigger one-click rehostBatch -> uses share-owner account, creates duration=-1 share,
+    //    deletes temp files, updates ledger without touching STRM files!
+    let rehost_resp = client
+        .post("http://localhost/ui/api/ledger/rehost")
+        .json(&json!({ "batchId": batch_id }))
+        .send()
+        .await
+        .expect("rehost");
+    assert_eq!(rehost_resp.status(), StatusCode::OK);
+    let rehost_body: Value = rehost_resp.json().await.expect("rehost json");
+    assert_eq!(rehost_body["rehostedCount"], 2);
+    assert_eq!(rehost_body["failedCount"], 0);
+    let new_share_code = rehost_body["newShareCodes"][0]
+        .as_str()
+        .expect("new share code")
+        .to_owned();
+    assert!(new_share_code.starts_with("swself"));
+
+    {
+        let sends = host_state.host_share_send_calls.lock().await;
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].0.as_deref(), Some("share-owner"));
+        assert_eq!(sends[0].1.len(), 2);
+        assert_eq!(sends[0].2, Some(-1));
+        assert!(host_state.host_temp_dir.lock().await.is_empty());
+        assert_eq!(*host_state.written_strms.lock().await, strms_before);
+    }
+
+    let ledger_after: Value = client
+        .get("http://localhost/ui/api/ledger")
+        .send()
+        .await
+        .expect("ledger after")
+        .json()
+        .await
+        .expect("ledger after json");
+    assert_eq!(ledger_after["batches"][0]["selfHosted"], true);
+    assert_eq!(ledger_after["batches"][0]["shareCode"], new_share_code);
+    assert_eq!(ledger_after["batches"][0]["originShareCode"], "swext001");
+
+    // 7. Playback resolves from the NEW self-owned share via host 115 proxy using `primary` account!
+    let resolve: Value = client
+        .post("http://localhost/v1/rpc/strm.resolve")
+        .json(&json!({
+            "target": format!("lux-plugin://org.lux.p115-void/v1/{record_id_0}"),
+            "userAgent": "Infuse/8.0"
+        }))
+        .send()
+        .await
+        .expect("resolve")
+        .json()
+        .await
+        .expect("resolve json");
+    assert_eq!(resolve["result"]["status"], "RESOLVED");
+    let url = resolve["result"]["url"].as_str().unwrap_or("");
+    assert!(url.starts_with("https://cdn.host.invalid/stream/host-pc-self-fid-"));
+    assert_eq!(mock_p115.receive_calls.lock().await.len(), 0);
+    assert_eq!(
+        host_state.host_download_calls.lock().await[0].0.as_deref(),
+        Some("primary")
+    );
+
+    let _ = client
+        .post("http://localhost/v1/lifecycle/shutdown")
+        .send()
+        .await;
+    plugin_task
+        .await
+        .expect("join plugin")
+        .expect("serve uds ok");
+    host_task.abort();
 }
