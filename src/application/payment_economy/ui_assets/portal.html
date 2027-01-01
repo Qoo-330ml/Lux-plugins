@@ -1,105 +1,452 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!--LUX_UI_BASE_META-->
   <title>会员与积分中心 · Lux</title>
+  <link rel="stylesheet" href="/api/v1/public/plugins/ui-kit/v1.css">
+  <script src="/api/v1/public/plugins/ui-kit/v1.js"></script>
   <style>
-    :root { color-scheme: dark; --bg: #0f1117; --panel: #171a23; --border: #262b38; --text: #e6e9f2; --muted: #8b93a7; --accent: #3b82f6; --ok: #22c55e; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 14px; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
-    .muted { color: var(--muted); font-size: 12px; }
-    .val { font-size: 24px; font-weight: 700; margin-top: 6px; }
-    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    input, select { background: #0d1017; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px; font-size: 13px; }
-    button { background: var(--accent); color: #fff; border: 0; border-radius: 7px; padding: 8px 14px; cursor: pointer; font-size: 13px; }
-    button.sec { background: #232837; border: 1px solid var(--border); }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); }
-    .toast { position: fixed; right: 16px; bottom: 16px; background: #1f2636; border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; display: none; }
+    [hidden] { display: none !important; }
+    html[data-lux-embedded="true"] .pe-hide-embedded { display: none; }
+    .pe-header { align-items: center; flex-wrap: nowrap; }
+    .pe-header .lux-kit-header-text { flex: 1 1 auto; }
+    .pe-hero { grid-column: span 2; background: color-mix(in srgb, var(--lux-accent) 14%, var(--lux-canvas-card)); }
+    .pe-hero .lux-kit-stat-value { font-size: 2.6rem; letter-spacing: -.035em; }
+    .pe-claim { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+    .pe-amount { font-size: 2.2rem; line-height: 1.1; font-weight: 760; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+    .pe-center { text-align: center; align-items: center; }
+    .pe-hint { justify-content: center; }
+    .pe-break { overflow-wrap: anywhere; }
+    @media (max-width: 720px) {
+      .pe-hero .lux-kit-stat-value { font-size: 2.1rem; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div id="app" class="muted">正在加载会员与积分中心...</div>
-  </div>
-  <div class="toast" id="toast"></div>
+  <main class="lux-kit-page">
+    <header class="lux-kit-header pe-header">
+      <div class="lux-kit-header-text">
+        <h1 class="lux-kit-large-title pe-hide-embedded">会员中心</h1>
+        <p class="lux-kit-subtitle" id="subtitle">正在加载会员与积分中心…</p>
+      </div>
+      <button type="button" class="lux-kit-button is-tinted is-compact" data-action="reload" id="reload-btn">刷新</button>
+    </header>
+
+    <section id="pay-panel" class="lux-kit-section" hidden aria-live="polite"></section>
+
+    <div id="app" class="lux-kit-stack is-loose">
+      <div class="lux-kit-empty"><span class="lux-kit-spinner" aria-hidden="true"></span>正在加载…</div>
+    </div>
+  </main>
+
   <script>
     const UI_BASE = (document.querySelector('meta[name="lux-ui-base"]')?.content || '').replace(/\/$/, '');
+    const POLL_INTERVAL_MS = 3000;
+    const POLL_MAX_MS = 15 * 60 * 1000;
+    const REMOTE_SYNC_EVERY = 5; // every 5th poll (~15 s) actively re-queries the gateway via /refresh
+    let me = null;
+    let payOrder = null;
+    let payRenderedKey = '';
+    const poll = { timer: 0, startedAt: 0, ticks: 0, inflight: false, active: false, timedOut: false };
+
     function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-    function toast(msg) { const el = document.getElementById('toast'); el.textContent = msg; el.style.display = 'block'; clearTimeout(el._t); el._t = setTimeout(() => el.style.display = 'none', 3200); }
+    function yuan(cents) { return ((Number(cents || 0)) / 100).toFixed(2); }
+    function num(v) { return esc(Number(v || 0)); }
+    function safeUrl(u) { const s = String(u || '').trim(); return /^(https?:|alipays?:|weixin:)/i.test(s) ? s : ''; }
+    function val(id) { return document.getElementById(id)?.value ?? ''; }
+
+    function notify(message, tone) {
+      const text = String(message ?? '');
+      const kit = window.LuxUiKit;
+      if (kit && typeof kit.toast === 'function') { kit.toast(text, tone || 'info'); return; }
+      let region = document.querySelector('.lux-kit-toast-region');
+      if (!region) {
+        region = document.createElement('div');
+        region.className = 'lux-kit-toast-region';
+        region.setAttribute('role', 'status');
+        region.setAttribute('aria-live', 'polite');
+        document.body.appendChild(region);
+      }
+      const item = document.createElement('div');
+      item.className = 'lux-kit-toast' + (tone ? ' is-' + String(tone).replace(/[^a-z]/g, '') : '');
+      item.textContent = text;
+      region.appendChild(item);
+      setTimeout(() => item.remove(), 3200);
+    }
+
     async function api(path, opts = {}) {
       const res = await fetch(`${UI_BASE}${path}`, { headers: { 'Content-Type': 'application/json' }, ...opts });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+      if (!res.ok) { const err = new Error(data?.error?.message || `HTTP ${res.status}`); err.status = res.status; throw err; }
       return data;
     }
 
+    const PAY_STATUS = { unpaid: ['待支付', 'warning'], paid: ['已支付', 'success'], expired: ['已过期', 'danger'], closed: ['已关闭', 'danger'], refunded: ['已退款', 'info'], failed: ['支付失败', 'danger'] };
+    const GRANT_STATUS = { none: ['待发放', ''], granting: ['发放中', 'info'], granted: ['已发放', 'success'], failed: ['发放失败', 'danger'], revoked: ['已回收', 'warning'] };
+    function statusBadge(map, value) { const [label, tone] = map[value] || [value || '-', '']; return `<span class="lux-kit-badge${tone ? ' is-' + esc(tone) : ''}">${esc(label)}</span>`; }
+    function isSettled(o) { return !o || (o.payStatus !== 'unpaid' && !(o.payStatus === 'paid' && o.grantStatus === 'granting')); }
+    function emptyGroup(text) { return `<div class="lux-kit-group"><div class="lux-kit-empty">${esc(text)}</div></div>`; }
+    function formatUnix(ts) {
+      const n = Number(ts);
+      if (!n) return '';
+      const d = new Date(n * 1000);
+      return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString();
+    }
+
+    // ---------- Main view ----------
     async function load() {
+      const btn = document.getElementById('reload-btn');
+      btn.disabled = true;
       try {
-        const d = await api('/portal/api/me');
-        const cur = d.economySettings?.currencyName || '积分';
-        const w = d.wallet || {};
-        const cal = d.calendar || {};
-        const u = d.user || {};
-        const shopCards = (d.shopItems || []).map(it => `
-          <div class="card">
-            <strong>${esc(it.name)}</strong>
-            <div class="muted" style="margin:6px 0">${esc(it.description)}</div>
-            <div class="row" style="justify-content:space-between;margin-top:8px;">
-              <span>${it.costGranules} ${esc(cur)}</span>
-              <button onclick="redeem('${esc(it.id)}')">立即兑换</button>
-            </div>
-          </div>`).join('');
-        const prodCards = (d.products || []).filter(p => p.productType !== 'plan_new').map(p => `
-          <div class="card">
-            <strong>${esc(p.name)}</strong>
-            <div class="muted" style="margin:6px 0">${esc(p.description)}</div>
-            <div class="row" style="justify-content:space-between;margin-top:8px;">
-              <span>¥${(p.priceCents/100).toFixed(2)}</span>
-              <button onclick="buy('${esc(p.id)}')">购买 / 续费</button>
-            </div>
-          </div>`).join('');
-        const txRows = (d.transactions || []).slice(0, 15).map(t => `<tr><td>${esc(t.createdAt)}</td><td>${esc(t.txType)}</td><td>${t.amountGranules > 0 ? '+' : ''}${t.amountGranules}</td><td>${t.balanceAfter}</td><td>${esc(t.note)}</td></tr>`).join('');
-        document.getElementById('app').innerHTML = `
-          <div class="grid">
-            <div class="card"><div class="muted">当前${esc(cur)}余额</div><div class="val">${w.balanceGranules ?? 0}</div></div>
-            <div class="card"><div class="muted">连续签到</div><div class="val">${cal.currentStreak ?? 0} 天</div><div style="margin-top:8px;"><button ${cal.checkedInToday ? 'disabled' : ''} onclick="checkin()">${cal.checkedInToday ? '今日已签到' : '每日签到'}</button></div></div>
-            <div class="card"><div class="muted">账号状态</div><div class="val">${u.isDisabled ? '已停用' : '正常'}</div>${u.isDisabled && u.disabledReason === 'expired_grace' ? `<button style="margin-top:8px" onclick="selfUnban()">消耗 ${d.economySettings?.selfUnbanCostGranules||200} ${esc(cur)}自助复活</button>` : ''}</div>
-          </div>
-          <div class="card">
-            <strong>口令红包兑换</strong>
-            <div class="row" style="margin-top:8px;">
-              <input id="claim-code" placeholder="输入口令码，如 LUX-XXXX" />
-              <button onclick="claimCoupon()">领取口令</button>
-            </div>
-          </div>
-          <div class="card"><strong>积分商城</strong><div class="grid" style="margin-top:10px;">${shopCards || '<div class="muted">暂无可兑换商品</div>'}</div></div>
-          <div class="card"><strong>在线续费与积分充值</strong><div class="grid" style="margin-top:10px;">${prodCards || '<div class="muted">暂无上架套餐</div>'}</div><div id="pay-result" style="margin-top:10px"></div></div>
-          <div class="card"><strong>最近账单流水</strong><table><thead><tr><th>时间</th><th>类型</th><th>变动</th><th>余额</th><th>说明</th></tr></thead><tbody>${txRows || '<tr><td colspan="5" class="muted">暂无记录</td></tr>'}</tbody></table></div>`;
+        me = await api('/portal/api/me');
+        render();
       } catch (e) {
-        document.getElementById('app').textContent = '加载失败：' + e.message;
+        document.getElementById('app').innerHTML = `<div class="lux-kit-callout is-danger"><strong>加载失败</strong>${esc(e.message)}</div>`;
+        document.getElementById('subtitle').textContent = '会员与积分中心';
+      } finally {
+        btn.disabled = false;
       }
     }
 
-    async function checkin() { try { const r = await api('/portal/api/checkin', { method: 'POST' }); toast(`签到成功 +${r.checkin.totalReward}`); load(); } catch (e) { toast(e.message); } }
-    async function redeem(id) { try { const r = await api(`/portal/api/shop/${encodeURIComponent(id)}/redeem`, { method: 'POST' }); toast(r.redeemOrder.resultSummary || '兑换成功'); load(); } catch (e) { toast(e.message); } }
-    async function claimCoupon() { try { const r = await api('/portal/api/coupons/claim', { method: 'POST', body: JSON.stringify({ code: document.getElementById('claim-code').value }) }); toast(`领取成功 +${r.claim.amountGranules}`); load(); } catch (e) { toast(e.message); } }
-    async function selfUnban() { try { await api('/portal/api/unban', { method: 'POST' }); toast('自助复活成功'); load(); } catch (e) { toast(e.message); } }
-    async function buy(productId) {
-      try {
-        const r = await api('/portal/api/orders', { method: 'POST', body: JSON.stringify({ productId, usePoints: 0 }) });
-        const o = r.order;
-        const link = o.payUrl ? `<a href="${esc(o.payUrl)}" target="_blank" rel="noopener">前往支付</a>` : '';
-        document.getElementById('pay-result').innerHTML = `订单 <code>${esc(o.orderId)}</code> 已创建（实付 ¥${(o.amountCents/100).toFixed(2)}，状态：${esc(o.payStatus)}） ${link} ${o.qrCode ? `<div class="muted">二维码链接：${esc(o.qrCode)}</div>` : ''}`;
-        toast('订单已创建');
-      } catch (e) { toast(e.message); }
+    function render() {
+      const d = me || {};
+      const cur = d.economySettings?.currencyName || '积分';
+      const w = d.wallet || {};
+      const cal = d.calendar || {};
+      const u = d.user || {};
+      const expires = formatUnix(u.expiresAt);
+      document.getElementById('subtitle').textContent = `你好，${u.displayName || u.username || w.username || '会员'}`;
+
+      const shopRows = (d.shopItems || []).map(it => `
+        <div class="lux-kit-row">
+          <div class="lux-kit-row-main"><span class="lux-kit-row-label">${esc(it.name)}</span>${it.description ? `<span class="lux-kit-row-detail">${esc(it.description)}</span>` : ''}</div>
+          <span class="lux-kit-row-value lux-kit-tabular">${num(it.costGranules)} ${esc(cur)}</span>
+          <div class="lux-kit-row-actions"><button type="button" class="lux-kit-button is-compact is-accent" data-action="redeem" data-id="${esc(it.id)}" data-name="${esc(it.name)}" data-cost="${num(it.costGranules)}">兑换</button></div>
+        </div>`).join('');
+      const prodRows = (d.products || []).filter(p => p.productType !== 'plan_new').map(p => `
+        <div class="lux-kit-row">
+          <div class="lux-kit-row-main"><span class="lux-kit-row-label">${esc(p.name)}</span>${p.description ? `<span class="lux-kit-row-detail">${esc(p.description)}</span>` : ''}</div>
+          <span class="lux-kit-row-value lux-kit-tabular">¥${esc(yuan(p.priceCents))}</span>
+          <div class="lux-kit-row-actions"><button type="button" class="lux-kit-button is-compact is-primary" data-action="buy" data-id="${esc(p.id)}">购买</button></div>
+        </div>`).join('');
+      const orderRows = (d.orders || []).map(o => `
+        <tr>
+          <td data-label="订单号" class="is-wrap"><div><span class="lux-kit-mono">${esc(o.orderId)}</span><div class="lux-kit-caption">${esc(o.createdAt)}</div></div></td>
+          <td data-label="商品" class="is-wrap">${esc(o.productName)}</td>
+          <td data-label="实付" class="is-num">¥${esc(yuan(o.amountCents))}</td>
+          <td data-label="状态"><span class="lux-kit-inline">${statusBadge(PAY_STATUS, o.payStatus)}${o.payStatus === 'paid' ? statusBadge(GRANT_STATUS, o.grantStatus) : ''}</span></td>
+          <td data-label="操作">${o.payStatus === 'unpaid' ? `<button type="button" class="lux-kit-button is-compact is-accent" data-action="continue-pay" data-id="${esc(o.orderId)}">继续支付</button>` : '<span class="lux-kit-subtle">—</span>'}</td>
+        </tr>`).join('');
+      const txRows = (d.transactions || []).slice(0, 15).map(t => `
+        <tr>
+          <td data-label="时间">${esc(t.createdAt)}</td>
+          <td data-label="类型">${esc(t.txType)}</td>
+          <td data-label="变动" class="is-num ${Number(t.amountGranules) > 0 ? 'lux-kit-success-text' : ''}">${Number(t.amountGranules) > 0 ? '+' : ''}${num(t.amountGranules)}</td>
+          <td data-label="余额" class="is-num">${num(t.balanceAfter)}</td>
+          <td data-label="说明" class="is-wrap">${esc(t.note)}</td>
+        </tr>`).join('');
+      const couponRows = (d.myCoupons || []).map(c => `
+        <div class="lux-kit-row">
+          <div class="lux-kit-row-main"><span class="lux-kit-row-label lux-kit-mono">${esc(c.code)}</span><span class="lux-kit-row-detail">${esc(c.title)} · 剩余 ${num(c.remainingGranules)}/${num(c.totalGranules)} · 已领 ${num(c.claimedCount)}/${num(c.maxClaims)}</span></div>
+          <button type="button" class="lux-kit-button is-plain" data-action="copy" data-value="${esc(c.code)}">复制</button>
+        </div>`).join('');
+
+      document.getElementById('app').innerHTML = `
+        <div class="lux-kit-stats">
+          <div class="lux-kit-stat pe-hero">
+            <span class="lux-kit-stat-label">当前${esc(cur)}余额</span>
+            <span class="lux-kit-stat-value">${num(w.balanceGranules)}</span>
+            <span class="lux-kit-stat-meta">签到、兑换与红包都会计入余额</span>
+          </div>
+          <div class="lux-kit-stat">
+            <span class="lux-kit-stat-label">连续签到</span>
+            <span class="lux-kit-stat-value">${num(cal.currentStreak)} 天</span>
+            <button type="button" class="lux-kit-button is-compact ${cal.checkedInToday ? 'is-tinted' : 'is-accent'}" data-action="checkin" ${cal.checkedInToday ? 'disabled' : ''}>${cal.checkedInToday ? '今日已签到' : '每日签到'}</button>
+          </div>
+          <div class="lux-kit-stat">
+            <span class="lux-kit-stat-label">账号状态</span>
+            <span class="lux-kit-stat-value">${u.isDisabled ? '已停用' : '正常'}</span>
+            ${expires ? `<span class="lux-kit-stat-meta">到期：${esc(expires)}</span>` : ''}
+            ${u.isDisabled && u.disabledReason === 'expired_grace' ? `<button type="button" class="lux-kit-button is-compact is-accent" data-action="unban">消耗 ${num(d.economySettings?.selfUnbanCostGranules || 200)} ${esc(cur)}自助复活</button>` : ''}
+          </div>
+        </div>
+
+        <div class="lux-kit-section">
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">在线续费与积分充值</h2></div>
+          ${prodRows ? `<div class="lux-kit-group">${prodRows}</div>` : emptyGroup('暂无上架套餐')}
+        </div>
+
+        <div class="lux-kit-section">
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">积分商城</h2></div>
+          ${shopRows ? `<div class="lux-kit-group">${shopRows}</div>` : emptyGroup('暂无可兑换商品')}
+        </div>
+
+        <div class="lux-kit-grid is-2">
+          <form class="lux-kit-section" data-form="claim">
+            <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">领取口令红包</h2></div>
+            <div class="lux-kit-card pe-claim">
+              <input id="claim-code" placeholder="输入口令码，如 LUX-XXXX" aria-label="口令码" autocomplete="off" autocapitalize="characters" spellcheck="false">
+              <button type="submit" class="lux-kit-button is-primary">领取</button>
+            </div>
+          </form>
+          <form class="lux-kit-section" data-form="redpacket">
+            <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">发口令红包</h2></div>
+            <div class="lux-kit-card lux-kit-stack">
+              <div class="lux-kit-form-grid">
+                <div class="lux-kit-field is-full"><label for="rp-title">标题</label><input id="rp-title" placeholder="例如：一起追剧" autocomplete="off"></div>
+                <div class="lux-kit-field"><label for="rp-total">总${esc(cur)}</label><input id="rp-total" type="number" inputmode="numeric" value="100" min="1"></div>
+                <div class="lux-kit-field"><label for="rp-max">份数</label><input id="rp-max" type="number" inputmode="numeric" value="5" min="1"></div>
+                <div class="lux-kit-field is-full"><label for="rp-mode">模式</label><select id="rp-mode"><option value="fixed">固定</option><option value="random">拼手气</option></select></div>
+              </div>
+              <div class="lux-kit-inline is-end"><button type="submit" class="lux-kit-button is-primary">发红包</button></div>
+            </div>
+          </form>
+        </div>
+
+        ${couponRows ? `<div class="lux-kit-section"><div class="lux-kit-section-header"><h2 class="lux-kit-section-title">我发出的红包</h2></div><div class="lux-kit-group">${couponRows}</div></div>` : ''}
+
+        <div class="lux-kit-section">
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">我的订单</h2></div>
+          ${orderRows ? `<div class="lux-kit-table-wrap"><table class="lux-kit-table is-stacked"><thead><tr><th>订单号</th><th>商品</th><th class="is-num">实付</th><th>状态</th><th>操作</th></tr></thead><tbody>${orderRows}</tbody></table></div>` : emptyGroup('暂无订单')}
+        </div>
+
+        <div class="lux-kit-section">
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">最近账单流水</h2></div>
+          ${txRows ? `<div class="lux-kit-table-wrap"><table class="lux-kit-table is-stacked"><thead><tr><th>时间</th><th>类型</th><th class="is-num">变动</th><th class="is-num">余额</th><th>说明</th></tr></thead><tbody>${txRows}</tbody></table></div>` : emptyGroup('暂无记录')}
+        </div>`;
     }
+
+    // ---------- Pay panel (portal-scoped order endpoints, no query token needed) ----------
+    function orderPath(o, suffix) { return `/portal/api/orders/${encodeURIComponent(o.orderId)}${suffix || ''}`; }
+    function pollHint() {
+      if (poll.timedOut) return '<div class="lux-kit-callout is-warning"><strong>已停止自动刷新</strong>等待已超过 15 分钟，如已完成支付请点击“刷新状态”。</div>';
+      if (poll.active) return '<div class="lux-kit-inline pe-hint lux-kit-muted"><span class="lux-kit-spinner" aria-hidden="true"></span>正在等待支付结果，页面会自动刷新</div>';
+      return '';
+    }
+
+    function renderPayPanel() {
+      const panel = document.getElementById('pay-panel');
+      const o = payOrder;
+      if (!o) { panel.hidden = true; panel.innerHTML = ''; payRenderedKey = ''; return; }
+      const settled = isSettled(o);
+      const key = `${o.orderId}:${settled ? 'result' : 'pay'}`;
+      if (key === payRenderedKey) {
+        const pay = document.getElementById('pp-pay');
+        const grant = document.getElementById('pp-grant');
+        const hint = document.getElementById('pp-hint');
+        if (pay) pay.innerHTML = statusBadge(PAY_STATUS, o.payStatus);
+        if (grant) grant.innerHTML = statusBadge(GRANT_STATUS, o.grantStatus);
+        if (hint) hint.innerHTML = pollHint();
+        return;
+      }
+      payRenderedKey = key;
+      const payUrl = safeUrl(o.payUrl);
+      let body;
+      if (!settled) {
+        body = `
+          <div class="lux-kit-card lux-kit-stack pe-center">
+            <span class="lux-kit-muted">${esc(o.productName)} · 应付金额</span>
+            <div class="pe-amount">¥${esc(yuan(o.amountCents))}</div>
+            ${o.qrCode ? `
+              <div class="lux-kit-qr" id="pp-qr-box"><img id="pp-qr" src="${esc(UI_BASE + orderPath(o, '/qr.svg'))}" alt="支付二维码" width="240" height="240"></div>
+              <p class="lux-kit-muted" id="pp-qr-tip">请使用支付宝或微信扫描二维码完成支付</p>` : ''}
+            ${payUrl ? `<a class="lux-kit-button is-accent is-large is-block" href="${esc(payUrl)}" target="_blank" rel="noopener noreferrer">打开支付 App</a>` : ''}
+            ${!o.qrCode && !payUrl ? '<div class="lux-kit-callout is-warning"><strong>未获取到支付方式</strong>请稍后刷新状态或联系管理员。</div>' : ''}
+            ${o.qrCode ? `<button type="button" class="lux-kit-button is-plain" data-action="copy" data-value="${esc(o.qrCode)}">无法扫码？复制支付链接</button>` : ''}
+          </div>
+          <div id="pp-hint">${pollHint()}</div>`;
+      } else if (o.payStatus === 'paid') {
+        body = o.grantStatus === 'granted'
+          ? '<div class="lux-kit-callout is-success"><strong>支付成功</strong>权益已自动发放到你的账号。</div>'
+          : '<div class="lux-kit-callout is-warning"><strong>支付成功，权益发放未完成</strong>系统会自动重试，请保留订单号。</div>';
+      } else {
+        body = `<div class="lux-kit-callout is-danger"><strong>订单${esc((PAY_STATUS[o.payStatus] || [o.payStatus])[0])}</strong>如果你已经付款，请保留订单号并联系管理员处理。</div>`;
+      }
+      panel.innerHTML = `
+        <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">${settled ? '支付结果' : '扫码支付'}</h2></div>
+        ${body}
+        <div class="lux-kit-group">
+          <div class="lux-kit-row"><div class="lux-kit-row-main"><span class="lux-kit-row-label">订单号</span><span class="lux-kit-row-detail lux-kit-mono pe-break">${esc(o.orderId)}</span></div><button type="button" class="lux-kit-button is-plain" data-action="copy" data-value="${esc(o.orderId)}">复制</button></div>
+          <div class="lux-kit-row"><div class="lux-kit-row-main"><span class="lux-kit-row-label">支付状态</span></div><span id="pp-pay">${statusBadge(PAY_STATUS, o.payStatus)}</span></div>
+          <div class="lux-kit-row"><div class="lux-kit-row-main"><span class="lux-kit-row-label">履约状态</span></div><span id="pp-grant">${statusBadge(GRANT_STATUS, o.grantStatus)}</span></div>
+        </div>
+        <div class="lux-kit-inline is-end">
+          <button type="button" class="lux-kit-button is-tinted" data-action="refresh-order">刷新状态</button>
+          <button type="button" class="lux-kit-button" data-action="close-panel">${settled ? '完成' : '收起'}</button>
+        </div>`;
+      panel.hidden = false;
+      const img = document.getElementById('pp-qr');
+      if (img) {
+        img.addEventListener('error', () => {
+          document.getElementById('pp-qr-box')?.setAttribute('hidden', '');
+          const tip = document.getElementById('pp-qr-tip');
+          if (tip) tip.textContent = '二维码加载失败，请使用“打开支付 App”或复制支付链接完成支付。';
+        });
+      }
+    }
+
+    function openPayPanel(order) {
+      payOrder = order;
+      payRenderedKey = '';
+      if (isSettled(order)) stopPolling(); else startPolling();
+      renderPayPanel();
+      const panel = document.getElementById('pay-panel');
+      if (typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    async function fetchPayOrder(remote) {
+      if (!payOrder || poll.inflight) return;
+      poll.inflight = true;
+      try {
+        const data = remote
+          ? await api(orderPath(payOrder, '/refresh'), { method: 'POST' })
+          : await api(orderPath(payOrder));
+        if (data.order) applyPayOrder(data.order);
+      } finally {
+        poll.inflight = false;
+      }
+    }
+
+    function applyPayOrder(order) {
+      const before = payOrder?.payStatus;
+      payOrder = order;
+      if (isSettled(order)) {
+        stopPolling();
+        if (before === 'unpaid' && order.payStatus === 'paid') { notify('支付成功', 'success'); load(); }
+      }
+      renderPayPanel();
+    }
+
+    // ---------- Polling: 3 s while unpaid, paused when hidden, capped at 15 min ----------
+    function startPolling() {
+      stopPolling();
+      poll.active = true;
+      poll.timedOut = false;
+      poll.startedAt = Date.now();
+      poll.ticks = 0;
+      scheduleNext();
+    }
+    function stopPolling() {
+      poll.active = false;
+      clearTimeout(poll.timer);
+      poll.timer = 0;
+    }
+    function scheduleNext() {
+      clearTimeout(poll.timer);
+      if (!poll.active || document.hidden) return;
+      poll.timer = setTimeout(pollTick, POLL_INTERVAL_MS);
+    }
+    async function pollTick() {
+      if (!poll.active) return;
+      if (Date.now() - poll.startedAt >= POLL_MAX_MS) {
+        stopPolling();
+        poll.timedOut = true;
+        renderPayPanel();
+        return;
+      }
+      if (document.hidden) return;
+      poll.ticks += 1;
+      try {
+        await fetchPayOrder(poll.ticks % REMOTE_SYNC_EVERY === 0);
+      } catch (err) {
+        if (err.status && err.status >= 400 && err.status < 500 && err.status !== 429) {
+          stopPolling();
+          renderPayPanel();
+          notify('订单状态查询失败：' + err.message, 'danger');
+          return;
+        }
+      }
+      scheduleNext();
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!poll.active) return;
+      if (document.hidden) { clearTimeout(poll.timer); return; }
+      pollTick();
+    });
+
+    // ---------- Actions ----------
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); }
+        else {
+          const ta = document.createElement('textarea');
+          ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        }
+        notify('已复制', 'success');
+      } catch (_err) { notify('复制失败，请手动复制', 'warning'); }
+    }
+
+    const ACTIONS = {
+      reload: () => load(),
+      copy: el => copyText(el.dataset.value || ''),
+      async checkin() { const r = await api('/portal/api/checkin', { method: 'POST' }); notify(`签到成功 +${r.checkin.totalReward}`, 'success'); load(); },
+      async redeem(el) {
+        if (!confirm(`确认消耗 ${el.dataset.cost} 兑换「${el.dataset.name}」？`)) return;
+        const r = await api(`/portal/api/shop/${encodeURIComponent(el.dataset.id)}/redeem`, { method: 'POST' });
+        notify(r.redeemOrder.resultSummary || '兑换成功', 'success'); load();
+      },
+      async unban() { await api('/portal/api/unban', { method: 'POST' }); notify('自助复活成功', 'success'); load(); },
+      async buy(el) {
+        const r = await api('/portal/api/orders', { method: 'POST', body: JSON.stringify({ productId: el.dataset.id, usePoints: 0 }) });
+        notify('订单已创建', 'success');
+        openPayPanel(r.order);
+        load();
+      },
+      async 'continue-pay'(el) {
+        const r = await api(`/portal/api/orders/${encodeURIComponent(el.dataset.id)}`);
+        openPayPanel(r.order);
+      },
+      async 'refresh-order'() { await fetchPayOrder(true); notify('已刷新订单状态', 'info'); },
+      'close-panel'() { stopPolling(); payOrder = null; renderPayPanel(); },
+    };
+
+    document.addEventListener('click', async e => {
+      const el = e.target.closest('[data-action]');
+      if (!el || !ACTIONS[el.dataset.action]) return;
+      e.preventDefault();
+      if (el.dataset.busy === '1') return;
+      el.dataset.busy = '1';
+      const wasDisabled = el.disabled;
+      el.disabled = true;
+      try { await ACTIONS[el.dataset.action](el); }
+      catch (err) { notify(err.message || String(err), 'danger'); }
+      finally {
+        delete el.dataset.busy;
+        if (el.isConnected && el.id !== 'reload-btn') el.disabled = wasDisabled;
+      }
+    });
+
+    document.addEventListener('submit', async e => {
+      const form = e.target;
+      const kind = form.dataset.form;
+      if (kind !== 'claim' && kind !== 'redpacket') return;
+      e.preventDefault();
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      try {
+        if (kind === 'claim') {
+          const r = await api('/portal/api/coupons/claim', { method: 'POST', body: JSON.stringify({ code: val('claim-code') }) });
+          notify(`领取成功 +${r.claim.amountGranules}`, 'success');
+        } else {
+          const r = await api('/portal/api/coupons/create', { method: 'POST', body: JSON.stringify({
+            title: val('rp-title'),
+            splitMode: val('rp-mode'),
+            totalGranules: Number(val('rp-total')),
+            maxClaims: Number(val('rp-max')),
+          })});
+          notify(`红包已创建，口令：${r.coupon.code}`, 'success');
+        }
+        load();
+      } catch (err) {
+        notify(err.message || String(err), 'danger');
+      } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
+    });
+
     load();
   </script>
 </body>

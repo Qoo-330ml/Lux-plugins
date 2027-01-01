@@ -1,97 +1,446 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!--LUX_UI_BASE_META-->
   <title>自助开通与续费 · Lux</title>
+  <link rel="stylesheet" href="/api/v1/public/plugins/ui-kit/v1.css">
+  <script src="/api/v1/public/plugins/ui-kit/v1.js"></script>
   <style>
-    :root { color-scheme: dark; --bg: #0f1117; --panel: #171a23; --border: #262b38; --text: #e6e9f2; --muted: #8b93a7; --accent: #3b82f6; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
-    .wrap { max-width: 820px; margin: 0 auto; padding: 24px 16px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
-    .prod { cursor: pointer; transition: border-color .15s; }
-    .prod.selected { border-color: var(--accent); }
-    .muted { color: var(--muted); font-size: 12px; }
-    .price { font-size: 22px; font-weight: 700; margin: 8px 0; }
-    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
-    input { background: #0d1017; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; font-size: 14px; }
-    button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; cursor: pointer; font-size: 14px; width: 100%; }
+    [hidden] { display: none !important; }
+    .pe-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 0; padding: 0; list-style: none; }
+    .pe-steps li { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; color: var(--lux-subtle); font-size: .74rem; font-weight: 560; text-align: center; }
+    .pe-step-dot { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--lux-bg-pill); color: var(--lux-muted); font-size: .78rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .pe-steps li.is-current { color: var(--lux-text); }
+    .pe-steps li.is-current .pe-step-dot { background: var(--lux-accent); color: var(--lux-accent-foreground); }
+    .pe-steps li.is-done .pe-step-dot { background: color-mix(in srgb, var(--lux-status-success) 18%, transparent); color: var(--lux-status-success); }
+    .pe-price { font-size: 1.4rem; font-weight: 720; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+    .pe-amount { font-size: 2.4rem; line-height: 1.1; font-weight: 760; letter-spacing: -.03em; font-variant-numeric: tabular-nums; text-align: center; }
+    .pe-center { text-align: center; align-items: center; }
+    .pe-break { overflow-wrap: anywhere; }
+    .pe-hint { justify-content: center; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <h1 style="margin-top:0">自助开通 / 续费收银台</h1>
-    <div id="products" class="grid">正在加载套餐...</div>
-    <div id="checkout" class="card"></div>
-    <div id="order-box" class="card" style="display:none"></div>
-  </div>
+  <main class="lux-kit-page is-narrow">
+    <header class="lux-kit-header">
+      <div class="lux-kit-header-text">
+        <h1 class="lux-kit-large-title">自助开通与续费</h1>
+        <p class="lux-kit-subtitle">选择套餐并完成支付，系统将自动开通或续期账号。</p>
+      </div>
+    </header>
+
+    <ol class="pe-steps" id="steps" aria-label="下单进度">
+      <li data-step="1"><span class="pe-step-dot">1</span>选套餐</li>
+      <li data-step="2"><span class="pe-step-dot">2</span>填信息</li>
+      <li data-step="3"><span class="pe-step-dot">3</span>扫码支付</li>
+      <li data-step="4"><span class="pe-step-dot">4</span>完成</li>
+    </ol>
+
+    <div id="notice"></div>
+
+    <section id="view-select" class="lux-kit-section">
+      <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">选择套餐</h2></div>
+      <div id="products" class="lux-kit-grid" role="radiogroup" aria-label="套餐">
+        <div class="lux-kit-empty"><span class="lux-kit-spinner" aria-hidden="true"></span>正在加载套餐…</div>
+      </div>
+      <button type="button" class="lux-kit-button is-primary is-large is-block" data-action="to-info" id="to-info" disabled>下一步</button>
+    </section>
+
+    <section id="view-info" class="lux-kit-stack is-loose" hidden></section>
+    <section id="view-order" class="lux-kit-stack is-loose" hidden></section>
+  </main>
+
   <script>
     const UI_BASE = (document.querySelector('meta[name="lux-ui-base"]')?.content || '').replace(/\/$/, '');
+    const SESSION_KEY = 'lux-pay:order:v1';
+    const POLL_INTERVAL_MS = 3000;
+    const POLL_MAX_MS = 15 * 60 * 1000;
+    const REMOTE_SYNC_EVERY = 5; // every 5th poll (~15 s) actively re-queries the gateway via /refresh
     let products = [], selected = null, currentOrder = null, queryToken = '';
+    let renderedKey = '';
+    const poll = { timer: 0, startedAt: 0, ticks: 0, inflight: false, active: false, timedOut: false };
+
     function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    function yuan(cents) { return ((Number(cents || 0)) / 100).toFixed(2); }
+    function safeUrl(u) { const s = String(u || '').trim(); return /^(https?:|alipays?:|weixin:)/i.test(s) ? s : ''; }
+
+    function notify(message, tone) {
+      const text = String(message ?? '');
+      const kit = window.LuxUiKit;
+      if (kit && typeof kit.toast === 'function') { kit.toast(text, tone || 'info'); return; }
+      let region = document.querySelector('.lux-kit-toast-region');
+      if (!region) {
+        region = document.createElement('div');
+        region.className = 'lux-kit-toast-region';
+        region.setAttribute('role', 'status');
+        region.setAttribute('aria-live', 'polite');
+        document.body.appendChild(region);
+      }
+      const item = document.createElement('div');
+      item.className = 'lux-kit-toast' + (tone ? ' is-' + String(tone).replace(/[^a-z]/g, '') : '');
+      item.textContent = text;
+      region.appendChild(item);
+      setTimeout(() => item.remove(), 3200);
+    }
+
+    const PAY_STATUS = { unpaid: ['待支付', 'warning'], paid: ['已支付', 'success'], expired: ['已过期', 'danger'], closed: ['已关闭', 'danger'], refunded: ['已退款', 'info'], failed: ['支付失败', 'danger'] };
+    const GRANT_STATUS = { none: ['待发放', ''], granting: ['发放中', 'info'], granted: ['已发放', 'success'], failed: ['发放失败', 'danger'], revoked: ['已回收', 'warning'] };
+    const PRODUCT_TYPES = { plan_new: '新开账号', plan_renew: '续费', points_topup: '积分充值', group_upgrade: '升级' };
+    function statusBadge(map, value) { const [label, tone] = map[value] || [value || '-', '']; return `<span class="lux-kit-badge${tone ? ' is-' + esc(tone) : ''}">${esc(label)}</span>`; }
+    function isSettled(o) { return !o || (o.payStatus !== 'unpaid' && !(o.payStatus === 'paid' && o.grantStatus === 'granting')); }
+
+    function setStep(n) {
+      document.querySelectorAll('#steps li').forEach(li => {
+        const s = Number(li.dataset.step);
+        li.classList.toggle('is-current', s === n);
+        li.classList.toggle('is-done', s < n);
+        if (s === n) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
+      });
+    }
+    function showView(name) {
+      ['select', 'info', 'order'].forEach(v => { document.getElementById('view-' + v).hidden = v !== name; });
+    }
+
+    function saveSession() {
+      try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ orderId: currentOrder.orderId, token: queryToken })); } catch (_err) { /* storage unavailable */ }
+    }
+    function clearSession() { try { sessionStorage.removeItem(SESSION_KEY); } catch (_err) { /* storage unavailable */ } }
+    function readSession() {
+      try { const v = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); return v && v.orderId && v.token ? v : null; } catch (_err) { return null; }
+    }
+
+    // ---------- Step 1: products ----------
     async function load() {
-      const res = await fetch(`${UI_BASE}/public/pay/api/products`);
-      const data = await res.json();
-      products = data.products || [];
-      selected = products[0] || null;
-      renderProducts(); renderCheckout();
+      try {
+        const res = await fetch(`${UI_BASE}/public/pay/api/products`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+        products = data.products || [];
+        selected = products[0] || null;
+        if (data.providerConfigured === false || data.provider === 'disabled') {
+          document.getElementById('notice').innerHTML = '<div class="lux-kit-callout is-warning"><strong>在线支付暂未开放</strong>管理员尚未完成支付渠道配置，暂时无法下单。</div>';
+        }
+        renderProducts();
+      } catch (err) {
+        document.getElementById('products').innerHTML = `<div class="lux-kit-callout is-danger"><strong>套餐加载失败</strong>${esc(err.message)}</div>`;
+      }
       const qs = new URLSearchParams(location.search);
-      if (qs.get('orderId') && qs.get('token')) {
-        queryToken = qs.get('token');
-        pollOrder(qs.get('orderId'));
+      const resume = qs.get('orderId') && qs.get('token') ? { orderId: qs.get('orderId'), token: qs.get('token') } : readSession();
+      if (resume) {
+        queryToken = resume.token;
+        currentOrder = { orderId: resume.orderId, payStatus: 'unpaid' };
+        try { await fetchOrder(true); }
+        catch (err) { clearSession(); currentOrder = null; queryToken = ''; notify('订单查询失败：' + err.message, 'danger'); backToSelect(); return; }
+        if (!isSettled(currentOrder)) startPolling();
+      } else {
+        backToSelect();
       }
     }
+
     function renderProducts() {
-      document.getElementById('products').innerHTML = products.map(p => `
-        <div class="card prod ${selected?.id===p.id ? 'selected' : ''}" onclick="pick('${esc(p.id)}')">
-          <strong>${esc(p.name)}</strong>
-          <div class="price">¥${(p.priceCents/100).toFixed(2)}</div>
-          <div class="muted">${esc(p.description)}</div>
-        </div>`).join('') || '<div class="muted">当前暂无在售套餐</div>';
+      const box = document.getElementById('products');
+      box.innerHTML = products.map(p => {
+        const on = selected?.id === p.id;
+        return `<button type="button" class="lux-kit-option${on ? ' is-selected' : ''}" role="radio" aria-checked="${on ? 'true' : 'false'}" data-action="pick" data-id="${esc(p.id)}">
+          <span class="lux-kit-inline is-between"><span class="lux-kit-headline">${esc(p.name)}</span><span class="lux-kit-badge is-accent">${esc(p.badge || PRODUCT_TYPES[p.productType] || p.productType)}</span></span>
+          <span class="pe-price">¥${esc(yuan(p.priceCents))}</span>
+          ${p.description ? `<span class="lux-kit-muted">${esc(p.description)}</span>` : ''}
+        </button>`;
+      }).join('') || '<div class="lux-kit-empty"><strong>当前暂无在售套餐</strong>请稍后再来看看</div>';
+      document.getElementById('to-info').disabled = !selected;
     }
-    function pick(id) { selected = products.find(p => p.id === id) || null; renderProducts(); renderCheckout(); }
-    function renderCheckout() {
-      if (!selected) { document.getElementById('checkout').innerHTML = '<div class="muted">请选择套餐</div>'; return; }
+
+    function backToSelect() {
+      stopPolling();
+      renderedKey = '';
+      setStep(1);
+      showView('select');
+    }
+
+    // ---------- Step 2: account info ----------
+    function renderInfo() {
+      if (!selected) { backToSelect(); return; }
       const isNew = selected.productType === 'plan_new';
-      document.getElementById('checkout').innerHTML = `
-        <strong>已选：${esc(selected.name)}（¥${(selected.priceCents/100).toFixed(2)}）</strong>
-        <div class="field" style="margin-top:10px;"><label>${isNew ? '新账号用户名' : '已有 Lux 用户名'}</label><input id="f-user" placeholder="3-32位字母/数字/下划线" /></div>
-        ${isNew ? '<div class="field"><label>登录密码</label><input id="f-pass" type="password" placeholder="至少 6 位密码" /></div>' : ''}
-        <button onclick="submitOrder()">立即创建订单</button>`;
+      document.getElementById('view-info').innerHTML = `
+        <div class="lux-kit-section">
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">已选套餐</h2></div>
+          <div class="lux-kit-group">
+            <div class="lux-kit-row">
+              <div class="lux-kit-row-main"><span class="lux-kit-row-label">${esc(selected.name)}</span><span class="lux-kit-row-detail">${esc(PRODUCT_TYPES[selected.productType] || selected.productType)}</span></div>
+              <span class="lux-kit-row-value lux-kit-tabular">¥${esc(yuan(selected.priceCents))}</span>
+              <button type="button" class="lux-kit-button is-plain" data-action="back">更换</button>
+            </div>
+          </div>
+        </div>
+        <form class="lux-kit-section" data-form="order" novalidate>
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">${isNew ? '创建新账号' : '充值账号'}</h2></div>
+          <div class="lux-kit-card lux-kit-stack">
+            <div class="lux-kit-field"><label for="f-user">${isNew ? '新账号用户名' : '已有 Lux 用户名'}</label><input id="f-user" placeholder="3-32 位字母 / 数字 / 下划线" autocomplete="username" autocapitalize="off" spellcheck="false" required></div>
+            ${isNew ? `
+            <div class="lux-kit-field"><label for="f-pass">登录密码</label><input id="f-pass" type="password" placeholder="至少 6 位密码" autocomplete="new-password" required></div>
+            <div class="lux-kit-field"><label for="f-pass2">确认密码</label><input id="f-pass2" type="password" placeholder="再次输入密码" autocomplete="new-password" required></div>` : ''}
+            <p class="lux-kit-hint">${isNew ? '支付成功后将使用以上用户名与密码自动创建 Lux 账号。' : '支付成功后将自动为该账号续期或充值。'}</p>
+          </div>
+          <div id="form-error"></div>
+          <button type="submit" class="lux-kit-button is-primary is-large is-block" id="submit-order">立即创建订单 · ¥${esc(yuan(selected.priceCents))}</button>
+        </form>`;
+      setStep(2);
+      showView('info');
+      document.getElementById('f-user')?.focus();
     }
-    async function submitOrder() {
+
+    async function submitOrder(btn) {
+      const errBox = document.getElementById('form-error');
+      errBox.innerHTML = '';
+      const pass = document.getElementById('f-pass');
+      const pass2 = document.getElementById('f-pass2');
+      if (pass && pass2 && pass.value !== pass2.value) {
+        errBox.innerHTML = '<div class="lux-kit-callout is-danger"><strong>两次输入的密码不一致</strong>请重新确认密码。</div>';
+        return;
+      }
       const body = {
         productId: selected.id,
         username: document.getElementById('f-user').value,
-        password: document.getElementById('f-pass')?.value || '',
+        password: pass?.value || '',
       };
-      const res = await fetch(`${UI_BASE}/public/pay/api/orders`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) { alert(data?.error?.message || '下单失败'); return; }
-      currentOrder = data.order; queryToken = data.queryToken;
-      renderOrder();
+      btn.disabled = true;
+      try {
+        const res = await fetch(`${UI_BASE}/public/pay/api/orders`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.error?.message || '下单失败');
+        currentOrder = data.order; queryToken = data.queryToken;
+        saveSession();
+        renderOrder();
+        if (!isSettled(currentOrder)) startPolling();
+      } catch (err) {
+        errBox.innerHTML = `<div class="lux-kit-callout is-danger"><strong>下单失败</strong>${esc(err.message)}</div>`;
+        notify(err.message, 'danger');
+      } finally {
+        btn.disabled = false;
+      }
     }
+
+    // ---------- Step 3/4: pay & result ----------
+    function qrSrc(o) {
+      return `${UI_BASE}/public/pay/api/orders/${encodeURIComponent(o.orderId)}/qr.svg?token=${encodeURIComponent(queryToken)}`;
+    }
+    function expiryText(o) {
+      const d = new Date(o.expiresAt || '');
+      return Number.isNaN(d.getTime()) ? '' : `请在 ${d.toLocaleString()} 前完成支付`;
+    }
+    function pollHint() {
+      if (poll.timedOut) return '<div class="lux-kit-callout is-warning"><strong>已停止自动刷新</strong>等待已超过 15 分钟，如已完成支付请点击“刷新状态”。</div>';
+      if (poll.active) return '<div class="lux-kit-inline pe-hint lux-kit-muted"><span class="lux-kit-spinner" aria-hidden="true"></span>正在等待支付结果，页面会自动刷新</div>';
+      return '';
+    }
+    function detailRows(o) {
+      return `
+        <div class="lux-kit-row"><div class="lux-kit-row-main"><span class="lux-kit-row-label">订单号</span><span class="lux-kit-row-detail lux-kit-mono pe-break">${esc(o.orderId)}</span></div><button type="button" class="lux-kit-button is-plain" data-action="copy" data-value="${esc(o.orderId)}">复制</button></div>
+        <div class="lux-kit-row"><div class="lux-kit-row-main"><span class="lux-kit-row-label">商品</span></div><span class="lux-kit-row-value">${esc(o.productName || selected?.name || '-')}</span></div>
+        ${o.embyUserName ? `<div class="lux-kit-row"><div class="lux-kit-row-main"><span class="lux-kit-row-label">账号</span></div><span class="lux-kit-row-value">${esc(o.embyUserName)}</span></div>` : ''}
+        <div class="lux-kit-row"><div class="lux-kit-row-main"><span class="lux-kit-row-label">支付状态</span></div><span id="live-pay">${statusBadge(PAY_STATUS, o.payStatus)}</span></div>
+        <div class="lux-kit-row"><div class="lux-kit-row-main"><span class="lux-kit-row-label">履约状态</span></div><span id="live-grant">${statusBadge(GRANT_STATUS, o.grantStatus)}</span></div>`;
+    }
+
+    function resultCallout(o) {
+      if (o.payStatus === 'paid' && o.grantStatus === 'granted') {
+        return `<div class="lux-kit-callout is-success"><strong>支付成功</strong>${o.productType === 'plan_new' ? `账号 ${esc(o.embyUserName)} 已开通，现在可以使用设置的密码登录 Lux。` : '权益已自动发放到账号。'}</div>`;
+      }
+      if (o.payStatus === 'paid') {
+        return '<div class="lux-kit-callout is-warning"><strong>支付成功，权益发放未完成</strong>系统会自动重试，管理员也会尽快处理，请保留订单号。</div>';
+      }
+      if (o.payStatus === 'refunded') return '<div class="lux-kit-callout is-info"><strong>订单已退款</strong>款项已按原路退回。</div>';
+      return `<div class="lux-kit-callout is-danger"><strong>订单${esc((PAY_STATUS[o.payStatus] || [o.payStatus])[0])}</strong>如果你已经付款，请保留订单号并联系管理员处理。</div>`;
+    }
+
     function renderOrder() {
       const o = currentOrder;
-      const box = document.getElementById('order-box');
-      box.style.display = 'block';
-      box.innerHTML = `
-        <strong>订单 ${esc(o.orderId)}</strong>
-        <p>状态：${esc(o.payStatus)} / 履约：${esc(o.grantStatus)} · 实付：¥${(o.amountCents/100).toFixed(2)}</p>
-        ${o.payUrl ? `<p><a href="${esc(o.payUrl)}" target="_blank" rel="noopener">点击跳转支付</a></p>` : ''}
-        ${o.qrCode ? `<p class="muted">支付二维码内容：<code>${esc(o.qrCode)}</code></p>` : ''}
-        <button onclick="pollOrder('${esc(o.orderId)}')">刷新订单状态</button>`;
+      if (!o) { backToSelect(); return; }
+      const settled = isSettled(o);
+      const key = `${o.orderId}:${settled ? 'result' : 'pay'}`;
+      const box = document.getElementById('view-order');
+      if (key === renderedKey) {
+        // Live update only: keep the QR <img> mounted so it is not re-fetched every poll.
+        const pay = document.getElementById('live-pay');
+        const grant = document.getElementById('live-grant');
+        const hint = document.getElementById('live-hint');
+        if (pay) pay.innerHTML = statusBadge(PAY_STATUS, o.payStatus);
+        if (grant) grant.innerHTML = statusBadge(GRANT_STATUS, o.grantStatus);
+        if (hint) hint.innerHTML = pollHint();
+        return;
+      }
+      renderedKey = key;
+      if (!settled) {
+        const payUrl = safeUrl(o.payUrl);
+        box.innerHTML = `
+          <div class="lux-kit-card lux-kit-stack pe-center">
+            <span class="lux-kit-muted">应付金额</span>
+            <div class="pe-amount">¥${esc(yuan(o.amountCents))}</div>
+            <span class="lux-kit-caption">${esc(expiryText(o))}</span>
+            ${o.qrCode ? `
+              <div class="lux-kit-qr" id="qr-box"><img id="qr-img" src="${esc(qrSrc(o))}" alt="支付二维码" width="240" height="240"></div>
+              <p class="lux-kit-muted" id="qr-tip">请使用支付宝或微信扫描二维码完成支付</p>` : ''}
+            ${payUrl ? `<a class="lux-kit-button is-accent is-large is-block" href="${esc(payUrl)}" target="_blank" rel="noopener noreferrer">打开支付 App</a>` : ''}
+            ${!o.qrCode && !payUrl ? '<div class="lux-kit-callout is-warning"><strong>未获取到支付方式</strong>请稍后刷新状态或联系管理员。</div>' : ''}
+            ${o.qrCode ? `<button type="button" class="lux-kit-button is-plain" data-action="copy" data-value="${esc(o.qrCode)}">无法扫码？复制支付链接</button>` : ''}
+          </div>
+          <div id="live-hint">${pollHint()}</div>
+          <div class="lux-kit-group">${detailRows(o)}</div>
+          <div class="lux-kit-grid is-2">
+            <button type="button" class="lux-kit-button is-tinted is-block" data-action="refresh-order">刷新状态</button>
+            <button type="button" class="lux-kit-button is-block" data-action="restart">重新选择套餐</button>
+          </div>`;
+        const img = document.getElementById('qr-img');
+        if (img) {
+          img.addEventListener('error', () => {
+            document.getElementById('qr-box')?.setAttribute('hidden', '');
+            const tip = document.getElementById('qr-tip');
+            if (tip) tip.textContent = '二维码加载失败，请使用“打开支付 App”或复制支付链接完成支付。';
+          });
+        }
+        setStep(3);
+      } else {
+        box.innerHTML = `
+          ${resultCallout(o)}
+          <div class="lux-kit-card lux-kit-stack pe-center">
+            <span class="lux-kit-muted">实付金额</span>
+            <div class="pe-amount">¥${esc(yuan(o.amountCents))}</div>
+          </div>
+          <div class="lux-kit-group">${detailRows(o)}</div>
+          <div class="lux-kit-grid is-2">
+            <button type="button" class="lux-kit-button is-tinted is-block" data-action="refresh-order">刷新状态</button>
+            <button type="button" class="lux-kit-button is-primary is-block" data-action="restart">再买一单</button>
+          </div>`;
+        setStep(4);
+      }
+      showView('order');
     }
-    async function pollOrder(orderId) {
-      const res = await fetch(`${UI_BASE}/public/pay/api/orders/${encodeURIComponent(orderId)}/refresh?token=${encodeURIComponent(queryToken)}`, { method: 'POST' });
-      const data = await res.json();
-      if (res.ok && data.order) { currentOrder = data.order; renderOrder(); }
+
+    async function fetchOrder(remote) {
+      if (!currentOrder || poll.inflight) return;
+      poll.inflight = true;
+      try {
+        const id = encodeURIComponent(currentOrder.orderId);
+        const tk = encodeURIComponent(queryToken);
+        const res = remote
+          ? await fetch(`${UI_BASE}/public/pay/api/orders/${id}/refresh?token=${tk}`, { method: 'POST' })
+          : await fetch(`${UI_BASE}/public/pay/api/orders/${id}?token=${tk}`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { const err = new Error(data?.error?.message || `HTTP ${res.status}`); err.status = res.status; throw err; }
+        if (data.order) applyOrder(data.order);
+      } finally {
+        poll.inflight = false;
+      }
     }
+
+    function applyOrder(order) {
+      const before = currentOrder?.payStatus;
+      currentOrder = order;
+      if (isSettled(order)) {
+        stopPolling();
+        if (before === 'unpaid' && order.payStatus === 'paid') notify('支付成功', 'success');
+      }
+      renderOrder();
+    }
+
+    // ---------- Polling: 3 s while unpaid, paused when hidden, capped at 15 min ----------
+    function startPolling() {
+      stopPolling();
+      poll.active = true;
+      poll.timedOut = false;
+      poll.startedAt = Date.now();
+      poll.ticks = 0;
+      renderOrder();
+      scheduleNext();
+    }
+    function stopPolling() {
+      poll.active = false;
+      clearTimeout(poll.timer);
+      poll.timer = 0;
+    }
+    function scheduleNext() {
+      clearTimeout(poll.timer);
+      if (!poll.active || document.hidden) return;
+      poll.timer = setTimeout(pollTick, POLL_INTERVAL_MS);
+    }
+    async function pollTick() {
+      if (!poll.active) return;
+      if (Date.now() - poll.startedAt >= POLL_MAX_MS) {
+        stopPolling();
+        poll.timedOut = true;
+        renderOrder();
+        return;
+      }
+      if (document.hidden) return;
+      poll.ticks += 1;
+      try {
+        await fetchOrder(poll.ticks % REMOTE_SYNC_EVERY === 0);
+      } catch (err) {
+        if (err.status && err.status >= 400 && err.status < 500 && err.status !== 429) {
+          stopPolling();
+          renderOrder();
+          notify('订单状态查询失败：' + err.message, 'danger');
+          return;
+        }
+      }
+      scheduleNext();
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!poll.active) return;
+      if (document.hidden) { clearTimeout(poll.timer); return; }
+      pollTick();
+    });
+
+    // ---------- Events ----------
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); }
+        else {
+          const ta = document.createElement('textarea');
+          ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        }
+        notify('已复制', 'success');
+      } catch (_err) { notify('复制失败，请手动复制', 'warning'); }
+    }
+
+    const ACTIONS = {
+      pick(el) { selected = products.find(p => p.id === el.dataset.id) || null; renderProducts(); },
+      'to-info'() { renderInfo(); },
+      back() { backToSelect(); },
+      copy(el) { return copyText(el.dataset.value || ''); },
+      async 'refresh-order'(el) {
+        el.disabled = true;
+        try { await fetchOrder(true); notify('已刷新订单状态', 'info'); }
+        catch (err) { notify(err.message, 'danger'); }
+        finally { el.disabled = false; }
+      },
+      restart() {
+        clearSession();
+        currentOrder = null; queryToken = '';
+        if (location.search.includes('orderId=')) {
+          try { history.replaceState(null, '', location.pathname); } catch (_err) { /* ignore */ }
+        }
+        backToSelect();
+      },
+    };
+
+    document.addEventListener('click', e => {
+      const el = e.target.closest('[data-action]');
+      if (!el || !ACTIONS[el.dataset.action]) return;
+      e.preventDefault();
+      ACTIONS[el.dataset.action](el);
+    });
+    document.addEventListener('submit', e => {
+      if (e.target.dataset.form !== 'order') return;
+      e.preventDefault();
+      submitOrder(document.getElementById('submit-order'));
+    });
+
     load();
   </script>
 </body>

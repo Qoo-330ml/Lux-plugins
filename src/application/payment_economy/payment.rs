@@ -185,6 +185,24 @@ pub struct CreateOrderInput {
     pub use_points: i64,
 }
 
+/// Why a public (query-token) or portal (actor-scoped) order lookup failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderAccessError {
+    NotFound,
+    Forbidden,
+    Internal(String),
+}
+
+impl OrderAccessError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotFound => "订单不存在".to_owned(),
+            Self::Forbidden => "订单查询凭证无效".to_owned(),
+            Self::Internal(message) => message.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderCreatedResponse {
@@ -1063,22 +1081,73 @@ impl PaymentEngine {
         order_id: &str,
         query_token: &str,
     ) -> Result<PaymentOrderRow, String> {
+        self.lookup_public_order(order_id, query_token)
+            .await
+            .map_err(|err| err.message())
+    }
+
+    /// Query-token gated order lookup used by the public checkout, keeping the
+    /// "not found" and "bad token" outcomes distinguishable for HTTP mapping.
+    pub async fn lookup_public_order(
+        &self,
+        order_id: &str,
+        query_token: &str,
+    ) -> Result<PaymentOrderRow, OrderAccessError> {
         let row: Option<(String,)> =
             sqlx::query_as("SELECT query_token_hash FROM payment_orders WHERE order_id = ?")
                 .bind(order_id.trim())
                 .fetch_optional(self.pool())
                 .await
-                .map_err(|err| format!("查询订单失败: {err}"))?;
+                .map_err(|err| OrderAccessError::Internal(format!("查询订单失败: {err}")))?;
         let Some((stored_hash,)) = row else {
-            return Err("订单不存在".to_owned());
+            return Err(OrderAccessError::NotFound);
         };
         let provided_hash = hash_query_token(query_token);
         if !constant_time_eq_ascii_ignore_case(&stored_hash, &provided_hash) {
-            return Err("订单查询凭证无效".to_owned());
+            return Err(OrderAccessError::Forbidden);
         }
         self.get_order(order_id)
-            .await?
-            .ok_or_else(|| "订单不存在".to_owned())
+            .await
+            .map_err(OrderAccessError::Internal)?
+            .ok_or(OrderAccessError::NotFound)
+    }
+
+    /// Actor-scoped order lookup for the user portal. Orders owned by other users
+    /// are reported as not found so their existence is never revealed.
+    pub async fn lookup_user_order(
+        &self,
+        order_id: &str,
+        user_id: &str,
+    ) -> Result<PaymentOrderRow, OrderAccessError> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Err(OrderAccessError::NotFound);
+        }
+        match self
+            .get_order(order_id)
+            .await
+            .map_err(OrderAccessError::Internal)?
+        {
+            Some(order) if order.emby_user_id == uid => Ok(order),
+            _ => Err(OrderAccessError::NotFound),
+        }
+    }
+
+    /// Portal counterpart of [`Self::refresh_public_order`]: actively re-queries
+    /// XorPay for the actor's own unpaid order, then returns the latest row.
+    pub async fn refresh_user_order(
+        &self,
+        order_id: &str,
+        user_id: &str,
+    ) -> Result<PaymentOrderRow, OrderAccessError> {
+        let order = self.lookup_user_order(order_id, user_id).await?;
+        if order.pay_status == "unpaid" && order.provider == "xorpay" {
+            let _ = self.resync_order(&order.order_id, "portal_poll").await;
+        }
+        self.get_order(&order.order_id)
+            .await
+            .map_err(OrderAccessError::Internal)?
+            .ok_or(OrderAccessError::NotFound)
     }
 
     pub async fn refresh_public_order(

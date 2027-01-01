@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 pub const PLUGIN_ID: &str = "org.lux.payment-economy";
 pub const PLUGIN_NAME: &str = "支付与积分体系";
-pub const PLUGIN_VERSION: &str = "0.1.0";
+pub const PLUGIN_VERSION: &str = "0.2.0";
 pub const KEEP_SECRET_SENTINEL: &str = "__KEEP__";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

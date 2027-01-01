@@ -21,6 +21,7 @@ md-5 = "0.11"
 rand_core = { version = "0.6", features = ["getrandom"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["cookies", "gzip", "json", "rustls-tls", "socks", "stream", "system-proxy"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 quick-xml = "0.38"
 scraper = "0.29"
 serde = { version = "1", features = ["derive"] }

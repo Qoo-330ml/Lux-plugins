@@ -12,6 +12,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use qrcode::{EcLevel, QrCode, render::svg};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -19,8 +20,11 @@ use super::{
     PaymentEconomyService,
     config::{EconomySettings, PLUGIN_ID, PLUGIN_VERSION, UpdatePaymentGatewaySettingsRequest},
     economy::{CreateAdminCouponRequest, CreateUserRedPacketRequest, SavePointsShopItemRequest},
-    payment::{CreateOrderInput, RefundOrderInput, SavePaymentProductRequest},
+    payment::{CreateOrderInput, OrderAccessError, RefundOrderInput, SavePaymentProductRequest},
 };
+
+/// Upper bound for QR payloads rendered server-side (payment links are far shorter).
+const MAX_QR_CONTENT_BYTES: usize = 1024;
 
 const ADMIN_HTML: &str = include_str!("ui_assets/admin.html");
 const USER_DETAIL_HTML: &str = include_str!("ui_assets/user_detail.html");
@@ -116,6 +120,15 @@ pub fn build_ui_router(service: Arc<PaymentEconomyService>) -> Router {
             post(portal_preview_discount),
         )
         .route("/portal/api/orders", post(portal_create_order))
+        .route("/portal/api/orders/{order_id}", get(portal_get_order))
+        .route(
+            "/portal/api/orders/{order_id}/refresh",
+            post(portal_refresh_order),
+        )
+        .route(
+            "/portal/api/orders/{order_id}/qr.svg",
+            get(portal_order_qr_svg),
+        )
         // Public Checkout APIs (rate-limited, no admin/user data leaked)
         .route("/public/pay/api/products", get(public_list_products))
         .route("/public/pay/api/orders", post(public_create_order))
@@ -123,6 +136,10 @@ pub fn build_ui_router(service: Arc<PaymentEconomyService>) -> Router {
         .route(
             "/public/pay/api/orders/{order_id}/refresh",
             post(public_refresh_order),
+        )
+        .route(
+            "/public/pay/api/orders/{order_id}/qr.svg",
+            get(public_order_qr_svg),
         )
         .with_state(service)
 }
@@ -148,6 +165,53 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
     (
         status,
         Json(json!({ "error": { "message": message.into() } })),
+    )
+        .into_response()
+}
+
+fn order_access_error(err: OrderAccessError) -> Response {
+    let status = match err {
+        OrderAccessError::NotFound => StatusCode::NOT_FOUND,
+        OrderAccessError::Forbidden => StatusCode::FORBIDDEN,
+        OrderAccessError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    api_error(status, err.message())
+}
+
+/// Renders a QR payload as a standalone black-on-white SVG document.
+fn render_qr_svg(content: &str) -> Option<String> {
+    let code = QrCode::with_error_correction_level(content.as_bytes(), EcLevel::M).ok()?;
+    Some(
+        code.render::<svg::Color<'_>>()
+            .min_dimensions(240, 240)
+            .quiet_zone(true)
+            .dark_color(svg::Color("#000000"))
+            .light_color(svg::Color("#ffffff"))
+            .build(),
+    )
+}
+
+/// Serves an order's stored `qr_code` as `image/svg+xml`; 404 when the order has none.
+fn qr_svg_response(content: &str) -> Response {
+    let content = content.trim();
+    if content.is_empty() {
+        return api_error(StatusCode::NOT_FOUND, "该订单没有可展示的支付二维码");
+    }
+    if content.len() > MAX_QR_CONTENT_BYTES {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "支付二维码内容过长");
+    }
+    let Some(svg_document) = render_qr_svg(content) else {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "支付二维码生成失败");
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+        ],
+        svg_document,
     )
         .into_response()
 }
@@ -1052,6 +1116,63 @@ async fn portal_create_order(
     }
 }
 
+async fn portal_get_order(
+    State(service): State<Arc<PaymentEconomyService>>,
+    headers: HeaderMap,
+    Path(order_id): Path<String>,
+) -> Response {
+    let actor = match require_actor(&headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    match service
+        .payment()
+        .lookup_user_order(&order_id, &actor.user_id)
+        .await
+    {
+        Ok(order) => (StatusCode::OK, Json(json!({ "order": order }))).into_response(),
+        Err(err) => order_access_error(err),
+    }
+}
+
+async fn portal_refresh_order(
+    State(service): State<Arc<PaymentEconomyService>>,
+    headers: HeaderMap,
+    Path(order_id): Path<String>,
+) -> Response {
+    let actor = match require_actor(&headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    match service
+        .payment()
+        .refresh_user_order(&order_id, &actor.user_id)
+        .await
+    {
+        Ok(order) => (StatusCode::OK, Json(json!({ "order": order }))).into_response(),
+        Err(err) => order_access_error(err),
+    }
+}
+
+async fn portal_order_qr_svg(
+    State(service): State<Arc<PaymentEconomyService>>,
+    headers: HeaderMap,
+    Path(order_id): Path<String>,
+) -> Response {
+    let actor = match require_actor(&headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    match service
+        .payment()
+        .lookup_user_order(&order_id, &actor.user_id)
+        .await
+    {
+        Ok(order) => qr_svg_response(&order.qr_code),
+        Err(err) => order_access_error(err),
+    }
+}
+
 // ============================================================================
 // Public Checkout APIs
 // ============================================================================
@@ -1125,6 +1246,21 @@ async fn public_get_order(
     }
 }
 
+async fn public_order_qr_svg(
+    State(service): State<Arc<PaymentEconomyService>>,
+    Path(order_id): Path<String>,
+    Query(q): Query<OrderTokenQuery>,
+) -> Response {
+    match service
+        .payment()
+        .lookup_public_order(&order_id, &q.token)
+        .await
+    {
+        Ok(order) => qr_svg_response(&order.qr_code),
+        Err(err) => order_access_error(err),
+    }
+}
+
 async fn public_refresh_order(
     State(service): State<Arc<PaymentEconomyService>>,
     Path(order_id): Path<String>,
@@ -1137,5 +1273,45 @@ async fn public_refresh_order(
     {
         Ok(order) => (StatusCode::OK, Json(json!({ "order": order }))).into_response(),
         Err(err) => api_error(StatusCode::FORBIDDEN, err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_qr_svg_emits_standalone_svg_without_payload_text() {
+        let svg_document = render_qr_svg("weixin://wxpay/bizpayurl?pr=abc123").unwrap_or_default();
+        assert!(svg_document.starts_with("<?xml"));
+        assert!(svg_document.contains("<svg"));
+        assert!(!svg_document.contains("weixin://"));
+    }
+
+    #[test]
+    fn ui_templates_load_host_ui_kit_and_base_meta_placeholder() {
+        for template in [ADMIN_HTML, USER_DETAIL_HTML, PORTAL_HTML, PUBLIC_PAY_HTML] {
+            assert!(template.contains("<!--LUX_UI_BASE_META-->"));
+            assert!(template.contains(r#"href="/api/v1/public/plugins/ui-kit/v1.css""#));
+            assert!(
+                template.contains(r#"<script src="/api/v1/public/plugins/ui-kit/v1.js"></script>"#)
+            );
+            assert!(template.contains("viewport-fit=cover"));
+            assert!(!template.contains("#0f1117") && !template.contains("#3b82f6"));
+        }
+    }
+
+    #[test]
+    fn qr_svg_response_rejects_empty_and_oversized_payloads() {
+        assert_eq!(qr_svg_response("   ").status(), StatusCode::NOT_FOUND);
+        let oversized = "x".repeat(MAX_QR_CONTENT_BYTES + 1);
+        assert_eq!(
+            qr_svg_response(&oversized).status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            qr_svg_response("https://qr.example/1").status(),
+            StatusCode::OK
+        );
     }
 }

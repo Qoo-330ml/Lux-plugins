@@ -233,6 +233,39 @@ async fn send_json(
     (status, json_val)
 }
 
+async fn send_raw(
+    router: &Router,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let resp = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn assert_svg_headers(headers: &axum::http::HeaderMap) {
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    assert_eq!(get("content-type"), "image/svg+xml");
+    assert_eq!(get("cache-control"), "no-store");
+    assert_eq!(get("x-content-type-options"), "nosniff");
+}
+
 #[tokio::test]
 async fn rpc_lifecycle_and_quota_charge_hook_idempotency() {
     let state_dir = temp_state_dir("quota");
@@ -468,6 +501,22 @@ async fn public_epay_plan_new_webhook_fulfill_and_refund_revocation() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // EPay orders carry a redirect payUrl but no QR payload: qr.svg is 404.
+    let (status, headers, _) = send_raw(
+        &ui,
+        &format!("/public/pay/api/orders/{order_id}/qr.svg?token={token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_ne!(
+        headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "image/svg+xml"
+    );
+
     // Forged EPay webhook rejected.
     let bad_req = Request::builder()
         .method(Method::GET)
@@ -661,6 +710,91 @@ async fn xorpay_mock_gateway_and_signed_webhook_renew() {
     assert_eq!(status, StatusCode::OK);
     let order_id = created["order"]["orderId"].as_str().unwrap().to_owned();
     assert_eq!(created["order"]["providerOrderId"], "AOID-MOCK-1");
+    let query_token = created["queryToken"].as_str().unwrap().to_owned();
+
+    // Public QR endpoint: query-token gated, renders the stored qr_code as SVG.
+    let (status, headers, body) = send_raw(
+        &ui,
+        &format!("/public/pay/api/orders/{order_id}/qr.svg?token={query_token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_svg_headers(&headers);
+    assert!(body.starts_with("<?xml"));
+    assert!(body.contains("<svg"));
+    assert!(!body.contains("qr.alipay.com"));
+
+    let (status, _, _) = send_raw(
+        &ui,
+        &format!("/public/pay/api/orders/{order_id}/qr.svg?token=wrong"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send_raw(
+        &ui,
+        "/public/pay/api/orders/PAY-DOES-NOT-EXIST/qr.svg?token=whatever",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Portal QR / order endpoints are strictly scoped to the owning actor.
+    let (status, headers, body) = send_raw(
+        &ui,
+        &format!("/portal/api/orders/{order_id}/qr.svg"),
+        &bob_hdrs,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_svg_headers(&headers);
+    assert!(body.contains("<svg"));
+    let (status, polled) = send_json(
+        &ui,
+        Method::GET,
+        &format!("/portal/api/orders/{order_id}"),
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(polled["order"]["payStatus"], "unpaid");
+    let (status, refreshed) = send_json(
+        &ui,
+        Method::POST,
+        &format!("/portal/api/orders/{order_id}/refresh"),
+        &bob_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(refreshed["order"]["orderId"], order_id.as_str());
+
+    let mallory_hdrs = [
+        ("x-lux-actor-id", "u-mallory"),
+        ("x-lux-actor-username", "mallory"),
+    ];
+    let (status, _, _) = send_raw(
+        &ui,
+        &format!("/portal/api/orders/{order_id}/qr.svg"),
+        &mallory_hdrs,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send_json(
+        &ui,
+        Method::GET,
+        &format!("/portal/api/orders/{order_id}"),
+        &mallory_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send_raw(&ui, &format!("/portal/api/orders/{order_id}/qr.svg"), &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = send_raw(&ui, "/portal/api/orders/PAY-NOPE/qr.svg", &bob_hdrs).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let before_exp = host.user_by_username("bob").unwrap().expires_at.unwrap();
 

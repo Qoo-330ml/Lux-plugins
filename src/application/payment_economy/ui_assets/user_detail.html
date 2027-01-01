@@ -1,63 +1,137 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!--LUX_UI_BASE_META-->
   <title>用户钱包与订单 · Lux</title>
+  <link rel="stylesheet" href="/api/v1/public/plugins/ui-kit/v1.css">
+  <script src="/api/v1/public/plugins/ui-kit/v1.js"></script>
   <style>
-    :root { color-scheme: dark; --bg: #0f1117; --panel: #171a23; --border: #262b38; --text: #e6e9f2; --muted: #8b93a7; --accent: #3b82f6; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); font-size: 13px; padding: 14px; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
-    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    input { background: #0d1017; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font-size: 13px; }
-    button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); }
-    .muted { color: var(--muted); }
+    .pe-compact { gap: 16px; }
+    .pe-adjust { display: grid; grid-template-columns: minmax(0, 140px) minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 12px 16px; }
+    @media (max-width: 720px) {
+      .pe-adjust { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+      .pe-adjust > button { grid-column: 1 / -1; }
+    }
   </style>
 </head>
 <body>
-  <div id="root" class="muted">正在加载用户钱包信息...</div>
+  <main class="lux-kit-page pe-compact" id="root">
+    <div class="lux-kit-empty"><span class="lux-kit-spinner" aria-hidden="true"></span>正在加载用户钱包信息…</div>
+  </main>
   <script>
     const UI_BASE = (document.querySelector('meta[name="lux-ui-base"]')?.content || '').replace(/\/$/, '');
     const userId = new URLSearchParams(location.search).get('userId') || '';
     function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-    async function load() {
-      if (!userId) { document.getElementById('root').textContent = '缺少 userId 参数'; return; }
-      const res = await fetch(`${UI_BASE}/admin/api/users/${encodeURIComponent(userId)}/summary`);
-      const data = await res.json();
-      if (!res.ok) { document.getElementById('root').textContent = data?.error?.message || '加载失败'; return; }
-      const w = data.wallet || {};
-      const txRows = (data.transactions || []).map(t => `<tr><td>${esc(t.createdAt)}</td><td>${esc(t.txType)}</td><td>${t.amountGranules > 0 ? '+' : ''}${t.amountGranules}</td><td>${t.balanceAfter}</td><td>${esc(t.note)}</td></tr>`).join('');
-      const ordRows = (data.orders || []).map(o => `<tr><td>${esc(o.orderId)}</td><td>${esc(o.productName)}</td><td>¥${(o.amountCents/100).toFixed(2)}</td><td>${esc(o.payStatus)} / ${esc(o.grantStatus)}</td></tr>`).join('');
-      document.getElementById('root').innerHTML = `
-        <div class="card">
-          <div class="row" style="justify-content:space-between;">
-            <div><strong>${esc(w.username || userId)}</strong> <span class="muted">(${esc(data.currencyName || '积分')}余额：${w.balanceGranules ?? 0})</span></div>
-            <div class="row">
-              <input id="delta" type="number" placeholder="变动值(+/-)" style="width:120px" />
-              <input id="note" placeholder="调账说明" style="width:180px" />
-              <button onclick="adjust()">调账</button>
-            </div>
-          </div>
-        </div>
-        <div class="card"><strong>最近积分流水</strong><table><thead><tr><th>时间</th><th>类型</th><th>变动</th><th>余额</th><th>备注</th></tr></thead><tbody>${txRows || '<tr><td colspan="5" class="muted">暂无流水</td></tr>'}</tbody></table></div>
-        <div class="card"><strong>最近支付订单</strong><table><thead><tr><th>订单号</th><th>商品</th><th>实付</th><th>状态</th></tr></thead><tbody>${ordRows || '<tr><td colspan="4" class="muted">暂无订单</td></tr>'}</tbody></table></div>`;
+    function num(v) { return esc(Number(v || 0)); }
+    function yuan(cents) { return ((Number(cents || 0)) / 100).toFixed(2); }
+
+    function notify(message, tone) {
+      const text = String(message ?? '');
+      const kit = window.LuxUiKit;
+      if (kit && typeof kit.toast === 'function') { kit.toast(text, tone || 'info'); return; }
+      let region = document.querySelector('.lux-kit-toast-region');
+      if (!region) {
+        region = document.createElement('div');
+        region.className = 'lux-kit-toast-region';
+        region.setAttribute('role', 'status');
+        region.setAttribute('aria-live', 'polite');
+        document.body.appendChild(region);
+      }
+      const item = document.createElement('div');
+      item.className = 'lux-kit-toast' + (tone ? ' is-' + String(tone).replace(/[^a-z]/g, '') : '');
+      item.textContent = text;
+      region.appendChild(item);
+      setTimeout(() => item.remove(), 3200);
     }
+
+    const PAY_STATUS = { unpaid: ['待支付', 'warning'], paid: ['已支付', 'success'], expired: ['已过期', 'danger'], closed: ['已关闭', 'danger'], refunded: ['已退款', 'info'], failed: ['支付失败', 'danger'] };
+    const GRANT_STATUS = { none: ['未发放', ''], granting: ['发放中', 'info'], granted: ['已发放', 'success'], failed: ['发放失败', 'danger'], revoked: ['已回收', 'warning'] };
+    function statusBadge(map, value) { const [label, tone] = map[value] || [value || '-', '']; return `<span class="lux-kit-badge${tone ? ' is-' + esc(tone) : ''}" title="${esc(value)}">${esc(label)}</span>`; }
+    function showError(message) {
+      document.getElementById('root').innerHTML = `<div class="lux-kit-callout is-danger"><strong>无法加载</strong>${esc(message)}</div>`;
+    }
+
+    async function load() {
+      if (!userId) { showError('缺少 userId 参数'); return; }
+      let res, data;
+      try {
+        res = await fetch(`${UI_BASE}/admin/api/users/${encodeURIComponent(userId)}/summary`);
+        data = await res.json().catch(() => ({}));
+      } catch (err) { showError(err.message || '加载失败'); return; }
+      if (!res.ok) { showError(data?.error?.message || '加载失败'); return; }
+      const w = data.wallet || {};
+      const cur = data.currencyName || '积分';
+      const txRows = (data.transactions || []).map(t => `
+        <tr>
+          <td data-label="时间">${esc(t.createdAt)}</td>
+          <td data-label="类型">${esc(t.txType)}</td>
+          <td data-label="变动" class="is-num ${Number(t.amountGranules) > 0 ? 'lux-kit-success-text' : ''}">${Number(t.amountGranules) > 0 ? '+' : ''}${num(t.amountGranules)}</td>
+          <td data-label="余额" class="is-num">${num(t.balanceAfter)}</td>
+          <td data-label="备注" class="is-wrap">${esc(t.note)}</td>
+        </tr>`).join('');
+      const ordRows = (data.orders || []).map(o => `
+        <tr>
+          <td data-label="订单号" class="is-wrap"><span class="lux-kit-mono">${esc(o.orderId)}</span></td>
+          <td data-label="商品" class="is-wrap">${esc(o.productName)}</td>
+          <td data-label="实付" class="is-num">¥${esc(yuan(o.amountCents))}</td>
+          <td data-label="状态"><span class="lux-kit-inline">${statusBadge(PAY_STATUS, o.payStatus)}${statusBadge(GRANT_STATUS, o.grantStatus)}</span></td>
+        </tr>`).join('');
+      document.getElementById('root').innerHTML = `
+        <div class="lux-kit-stats">
+          <div class="lux-kit-stat"><span class="lux-kit-stat-label">${esc(cur)}余额</span><span class="lux-kit-stat-value">${num(w.balanceGranules)}</span><span class="lux-kit-stat-meta">${esc(w.username || userId)}</span></div>
+          <div class="lux-kit-stat"><span class="lux-kit-stat-label">最近订单</span><span class="lux-kit-stat-value">${num((data.orders || []).length)}</span><span class="lux-kit-stat-meta">最多显示 20 条</span></div>
+        </div>
+
+        <form class="lux-kit-section" data-form="adjust">
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">积分调整</h2></div>
+          <div class="lux-kit-group pe-adjust">
+            <input id="delta" type="number" inputmode="numeric" placeholder="变动值（+/-）" aria-label="积分变动值">
+            <input id="note" placeholder="调账说明" aria-label="调账说明" autocomplete="off">
+            <button type="submit" class="lux-kit-button is-primary" id="adjust-btn">调账</button>
+          </div>
+          <p class="lux-kit-section-footer">正数为增加、负数为扣减；余额不足时扣减会被拒绝。</p>
+        </form>
+
+        <div class="lux-kit-section">
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">最近积分流水</h2></div>
+          ${txRows ? `<div class="lux-kit-table-wrap"><table class="lux-kit-table is-stacked"><thead><tr><th>时间</th><th>类型</th><th class="is-num">变动</th><th class="is-num">余额</th><th>备注</th></tr></thead><tbody>${txRows}</tbody></table></div>` : '<div class="lux-kit-group"><div class="lux-kit-empty">暂无流水</div></div>'}
+        </div>
+
+        <div class="lux-kit-section">
+          <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">最近支付订单</h2></div>
+          ${ordRows ? `<div class="lux-kit-table-wrap"><table class="lux-kit-table is-stacked"><thead><tr><th>订单号</th><th>商品</th><th class="is-num">实付</th><th>状态</th></tr></thead><tbody>${ordRows}</tbody></table></div>` : '<div class="lux-kit-group"><div class="lux-kit-empty">暂无订单</div></div>'}
+        </div>`;
+    }
+
     async function adjust() {
       const delta = Number(document.getElementById('delta').value);
       const note = document.getElementById('note').value;
-      const res = await fetch(`${UI_BASE}/admin/api/users/${encodeURIComponent(userId)}/adjust-points`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ delta, note, allowNegative: false }),
-      });
-      const data = await res.json();
-      if (!res.ok) alert(data?.error?.message || '调账失败');
-      else load();
+      const btn = document.getElementById('adjust-btn');
+      btn.disabled = true;
+      try {
+        const res = await fetch(`${UI_BASE}/admin/api/users/${encodeURIComponent(userId)}/adjust-points`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ delta, note, allowNegative: false }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { notify(data?.error?.message || '调账失败', 'danger'); return; }
+        notify(`调账成功，当前余额 ${data.balanceAfter ?? ''}`, 'success');
+        load();
+      } catch (err) {
+        notify(err.message || '调账失败', 'danger');
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
     }
+
+    document.addEventListener('submit', e => {
+      if (e.target.dataset.form !== 'adjust') return;
+      e.preventDefault();
+      adjust();
+    });
+
     load();
   </script>
 </body>
