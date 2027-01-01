@@ -638,17 +638,60 @@
       : emptyBlock('未发现可导入的视频文件', '请检查分享链接、目录深度或最小体积阈值');
   }
 
+  // Captures the focused preview field (and any uncommitted typing in it) so a table re-render
+  // does not steal focus or wipe what the user is typing into the next field.
+  function capturePreviewFocus() {
+    const el = document.activeElement;
+    if (!el || !el.dataset || el.dataset.idx === undefined || !el.closest('#preview-table')) return null;
+    const snap = { idx: el.dataset.idx, field: el.dataset.field, type: el.type, dirty: false };
+    if (el.type === 'checkbox') {
+      snap.checked = el.checked;
+      snap.dirty = el.checked !== el.defaultChecked;
+    } else if (el.tagName === 'SELECT') {
+      snap.value = el.value;
+      const def = Array.from(el.options).find((o) => o.defaultSelected);
+      snap.dirty = !!def && def.value !== el.value;
+    } else {
+      snap.value = el.value;
+      snap.dirty = el.value !== el.defaultValue;
+      try { snap.start = el.selectionStart; snap.end = el.selectionEnd; } catch (_) { /* number inputs */ }
+    }
+    return snap;
+  }
+
+  function restorePreviewFocus(snap) {
+    if (!snap) return;
+    const el = Array.from(document.querySelectorAll('#preview-table [data-idx][data-field]'))
+      .find((node) => node.dataset.idx === snap.idx && node.dataset.field === snap.field);
+    if (!el) return;
+    if (snap.dirty) {
+      if (el.type === 'checkbox') el.checked = snap.checked; else el.value = snap.value;
+      // Programmatic values do not fire `change` on blur; flag it so focusout commits it.
+      el.dataset.pending = '1';
+    }
+    el.focus({ preventScroll: true });
+    if (snap.start != null) {
+      try { el.setSelectionRange(snap.start, snap.end); } catch (_) { /* unsupported type */ }
+    }
+  }
+
+  let previewRenderSeq = 0;
   async function rerenderPreviewPaths() {
     if (!state.preview) return;
+    const seq = ++previewRenderSeq;
     try {
       const res = await api('/api/preview/render', {
         method: 'POST',
         body: { libraryId: state.preview.libraryId, items: state.preview.items },
       });
+      // A newer edit already sent a fresher request; drop this stale response.
+      if (seq !== previewRenderSeq || !state.preview) return;
       state.preview.items = res.items;
+      const snap = capturePreviewFocus();
       renderPreviewUI();
+      restorePreviewFocus(snap);
     } catch (err) {
-      showToast('刷新路径失败：' + err.message, 'err');
+      if (seq === previewRenderSeq) showToast('刷新路径失败：' + err.message, 'err');
     }
   }
 
@@ -657,12 +700,23 @@
     return (state.preview.groups || []).find((g) => g.groupKey === groupKey) || null;
   }
 
+  // Best-effort search keyword for a group: its title, else the first member's parsed title or
+  // cleaned file stem, else the share title. Never the share code (meaningless to TMDB).
+  function groupSearchQuery(group) {
+    const clean = (s) => String(s || '').replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (clean(group.title)) return clean(group.title);
+    const items = (state.preview && state.preview.items) || [];
+    const first = items.find((it) => it.groupKey === group.groupKey && (clean(it.title) || clean(it.rawStem)));
+    if (first) return clean(first.title) || clean(first.rawStem);
+    return clean(group.shareTitle);
+  }
+
   function openSearchPanel(group) {
     state.searchTarget = { mode: 'group', groupKey: group.groupKey };
     state.searchResults = [];
     closePanel('group-tool-panel');
     $('search-target').textContent = group.title || group.shareTitle || group.shareCode || '';
-    $('modal-query').value = group.title || '';
+    $('modal-query').value = groupSearchQuery(group);
     $('modal-year').value = group.year || '';
     $('modal-type').value = group.mediaKind === 'MOVIE' ? 'MOVIE' : 'SERIES';
     $('modal-results').innerHTML = '';
@@ -724,7 +778,11 @@
     const yearRaw = $('modal-year').value.trim();
     const itemType = $('modal-type').value;
     const container = $('modal-results');
-    if (!query) return;
+    if (!query) {
+      container.innerHTML = '<div class="lux-kit-empty">请输入片名关键词后搜索</div>';
+      $('modal-query').focus({ preventScroll: true });
+      return;
+    }
     container.innerHTML = '<div class="lux-kit-empty"><span class="lux-kit-spinner" aria-hidden="true"></span>正在调用 Lux 刮削器搜索...</div>';
     try {
       const res = await api('/api/metadata/search', {
@@ -842,8 +900,9 @@
           })),
         },
       });
-      const failText = res.failed && res.failed.length ? ('，失败 ' + res.failed.length + ' 项') : '';
-      showToast('写入完成：新建 ' + res.createdCount + '，更新 ' + res.updatedCount + failText, res.failed.length ? 'err' : 'ok');
+      const failed = res && Array.isArray(res.failed) ? res.failed : [];
+      const failText = failed.length ? ('，失败 ' + failed.length + ' 项') : '';
+      showToast('写入完成：新建 ' + ((res && res.createdCount) ?? 0) + '，更新 ' + ((res && res.updatedCount) ?? 0) + failText, failed.length ? 'err' : 'ok');
       await bootstrap();
       await rerenderPreviewPaths();
     } catch (err) {
@@ -1163,6 +1222,7 @@
     }
     if (el.id === 'ledger-lib-filter') { loadLedger(); return; }
     if (!el.closest('#preview-table') || !el.dataset || el.dataset.idx === undefined || !state.preview) return;
+    delete el.dataset.pending;
     const item = state.preview.items[Number(el.dataset.idx)];
     if (!item) return;
     const field = el.dataset.field;
@@ -1176,6 +1236,14 @@
       if (field === 'title') item.title = el.value.trim();
     }
     await rerenderPreviewPaths();
+  });
+
+  // Commits a value that was restored programmatically after a re-render (no native `change`).
+  document.addEventListener('focusout', (ev) => {
+    const el = ev.target;
+    if (!el || !el.dataset || el.dataset.pending !== '1' || !el.closest('#preview-table')) return;
+    delete el.dataset.pending;
+    el.dispatchEvent(new Event('change', { bubbles: true }));
   });
 
   bootstrap();
