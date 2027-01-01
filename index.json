@@ -808,10 +808,10 @@
     {
       "id": "org.lux.p115-void",
       "name": "115 虚空库工作台",
-      "description": "基于 115 分享链接免全量转存生成整理后的 STRM 媒体库，支持复用宿主 Hexgate 命名模板与 115 账号池、可选自持洗链防原链失效、播放按需转存直链。",
+      "description": "基于 115 分享链接与自有网盘文件夹批量洗链生成整理后的 STRM 媒体库，支持复用宿主 Hexgate 命名模板与 115 账号池、建链校验后安全删源入账、播放按需转存直链。",
       "type": "general",
       "category": "INTEGRATION",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "runtime": "process",
       "transport": "uds-http",
       "providerKey": null,
@@ -828,14 +828,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.2.1-linux-aarch64.zip",
-          "sha256": "5d8dfb9cfd5aa44e158987bd1f5dff5602741462d71bf5ab5d7a53acf6976818"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.3.0-linux-aarch64.zip",
+          "sha256": "f3eef8a99a786e08b639c996f3b8821c11a28c1c679c5d2f8d2dd1e01d511f5e"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.2.1-linux-x86_64.zip",
-          "sha256": "b88cf340e73346831474a01f281e5e0e794c3a0c69b8df7e216f2d86b389f9db"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.3.0-linux-x86_64.zip",
+          "sha256": "d503bad5d303a1ed73da8649505d590fa02ba23986617820a7a31f69f71b0124"
         }
       ]
     },
