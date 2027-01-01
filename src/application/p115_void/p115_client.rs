@@ -25,9 +25,10 @@ use serde_json::Value;
 use super::{
     host_client::{
         HostGateway, HostP115CleanRecycleBinRequest, HostP115CreateDirRequest,
-        HostP115DeleteFilesRequest, HostP115GetAccountProfileRequest, HostP115ListDirFilesRequest,
-        HostP115ListShareRecursiveRequest, HostP115ResolveDownloadUrlRequest,
-        HostP115ShareReceiveRequest, HostP115ShareSendRequest,
+        HostP115DeleteFilesRequest, HostP115GetAccountProfileRequest,
+        HostP115ListDirEntriesRequest, HostP115ListDirFilesRequest,
+        HostP115ListDirRecursiveRequest, HostP115ListShareRecursiveRequest,
+        HostP115ResolveDownloadUrlRequest, HostP115ShareReceiveRequest, HostP115ShareSendRequest,
     },
     m115,
 };
@@ -133,8 +134,37 @@ pub struct DriveFileEntry {
     pub is_dir: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveDirPage {
+    pub entries: Vec<DriveFileEntry>,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveTreeFileEntry {
+    pub file_id: String,
+    pub parent_cid: String,
+    pub pick_code: String,
+    pub name: String,
+    pub rel_dir: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub sha1: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveTreeResult {
+    pub files: Vec<DriveTreeFileEntry>,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum P115Error {
+    #[error("参数错误: {0}")]
+    InvalidInput(String),
     #[error("115 Cookie 未配置或缺少必需字段 (UID / CID / SEID)")]
     InvalidCookie,
     #[error("115 登录态已失效或无权限: {0}")]
@@ -661,12 +691,13 @@ impl P115Client {
         Ok(())
     }
 
-    pub async fn list_dir_files(
+    pub async fn list_dir_entries(
         &self,
         cookie: &str,
         cid: &str,
+        offset: usize,
         limit: usize,
-    ) -> Result<Vec<DriveFileEntry>, P115Error> {
+    ) -> Result<DriveDirPage, P115Error> {
         let headers = self.auth_headers(cookie, None)?;
         let eff_cid = if cid.trim().is_empty() {
             "0"
@@ -684,7 +715,7 @@ impl P115Client {
                 ("o", "user_ptime"),
                 ("asc", "0"),
                 ("fc_mix", "0"),
-                ("offset", "0"),
+                ("offset", &offset.to_string()),
                 ("show_dir", "1"),
                 ("limit", &eff_limit.to_string()),
                 ("snap", "0"),
@@ -707,12 +738,10 @@ impl P115Client {
             && !returned_cid.is_empty()
             && returned_cid != eff_cid
         {
-            return Err(P115Error::NotFound(format!(
-                "隔离临时目录 CID {eff_cid} 不存在"
-            )));
+            return Err(P115Error::NotFound(format!("目录 CID {eff_cid} 不存在")));
         }
 
-        let items = json
+        let items: Vec<DriveFileEntry> = json
             .get("data")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -738,7 +767,115 @@ impl P115Client {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(items)
+        let total = json_i64(&json, &["count"])
+            .map(|c| c.max(0) as u64)
+            .unwrap_or(items.len() as u64);
+        Ok(DriveDirPage {
+            entries: items,
+            total,
+        })
+    }
+
+    pub async fn list_dir_files(
+        &self,
+        cookie: &str,
+        cid: &str,
+        limit: usize,
+    ) -> Result<Vec<DriveFileEntry>, P115Error> {
+        let page = self.list_dir_entries(cookie, cid, 0, limit).await?;
+        Ok(page.entries)
+    }
+
+    pub async fn list_dir_recursive(
+        &self,
+        cookie: &str,
+        cid: &str,
+        max_depth: usize,
+        max_files: usize,
+    ) -> Result<DriveTreeResult, P115Error> {
+        let root_cid = cid.trim();
+        if root_cid.is_empty() || root_cid == "0" {
+            return Err(P115Error::InvalidInput(
+                "递归扫描网盘目录禁止指定根目录 0".to_owned(),
+            ));
+        }
+        let eff_depth = max_depth.clamp(1, 8);
+        let eff_max_files = max_files.clamp(1, 5000);
+        const MAX_DIRS: usize = 500;
+        const PAGE_LIMIT: usize = 500;
+        const MAX_PAGES_PER_DIR: usize = 40;
+
+        let mut queue = VecDeque::new();
+        let mut visited_dirs = HashSet::new();
+        visited_dirs.insert(root_cid.to_owned());
+        queue.push_back((root_cid.to_owned(), String::new(), 0usize));
+
+        let mut files = Vec::new();
+        let mut truncated = false;
+
+        while let Some((cur_cid, rel_dir, depth)) = queue.pop_front() {
+            let mut offset = 0usize;
+            for _ in 0..MAX_PAGES_PER_DIR {
+                let page = self
+                    .list_dir_entries(cookie, &cur_cid, offset, PAGE_LIMIT)
+                    .await?;
+                let raw_len = page.entries.len();
+                for entry in page.entries {
+                    if entry.is_dir {
+                        let sub_cid = if !entry.cid.is_empty() {
+                            entry.cid
+                        } else {
+                            entry.fid
+                        };
+                        if depth < eff_depth && !sub_cid.is_empty() {
+                            if visited_dirs.len() >= MAX_DIRS {
+                                truncated = true;
+                                continue;
+                            }
+                            if visited_dirs.insert(sub_cid.clone()) {
+                                let next_rel = if rel_dir.is_empty() {
+                                    entry.name
+                                } else {
+                                    format!("{rel_dir}/{}", entry.name)
+                                };
+                                queue.push_back((sub_cid, next_rel, depth + 1));
+                            }
+                        } else if depth >= eff_depth && !sub_cid.is_empty() {
+                            truncated = true;
+                        }
+                    } else {
+                        if files.len() >= eff_max_files {
+                            truncated = true;
+                            return Ok(DriveTreeResult { files, truncated });
+                        }
+                        let rel_path = if rel_dir.is_empty() {
+                            entry.name.clone()
+                        } else {
+                            format!("{rel_dir}/{}", entry.name)
+                        };
+                        files.push(DriveTreeFileEntry {
+                            file_id: entry.fid,
+                            parent_cid: cur_cid.clone(),
+                            pick_code: entry.pick_code,
+                            name: entry.name,
+                            rel_dir: rel_dir.clone(),
+                            rel_path,
+                            size: entry.size,
+                            sha1: entry.sha1,
+                        });
+                    }
+                }
+                if raw_len == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(raw_len);
+                if (offset as u64) >= page.total {
+                    break;
+                }
+            }
+        }
+
+        Ok(DriveTreeResult { files, truncated })
     }
 
     pub async fn download_url_with_ua(
@@ -966,6 +1103,20 @@ pub trait P115Backend: Send + Sync + 'static {
         cid: &'a str,
         limit: usize,
     ) -> P115Future<'a, Vec<DriveFileEntry>>;
+    fn list_dir_entries<'a>(
+        &'a self,
+        cookie: &'a str,
+        cid: &'a str,
+        offset: usize,
+        limit: usize,
+    ) -> P115Future<'a, DriveDirPage>;
+    fn list_dir_recursive<'a>(
+        &'a self,
+        cookie: &'a str,
+        cid: &'a str,
+        max_depth: usize,
+        max_files: usize,
+    ) -> P115Future<'a, DriveTreeResult>;
     fn download_url_with_ua<'a>(
         &'a self,
         cookie: &'a str,
@@ -1047,6 +1198,30 @@ impl P115Backend for P115Client {
         limit: usize,
     ) -> P115Future<'a, Vec<DriveFileEntry>> {
         Box::pin(P115Client::list_dir_files(self, cookie, cid, limit))
+    }
+
+    fn list_dir_entries<'a>(
+        &'a self,
+        cookie: &'a str,
+        cid: &'a str,
+        offset: usize,
+        limit: usize,
+    ) -> P115Future<'a, DriveDirPage> {
+        Box::pin(P115Client::list_dir_entries(
+            self, cookie, cid, offset, limit,
+        ))
+    }
+
+    fn list_dir_recursive<'a>(
+        &'a self,
+        cookie: &'a str,
+        cid: &'a str,
+        max_depth: usize,
+        max_files: usize,
+    ) -> P115Future<'a, DriveTreeResult> {
+        Box::pin(P115Client::list_dir_recursive(
+            self, cookie, cid, max_depth, max_files,
+        ))
     }
 
     fn download_url_with_ua<'a>(
@@ -1307,6 +1482,115 @@ impl P115Executor {
         }
     }
 
+    pub async fn list_dir_entries(
+        &self,
+        target: &P115AccountTarget,
+        cid: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<DriveDirPage, P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let res = self
+                    .host
+                    .p115_list_dir_entries(HostP115ListDirEntriesRequest {
+                        account_name: account_name.clone(),
+                        cid: cid.to_owned(),
+                        offset: Some(offset.min(100_000) as u32),
+                        limit: Some(limit.clamp(1, 500) as u32),
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                let entries = res
+                    .entries
+                    .into_iter()
+                    .map(|e| DriveFileEntry {
+                        fid: if e.is_dir { e.cid.clone() } else { e.fid },
+                        cid: e.cid,
+                        name: e.name,
+                        size: e.size,
+                        pick_code: e.pick_code,
+                        sha1: e.sha1,
+                        is_dir: e.is_dir,
+                    })
+                    .collect();
+                Ok(DriveDirPage {
+                    entries,
+                    total: res.total,
+                })
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct
+                    .list_dir_entries(cookie, cid, offset, limit)
+                    .await
+            }
+        }
+    }
+
+    pub async fn list_dir_recursive(
+        &self,
+        target: &P115AccountTarget,
+        cid: &str,
+        max_depth: usize,
+        max_files: usize,
+    ) -> Result<DriveTreeResult, P115Error> {
+        match target {
+            P115AccountTarget::HostAccount(account_name) => {
+                let eff_depth = if max_depth == 0 {
+                    4
+                } else {
+                    max_depth.clamp(1, 8) as u32
+                };
+                let eff_files = if max_files == 0 {
+                    2000
+                } else {
+                    max_files.clamp(1, 5000) as u32
+                };
+                let res = self
+                    .host
+                    .p115_list_dir_recursive(HostP115ListDirRecursiveRequest {
+                        account_name: account_name.clone(),
+                        cid: cid.to_owned(),
+                        max_depth: Some(eff_depth),
+                        max_files: Some(eff_files),
+                    })
+                    .await
+                    .map_err(map_host_rpc_error)?;
+                let files = res
+                    .files
+                    .into_iter()
+                    .filter(|f| !f.file_id.is_empty())
+                    .map(|f| {
+                        let rel_path = if f.rel_dir.trim().is_empty() {
+                            f.name.clone()
+                        } else {
+                            format!("{}/{}", f.rel_dir.trim_end_matches('/'), f.name)
+                        };
+                        DriveTreeFileEntry {
+                            file_id: f.file_id,
+                            parent_cid: f.parent_cid,
+                            pick_code: f.pick_code,
+                            name: f.name,
+                            rel_dir: f.rel_dir,
+                            rel_path,
+                            size: f.size,
+                            sha1: f.sha1,
+                        }
+                    })
+                    .collect();
+                Ok(DriveTreeResult {
+                    files,
+                    truncated: res.truncated,
+                })
+            }
+            P115AccountTarget::PluginCookie(cookie) => {
+                self.direct
+                    .list_dir_recursive(cookie, cid, max_depth, max_files)
+                    .await
+            }
+        }
+    }
+
     pub async fn download_url_with_ua(
         &self,
         target: &P115AccountTarget,
@@ -1393,6 +1677,7 @@ fn map_host_rpc_error(err: String) -> P115Error {
         None => ("", err),
     };
     match code {
+        "INVALID_PARAMS" => P115Error::InvalidInput(msg),
         "P115_AUTH_ERROR" => P115Error::AuthFailed(msg),
         "P115_RISK_LIMITED" => P115Error::RiskOrRateLimit(msg),
         "P115_NOT_FOUND" | "HOST_NOT_FOUND" => P115Error::NotFound(msg),

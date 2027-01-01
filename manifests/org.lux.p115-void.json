@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "id": "org.lux.p115-void",
   "name": "115 虚空库工作台",
-  "description": "基于 115 分享链接免全量转存生成整理后的 STRM 媒体库，支持复用宿主 Hexgate 命名模板与 115 账号池、可选自持洗链防原链失效、播放按需转存直链。",
+  "description": "基于 115 分享链接与自有网盘文件夹批量洗链生成整理后的 STRM 媒体库，支持复用宿主 Hexgate 命名模板与 115 账号池、建链校验后安全删源入账、播放按需转存直链。",
   "version": "__VERSION__",
   "apiVersion": 3,
   "runtime": {

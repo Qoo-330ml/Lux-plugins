@@ -288,6 +288,73 @@ pub struct HostP115ListDirFilesResult {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HostP115ListDirEntriesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub cid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115DirEntry {
+    pub fid: String,
+    pub cid: String,
+    pub pick_code: String,
+    pub name: String,
+    pub size: u64,
+    pub sha1: String,
+    pub is_dir: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ListDirEntriesResult {
+    #[serde(default)]
+    pub entries: Vec<HostP115DirEntry>,
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ListDirRecursiveRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub cid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115DriveTreeFileEntry {
+    pub file_id: String,
+    pub parent_cid: String,
+    pub pick_code: String,
+    pub name: String,
+    pub rel_dir: String,
+    pub size: u64,
+    pub sha1: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ListDirRecursiveResult {
+    #[serde(default)]
+    pub files: Vec<HostP115DriveTreeFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostP115ResolveDownloadUrlRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_name: Option<String>,
@@ -387,6 +454,14 @@ pub trait HostGateway: Send + Sync + 'static {
         &self,
         request: HostP115ListDirFilesRequest,
     ) -> HostFuture<'_, HostP115ListDirFilesResult>;
+    fn p115_list_dir_entries(
+        &self,
+        request: HostP115ListDirEntriesRequest,
+    ) -> HostFuture<'_, HostP115ListDirEntriesResult>;
+    fn p115_list_dir_recursive(
+        &self,
+        request: HostP115ListDirRecursiveRequest,
+    ) -> HostFuture<'_, HostP115ListDirRecursiveResult>;
     fn p115_resolve_download_url(
         &self,
         request: HostP115ResolveDownloadUrlRequest,
@@ -561,6 +636,30 @@ impl HostGateway for UdsHostGateway {
         Box::pin(async move {
             self.call_typed("host.p115.listDirFiles", &request, HOST_RPC_TIMEOUT)
                 .await
+        })
+    }
+
+    fn p115_list_dir_entries(
+        &self,
+        request: HostP115ListDirEntriesRequest,
+    ) -> HostFuture<'_, HostP115ListDirEntriesResult> {
+        Box::pin(async move {
+            self.call_typed("host.p115.listDirEntries", &request, HOST_RPC_TIMEOUT)
+                .await
+        })
+    }
+
+    fn p115_list_dir_recursive(
+        &self,
+        request: HostP115ListDirRecursiveRequest,
+    ) -> HostFuture<'_, HostP115ListDirRecursiveResult> {
+        Box::pin(async move {
+            self.call_typed(
+                "host.p115.listDirRecursive",
+                &request,
+                Duration::from_secs(60),
+            )
+            .await
         })
     }
 

@@ -20,8 +20,9 @@ use luxd::{
         P115VoidService,
         host_client::UdsHostGateway,
         p115_client::{
-            AccountProfile, DriveFileEntry, P115Backend, P115Client, P115Endpoints, P115Error,
-            P115Future, ShareBrowseResult, ShareFileEntry, ShareSendResult,
+            AccountProfile, DriveDirPage, DriveFileEntry, DriveTreeFileEntry, DriveTreeResult,
+            P115Backend, P115Client, P115Endpoints, P115Error, P115Future, ShareBrowseResult,
+            ShareFileEntry, ShareSendResult,
         },
         ui::build_ui_router,
     },
@@ -45,6 +46,9 @@ struct MockHostState {
     host_delete_calls: Mutex<Vec<Vec<String>>>,
     host_download_calls: Mutex<Vec<DownloadCall>>,
     host_self_shares: Mutex<BTreeMap<String, Vec<ShareFileEntry>>>,
+    host_drive_entries: Mutex<BTreeMap<String, Vec<DriveFileEntry>>>,
+    host_drive_trees: Mutex<BTreeMap<String, Vec<DriveTreeFileEntry>>>,
+    host_fail_share_ids: Mutex<Vec<String>>,
     host_next_seq: AtomicU64,
 }
 
@@ -397,6 +401,62 @@ async fn spawn_mock_host_uds(
                                 Json(json!({ "result": { "files": files } })),
                             )
                         }
+                        "host.p115.listDirEntries" => {
+                            let cid = params["cid"].as_str().unwrap_or("0");
+                            let entries: Vec<Value> = host
+                                .host_drive_entries
+                                .lock()
+                                .await
+                                .get(cid)
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|e| {
+                                    json!({
+                                        "fid": if e.is_dir { "" } else { e.fid.as_str() },
+                                        "cid": e.cid,
+                                        "pickCode": e.pick_code,
+                                        "name": e.name,
+                                        "size": e.size,
+                                        "sha1": e.sha1,
+                                        "isDir": e.is_dir,
+                                        "updatedAt": 1_700_000_000i64
+                                    })
+                                })
+                                .collect();
+                            let total = entries.len() as u64;
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "result": { "entries": entries, "total": total } })),
+                            )
+                        }
+                        "host.p115.listDirRecursive" => {
+                            let cid = params["cid"].as_str().unwrap_or("");
+                            let files: Vec<Value> = host
+                                .host_drive_trees
+                                .lock()
+                                .await
+                                .get(cid)
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|f| {
+                                    json!({
+                                        "fileId": f.file_id,
+                                        "parentCid": f.parent_cid,
+                                        "pickCode": f.pick_code,
+                                        "name": f.name,
+                                        "relDir": f.rel_dir,
+                                        "size": f.size,
+                                        "sha1": f.sha1
+                                    })
+                                })
+                                .collect();
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "result": { "files": files, "truncated": false } })),
+                            )
+                        }
                         "host.p115.shareSend" => {
                             let acc = params
                                 .get("accountName")
@@ -411,6 +471,18 @@ async fn spawn_mock_host_uds(
                                 })
                                 .unwrap_or_default();
                             let duration = params.get("shareDurationDays").and_then(Value::as_i64);
+                            let fail_ids = host.host_fail_share_ids.lock().await.clone();
+                            if file_ids.iter().any(|id| fail_ids.contains(id)) {
+                                return (
+                                    StatusCode::BAD_GATEWAY,
+                                    Json(json!({
+                                        "error": {
+                                            "code": "P115_UPSTREAM_ERROR",
+                                            "message": "simulated shareSend failure"
+                                        }
+                                    })),
+                                );
+                            }
                             host.host_share_send_calls
                                 .lock()
                                 .await
@@ -419,6 +491,7 @@ async fn spawn_mock_host_uds(
                             let new_code = format!("swself{seq:04}");
                             let new_rc = "s9k2".to_owned();
                             let temp_snapshot = host.host_temp_dir.lock().await.clone();
+                            let trees_snapshot = host.host_drive_trees.lock().await.clone();
                             let mut share_entries = Vec::new();
                             for (i, tfid) in file_ids.iter().enumerate() {
                                 if let Some(entry) = temp_snapshot.iter().find(|e| e.fid == *tfid) {
@@ -430,6 +503,32 @@ async fn spawn_mock_host_uds(
                                         size: entry.size,
                                         sha1: entry.sha1.clone(),
                                     });
+                                } else if let Some(tree_files) = trees_snapshot.get(tfid) {
+                                    for (j, f) in tree_files.iter().enumerate() {
+                                        share_entries.push(ShareFileEntry {
+                                            file_id: format!("self-dirfid-{seq}-{j}"),
+                                            name: f.name.clone(),
+                                            rel_dir: f.rel_dir.clone(),
+                                            rel_path: f.rel_path.clone(),
+                                            size: f.size,
+                                            sha1: f.sha1.clone(),
+                                        });
+                                    }
+                                } else {
+                                    for tree_files in trees_snapshot.values() {
+                                        if let Some(f) =
+                                            tree_files.iter().find(|f| f.file_id == *tfid)
+                                        {
+                                            share_entries.push(ShareFileEntry {
+                                                file_id: format!("self-filefid-{seq}-{i}"),
+                                                name: f.name.clone(),
+                                                rel_dir: f.rel_dir.clone(),
+                                                rel_path: f.rel_path.clone(),
+                                                size: f.size,
+                                                sha1: f.sha1.clone(),
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             host.host_self_shares
@@ -675,6 +774,35 @@ impl P115Backend for MockP115Backend {
         _limit: usize,
     ) -> P115Future<'a, Vec<DriveFileEntry>> {
         Box::pin(async move { Ok(self.temp_dir.lock().await.clone()) })
+    }
+
+    fn list_dir_entries<'a>(
+        &'a self,
+        _cookie: &'a str,
+        _cid: &'a str,
+        _offset: usize,
+        _limit: usize,
+    ) -> P115Future<'a, DriveDirPage> {
+        Box::pin(async move {
+            let entries = self.temp_dir.lock().await.clone();
+            let total = entries.len() as u64;
+            Ok(DriveDirPage { entries, total })
+        })
+    }
+
+    fn list_dir_recursive<'a>(
+        &'a self,
+        _cookie: &'a str,
+        _cid: &'a str,
+        _max_depth: usize,
+        _max_files: usize,
+    ) -> P115Future<'a, DriveTreeResult> {
+        Box::pin(async move {
+            Ok(DriveTreeResult {
+                files: Vec::new(),
+                truncated: false,
+            })
+        })
     }
 
     fn download_url_with_ua<'a>(
@@ -1519,6 +1647,383 @@ async fn adr060_host_naming_host_p115_proxy_and_self_rehosting_work_without_plug
         host_state.host_download_calls.lock().await[0].0.as_deref(),
         Some("primary")
     );
+
+    let _ = client
+        .post("http://localhost/v1/lifecycle/shutdown")
+        .send()
+        .await;
+    plugin_task
+        .await
+        .expect("join plugin")
+        .expect("serve uds ok");
+    host_task.abort();
+}
+
+#[tokio::test]
+async fn drive_folder_batch_wash_verifies_share_before_deleting_and_resolves_playback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host_sock = dir.path().join("host-rpc.sock");
+    let plugin_sock = dir.path().join("p115-void.sock");
+    let state_dir = dir.path().join("state");
+
+    let host_state = Arc::new(MockHostState {
+        hexgate_enabled: true,
+        ..Default::default()
+    });
+    // Populate cloud drive root with 3 media folders + the temp dir + 1 loose file.
+    {
+        let mut dirs = host_state.host_drive_entries.lock().await;
+        dirs.insert(
+            "0".to_owned(),
+            vec![
+                DriveFileEntry {
+                    fid: "loose-1".to_owned(),
+                    cid: "0".to_owned(),
+                    name: "readme.txt".to_owned(),
+                    size: 128,
+                    pick_code: "pc-loose".to_owned(),
+                    sha1: "SHA_LOOSE".to_owned(),
+                    is_dir: false,
+                },
+                DriveFileEntry {
+                    fid: String::new(),
+                    cid: "88001".to_owned(),
+                    name: "Three.Body.2023".to_owned(),
+                    size: 0,
+                    pick_code: String::new(),
+                    sha1: String::new(),
+                    is_dir: true,
+                },
+                DriveFileEntry {
+                    fid: String::new(),
+                    cid: "88002".to_owned(),
+                    name: "Partial.Series.2024".to_owned(),
+                    size: 0,
+                    pick_code: String::new(),
+                    sha1: String::new(),
+                    is_dir: true,
+                },
+                DriveFileEntry {
+                    fid: String::new(),
+                    cid: "88003".to_owned(),
+                    name: "FailShare.Show.2025".to_owned(),
+                    size: 0,
+                    pick_code: String::new(),
+                    sha1: String::new(),
+                    is_dir: true,
+                },
+            ],
+        );
+        let mut trees = host_state.host_drive_trees.lock().await;
+        trees.insert(
+            "88001".to_owned(),
+            vec![
+                DriveTreeFileEntry {
+                    file_id: "df-a1".to_owned(),
+                    parent_cid: "88001".to_owned(),
+                    pick_code: "pc-a1".to_owned(),
+                    name: "Three.Body.S01E01.2160p.DV.mkv".to_owned(),
+                    rel_dir: "Season 01".to_owned(),
+                    rel_path: "Season 01/Three.Body.S01E01.2160p.DV.mkv".to_owned(),
+                    size: 4_000_000_000,
+                    sha1: "SHA1_DRIVE_A1".to_owned(),
+                },
+                DriveTreeFileEntry {
+                    file_id: "df-a2".to_owned(),
+                    parent_cid: "88001".to_owned(),
+                    pick_code: "pc-a2".to_owned(),
+                    name: "Three.Body.S01E02.2160p.DV.mkv".to_owned(),
+                    rel_dir: "Season 01".to_owned(),
+                    rel_path: "Season 01/Three.Body.S01E02.2160p.DV.mkv".to_owned(),
+                    size: 4_100_000_000,
+                    sha1: "SHA1_DRIVE_A2".to_owned(),
+                },
+            ],
+        );
+        trees.insert(
+            "88002".to_owned(),
+            vec![
+                DriveTreeFileEntry {
+                    file_id: "df-b1".to_owned(),
+                    parent_cid: "88002".to_owned(),
+                    pick_code: "pc-b1".to_owned(),
+                    name: "Partial.Show.S01E01.1080p.mkv".to_owned(),
+                    rel_dir: String::new(),
+                    rel_path: "Partial.Show.S01E01.1080p.mkv".to_owned(),
+                    size: 2_000_000_000,
+                    sha1: "SHA1_DRIVE_B1".to_owned(),
+                },
+                DriveTreeFileEntry {
+                    file_id: "df-b2".to_owned(),
+                    parent_cid: "88002".to_owned(),
+                    pick_code: "pc-b2".to_owned(),
+                    name: "Partial.Show.S01E02.1080p.mkv".to_owned(),
+                    rel_dir: String::new(),
+                    rel_path: "Partial.Show.S01E02.1080p.mkv".to_owned(),
+                    size: 2_100_000_000,
+                    sha1: "SHA1_DRIVE_B2".to_owned(),
+                },
+            ],
+        );
+        trees.insert(
+            "88003".to_owned(),
+            vec![DriveTreeFileEntry {
+                file_id: "df-c1".to_owned(),
+                parent_cid: "88003".to_owned(),
+                pick_code: "pc-c1".to_owned(),
+                name: "FailShare.Show.S01E01.1080p.mkv".to_owned(),
+                rel_dir: String::new(),
+                rel_path: "FailShare.Show.S01E01.1080p.mkv".to_owned(),
+                size: 1_500_000_000,
+                sha1: "SHA1_DRIVE_C1".to_owned(),
+            }],
+        );
+        // Simulate shareSend failure for folder 88003 and its file df-c1.
+        let mut fail_ids = host_state.host_fail_share_ids.lock().await;
+        fail_ids.push("88003".to_owned());
+        fail_ids.push("df-c1".to_owned());
+    }
+
+    let host_task = spawn_mock_host_uds(
+        host_sock.clone(),
+        "test-host-token".to_owned(),
+        Arc::clone(&host_state),
+    )
+    .await;
+    wait_for_socket(&host_sock).await;
+
+    let host_client = HostRpcClient::new(&host_sock, "test-host-token").expect("host client");
+    let host_gateway = Arc::new(UdsHostGateway::new(Some(host_client)));
+    let mock_p115 = Arc::new(MockP115Backend::new());
+    let service = Arc::new(
+        P115VoidService::with_backend(state_dir.clone(), host_gateway, mock_p115)
+            .expect("init p115 void service"),
+    );
+
+    let uds_args = UdsCliArgs {
+        socket_path: plugin_sock.clone(),
+        state_dir: state_dir.clone(),
+        watch_stdin: false,
+        allow_standalone: true,
+        host_socket: Some(host_sock.clone()),
+    };
+    let ui_router = build_ui_router(Arc::clone(&service));
+    let rpc_service = Arc::clone(&service);
+    let plugin_task = tokio::spawn(async move {
+        serve_uds_rpc_with_ui(
+            uds_args,
+            move |req| {
+                let svc = Arc::clone(&rpc_service);
+                async move { svc.handle_rpc(req).await }
+            },
+            ui_router,
+        )
+        .await
+    });
+    wait_for_socket(&plugin_sock).await;
+
+    let client = reqwest::Client::builder()
+        .unix_socket(plugin_sock.clone())
+        .no_proxy()
+        .build()
+        .expect("uds http client");
+
+    // 1. Configure host account mode + temp dir CID 77665544.
+    let set_resp = client
+        .put("http://localhost/ui/api/settings")
+        .json(&json!({
+            "accountMode": "HOST",
+            "hostAccountName": "primary",
+            "createTempDirName": "LuxVoidTemp"
+        }))
+        .send()
+        .await
+        .expect("settings");
+    assert_eq!(set_resp.status(), StatusCode::OK);
+
+    // 2. Browse cloud root dir: directories sorted before regular files.
+    let dirs_body: Value = client
+        .get("http://localhost/ui/api/drive/dirs?cid=0")
+        .send()
+        .await
+        .expect("drive dirs")
+        .json()
+        .await
+        .expect("drive dirs json");
+    let entries = dirs_body["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0]["isDir"], true);
+    assert_eq!(entries[3]["isDir"], false);
+
+    // 3. Guardrails: preview must reject root '0' and temp_dir_cid '77665544'.
+    let bad_root = client
+        .post("http://localhost/ui/api/drive/preview")
+        .json(&json!({
+            "folders": [{ "cid": "0", "name": "root" }],
+            "libraryId": "lib-tv"
+        }))
+        .send()
+        .await
+        .expect("bad root");
+    assert_eq!(bad_root.status(), StatusCode::BAD_REQUEST);
+
+    let bad_temp = client
+        .post("http://localhost/ui/api/drive/preview")
+        .json(&json!({
+            "folders": [{ "cid": "77665544", "name": "LuxVoidTemp" }],
+            "libraryId": "lib-tv"
+        }))
+        .send()
+        .await
+        .expect("bad temp");
+    assert_eq!(bad_temp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Batch preview across 3 cloud folders (A=2 videos, B=2 videos, C=1 video).
+    let preview: Value = client
+        .post("http://localhost/ui/api/drive/preview")
+        .json(&json!({
+            "folders": [
+                { "cid": "88001", "name": "Three.Body.2023" },
+                { "cid": "88002", "name": "Partial.Series.2024" },
+                { "cid": "88003", "name": "FailShare.Show.2025" }
+            ],
+            "libraryId": "lib-tv",
+            "autoMatchMetadata": true
+        }))
+        .send()
+        .await
+        .expect("drive preview")
+        .json()
+        .await
+        .expect("drive preview json");
+    let items = preview["items"].as_array().expect("preview items");
+    assert_eq!(items.len(), 5);
+    assert_eq!(preview["folderVideoCounts"]["88001"], 2);
+    assert_eq!(preview["folderVideoCounts"]["88002"], 2);
+    assert_eq!(preview["folderVideoCounts"]["88003"], 1);
+
+    // Select: BOTH videos of 88001, ONLY 1 of 2 videos of 88002 (partial!), and the 1 video of 88003 (will fail shareSend).
+    let commit_items: Vec<Value> = items
+        .iter()
+        .filter(|i| i["fileId"].as_str() != Some("df-b2"))
+        .map(|i| {
+            json!({
+                "shareCode": i["shareCode"],
+                "receiveCode": i["receiveCode"],
+                "shareTitle": i["shareTitle"],
+                "fileId": i["fileId"],
+                "fileName": i["fileName"],
+                "relPath": i["relPath"],
+                "size": i["size"],
+                "sha1": i["sha1"],
+                "mediaKind": i["mediaKind"],
+                "title": i["title"],
+                "originalTitle": i["originalTitle"],
+                "year": i["year"],
+                "tmdbId": i["tmdbId"],
+                "season": i["season"],
+                "episode": i["episode"],
+                "resolution": i["resolution"],
+                "edition": i["edition"],
+                "relativePath": i["relativePath"],
+                "overwrite": false
+            })
+        })
+        .collect();
+    assert_eq!(commit_items.len(), 4);
+
+    // 5. Batch wash commit with DELETE_FOLDER policy.
+    let wash_resp = client
+        .post("http://localhost/ui/api/drive/wash-commit")
+        .json(&json!({
+            "libraryId": "lib-tv",
+            "libraryName": "剧集虚空库",
+            "deleteMode": "DELETE_FOLDER",
+            "folderVideoCounts": preview["folderVideoCounts"],
+            "truncatedFolderCids": preview["truncatedFolderCids"],
+            "triggerScan": true,
+            "items": commit_items
+        }))
+        .send()
+        .await
+        .expect("wash commit");
+    assert_eq!(wash_resp.status(), StatusCode::OK);
+    let wash: Value = wash_resp.json().await.expect("wash json");
+
+    // Folder A (2) + Folder B (1) = 3 created; Folder C (1) failed shareSend.
+    assert_eq!(wash["createdCount"], 3);
+    assert_eq!(wash["washedFolderCount"], 2);
+    assert_eq!(wash["deletedFolderCount"], 1);
+    assert_eq!(wash["deletedFileCount"], 1);
+    assert_eq!(wash["failed"].as_array().expect("failed").len(), 1);
+
+    let folders_out = wash["folders"].as_array().expect("folders");
+    assert_eq!(folders_out.len(), 3);
+    // Folder A: whole folder deleted.
+    assert_eq!(folders_out[0]["folderCid"], "88001");
+    assert_eq!(folders_out[0]["deletedKind"], "FOLDER");
+    assert!(
+        folders_out[0]["shareCode"]
+            .as_str()
+            .unwrap()
+            .starts_with("swself")
+    );
+    // Folder B: partial selection -> safely downgraded to deleting ONLY df-b1, preserving folder 88002!
+    assert_eq!(folders_out[1]["folderCid"], "88002");
+    assert_eq!(folders_out[1]["deletedKind"], "FILES");
+    // Folder C: shareSend failed -> ZERO deletion!
+    assert_eq!(folders_out[2]["folderCid"], "88003");
+    assert_eq!(folders_out[2]["deletedKind"], "NONE");
+    assert_eq!(folders_out[2]["deletedSource"], false);
+
+    // Verify exact deleteFiles calls made to host 115 proxy.
+    {
+        let deletes = host_state.host_delete_calls.lock().await;
+        assert_eq!(deletes.len(), 2);
+        assert_eq!(deletes[0], vec!["88001".to_owned()]);
+        assert_eq!(deletes[1], vec!["df-b1".to_owned()]);
+    }
+
+    // Verify Void Ledger records self-hosted batches with originShareCode="drive:<cid>".
+    let ledger: Value = client
+        .get("http://localhost/ui/api/ledger")
+        .send()
+        .await
+        .expect("ledger")
+        .json()
+        .await
+        .expect("ledger json");
+    let batches = ledger["batches"].as_array().expect("batches");
+    assert_eq!(batches.len(), 2);
+    assert!(batches.iter().all(|b| b["selfHosted"] == true));
+    assert!(
+        batches
+            .iter()
+            .any(|b| b["originShareCode"] == "drive:88001")
+    );
+    assert!(
+        batches
+            .iter()
+            .any(|b| b["originShareCode"] == "drive:88002")
+    );
+
+    // 6. Playback resolves a washed STRM from Folder A's new self-hosted share!
+    let rec_id = wash["recordIds"][0].as_str().expect("first record id");
+    let resolve: Value = client
+        .post("http://localhost/v1/rpc/strm.resolve")
+        .json(&json!({
+            "target": format!("lux-plugin://org.lux.p115-void/v1/{rec_id}"),
+            "userAgent": "Infuse/8.0"
+        }))
+        .send()
+        .await
+        .expect("resolve")
+        .json()
+        .await
+        .expect("resolve json");
+    assert_eq!(resolve["result"]["status"], "RESOLVED");
+    let resolved_url = resolve["result"]["url"].as_str().unwrap_or("");
+    assert!(resolved_url.starts_with("https://cdn.host.invalid/stream/host-pc-self-dirfid-"));
 
     let _ = client
         .post("http://localhost/v1/lifecycle/shutdown")

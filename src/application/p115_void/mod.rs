@@ -50,9 +50,10 @@ use self::{
 
 pub const PLUGIN_ID: &str = "org.lux.p115-void";
 pub const PLUGIN_NAME: &str = "115 虚空库工作台";
-pub const PLUGIN_VERSION: &str = "0.2.1";
+pub const PLUGIN_VERSION: &str = "0.3.0";
 pub const PLUGIN_API_VERSION: u32 = 3;
 const MAX_SCAN_PATHS_PER_CALL: usize = 500;
+const MAX_DRIVE_WASH_FOLDERS_PER_BATCH: usize = 50;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -122,6 +123,109 @@ pub struct SharePreviewResponse {
     pub groups: Vec<PreviewGroupDto>,
     pub items: Vec<PreviewItemDto>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub folder_video_counts: HashMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_folder_cids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_account_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveBrowseResponse {
+    pub cid: String,
+    pub entries: Vec<DriveFileEntry>,
+    pub total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveFolderTarget {
+    pub cid: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrivePreviewRequest {
+    pub folders: Vec<DriveFolderTarget>,
+    pub library_id: String,
+    #[serde(default)]
+    pub account_name: Option<String>,
+    #[serde(default)]
+    pub max_depth: usize,
+    #[serde(default = "default_true")]
+    pub auto_match_metadata: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DriveDeleteMode {
+    #[default]
+    DeleteFolder,
+    DeleteFilesOnly,
+    KeepSource,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveWashCommitRequest {
+    pub library_id: String,
+    #[serde(default)]
+    pub library_name: String,
+    #[serde(default)]
+    pub account_name: Option<String>,
+    pub items: Vec<CommitItemInput>,
+    #[serde(default = "default_true")]
+    pub trigger_scan: bool,
+    #[serde(default)]
+    pub delete_mode: DriveDeleteMode,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub folder_video_counts: HashMap<String, usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub truncated_folder_cids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveWashFolderOutcome {
+    pub folder_cid: String,
+    pub folder_name: String,
+    pub share_code: Option<String>,
+    pub receive_code: Option<String>,
+    pub created_count: usize,
+    pub updated_count: usize,
+    pub failed_count: usize,
+    pub deleted_source: bool,
+    pub deleted_kind: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveWashCommitResponse {
+    pub created_count: usize,
+    pub updated_count: usize,
+    pub washed_folder_count: usize,
+    pub deleted_folder_count: usize,
+    pub deleted_file_count: usize,
+    pub folders: Vec<DriveWashFolderOutcome>,
+    pub failed: Vec<CommitFailure>,
+    pub warnings: Vec<String>,
+    pub scan_job_ids: Vec<String>,
+    pub record_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -482,6 +586,1034 @@ impl P115VoidService {
         }
     }
 
+    async fn resolve_drive_account_target(
+        &self,
+        settings: &VoidPluginSettings,
+        explicit_account_name: Option<&str>,
+    ) -> Result<P115AccountTarget, String> {
+        let explicit = explicit_account_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if settings.account_mode == AccountMode::Host
+            && let Some(name) = explicit
+        {
+            let (_, available, err) = self.host_accounts_info().await;
+            if available {
+                return Ok(P115AccountTarget::HostAccount(Some(name.to_owned())));
+            }
+            if let Some(err_msg) = err {
+                return Err(format!("读取宿主 115 账号池失败: {err_msg}"));
+            }
+        }
+        self.resolve_account_target(settings, false).await
+    }
+
+    pub async fn browse_drive_dirs(
+        &self,
+        cid: &str,
+        account_name: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<DriveBrowseResponse, String> {
+        let trimmed = cid.trim();
+        let eff_cid = if trimmed.is_empty() { "0" } else { trimmed };
+        if eff_cid.len() > 32 || !eff_cid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("目录 CID 格式无效: {eff_cid}"));
+        }
+        let settings = self.store.settings().await;
+        let target = self
+            .resolve_drive_account_target(&settings, account_name)
+            .await?;
+        let mut page = self
+            .executor
+            .list_dir_entries(&target, eff_cid, offset, limit.clamp(1, 500))
+            .await
+            .map_err(|err| format!("读取 115 网盘目录 {eff_cid} 失败: {err}"))?;
+        // Show folders before files while preserving upstream order within each group.
+        page.entries.sort_by_key(|e| !e.is_dir);
+        let resolved_account = match target {
+            P115AccountTarget::HostAccount(name) => name,
+            P115AccountTarget::PluginCookie(_) => None,
+        };
+        Ok(DriveBrowseResponse {
+            cid: eff_cid.to_owned(),
+            entries: page.entries,
+            total: page.total,
+            account_name: resolved_account,
+        })
+    }
+
+    /// Batch dry-run preview for user's own 115 cloud folders: scans selected non-root folders
+    /// recursively, parses media files, optionally auto-matches metadata, renders target STRM
+    /// paths, and detects conflicts without creating shares or deleting anything.
+    pub async fn preview_drive_folders(
+        &self,
+        req: DrivePreviewRequest,
+    ) -> Result<SharePreviewResponse, String> {
+        if req.folders.is_empty() {
+            return Err("请至少选择 1 个要洗链的 115 网盘文件夹".to_owned());
+        }
+        let settings = self.store.settings().await;
+        let temp_cid = settings.temp_dir_cid.trim();
+        let mut seen_cids: HashSet<String> = HashSet::new();
+        let mut targets: Vec<(String, String)> = Vec::new();
+
+        for folder in req.folders {
+            let cid = folder.cid.trim().to_owned();
+            if cid.is_empty() {
+                continue;
+            }
+            if cid == "0" {
+                return Err("出于安全护栏，禁止洗链或删除 115 根目录 0".to_owned());
+            }
+            if !is_valid_non_root_p115_cid(&cid) {
+                return Err(format!("文件夹 CID 格式无效: {cid}（仅支持纯数字 CID）"));
+            }
+            if !temp_cid.is_empty() && cid == temp_cid {
+                return Err(format!(
+                    "出于安全护栏，禁止将虚空库隔离临时目录（CID {temp_cid}）作为洗链源目录"
+                ));
+            }
+            if seen_cids.insert(cid.clone()) {
+                let name = folder
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("115目录_{cid}"));
+                targets.push((cid, name));
+            }
+        }
+
+        if targets.is_empty() {
+            return Err("请至少提供 1 个有效的非根文件夹 CID".to_owned());
+        }
+        if targets.len() > MAX_DRIVE_WASH_FOLDERS_PER_BATCH {
+            return Err(format!(
+                "单次最多批量预览 {MAX_DRIVE_WASH_FOLDERS_PER_BATCH} 个文件夹，请分批操作"
+            ));
+        }
+
+        let account_target = self
+            .resolve_drive_account_target(&settings, req.account_name.as_deref())
+            .await?;
+        let source_account_name = match &account_target {
+            P115AccountTarget::HostAccount(name) => name.clone(),
+            P115AccountTarget::PluginCookie(_) => None,
+        };
+        let (effective_templates, _, _) = self.effective_templates().await;
+
+        let libraries = self.host.list_libraries().await?;
+        let library = libraries
+            .into_iter()
+            .find(|l| l.id == req.library_id)
+            .ok_or_else(|| format!("未找到目标媒体库: {}", req.library_id))?;
+
+        let ledger = self.store.ledger_snapshot().await;
+        let existing_paths: HashMap<String, String> = ledger
+            .records
+            .values()
+            .filter(|r| r.library_id == library.id)
+            .map(|r| (r.relative_path.clone(), r.record_id.clone()))
+            .collect();
+
+        let mut warnings = Vec::new();
+        let mut items = Vec::new();
+        let mut group_order: Vec<String> = Vec::new();
+        let mut group_meta: HashMap<String, PreviewGroupDto> = HashMap::new();
+        let mut group_items_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut folder_video_counts: HashMap<String, usize> = HashMap::new();
+        let mut truncated_folder_cids: Vec<String> = Vec::new();
+
+        for (cid, folder_name) in targets {
+            let tree = match self
+                .executor
+                .list_dir_recursive(&account_target, &cid, req.max_depth, 2000)
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    warnings.push(format!(
+                        "文件夹「{folder_name}」(CID {cid}) 扫描失败: {err}"
+                    ));
+                    continue;
+                }
+            };
+            if tree.truncated {
+                truncated_folder_cids.push(cid.clone());
+                warnings.push(format!(
+                    "文件夹「{folder_name}」(CID {cid}) 文件或子目录超过安全扫描上限，已截断；为防误删，洗链提交时将自动保留原文件夹外壳"
+                ));
+            }
+            let drive_code = format!("drive:{cid}");
+            let mut video_count = 0usize;
+            for file in tree.files {
+                let parsed = parse_share_media_file(
+                    &file.name,
+                    &file.rel_dir,
+                    &folder_name,
+                    file.size,
+                    &library.library_type,
+                    &effective_templates.video_extensions,
+                    effective_templates.min_size_mb,
+                );
+                let group_media_kind = match parsed.media_kind {
+                    MediaKind::Special => MediaKind::Series,
+                    other => other,
+                };
+                let group_key = format!(
+                    "{drive_code}::{}::{}",
+                    parsed.title.to_ascii_lowercase(),
+                    parsed.year.map(|y| y.to_string()).unwrap_or_default()
+                );
+
+                let idx = items.len();
+                let temp_id = format!("tmp_{idx}");
+                let skipped = parsed.skip_reason.is_some();
+                if !skipped {
+                    video_count += 1;
+                }
+
+                items.push(PreviewItemDto {
+                    temp_id,
+                    group_key: group_key.clone(),
+                    share_code: drive_code.clone(),
+                    receive_code: String::new(),
+                    share_title: folder_name.clone(),
+                    file_id: file.file_id,
+                    file_name: file.name,
+                    rel_dir: file.rel_dir,
+                    rel_path: file.rel_path,
+                    size: file.size,
+                    sha1: file.sha1,
+                    media_kind: parsed.media_kind,
+                    title: parsed.title.clone(),
+                    original_title: None,
+                    year: parsed.year,
+                    tmdb_id: None,
+                    season: parsed.season,
+                    episode: parsed.episode,
+                    resolution: parsed.resolution,
+                    edition: parsed.edition,
+                    raw_stem: parsed.raw_stem,
+                    use_fallback: false,
+                    relative_path: String::new(),
+                    status: if skipped {
+                        PreviewStatus::Skipped
+                    } else {
+                        PreviewStatus::NeedsConfirm
+                    },
+                    selected: !skipped,
+                    overwrite: false,
+                    reason: parsed.skip_reason,
+                    conflict_record_id: None,
+                });
+
+                if !skipped {
+                    if !group_meta.contains_key(&group_key) {
+                        group_order.push(group_key.clone());
+                        group_meta.insert(
+                            group_key.clone(),
+                            PreviewGroupDto {
+                                group_key: group_key.clone(),
+                                share_code: drive_code.clone(),
+                                receive_code: String::new(),
+                                share_title: folder_name.clone(),
+                                media_kind: group_media_kind,
+                                title: parsed.title,
+                                original_title: None,
+                                year: parsed.year,
+                                tmdb_id: None,
+                                poster_url: None,
+                                item_count: 0,
+                                matched_provider: None,
+                            },
+                        );
+                    }
+                    if let Some(g) = group_meta.get_mut(&group_key) {
+                        g.item_count += 1;
+                    }
+                    group_items_indices.entry(group_key).or_default().push(idx);
+                }
+            }
+            folder_video_counts.insert(cid, video_count);
+            if video_count == 0 {
+                warnings.push(format!(
+                    "文件夹「{folder_name}」未发现符合大小/扩展名条件的视频文件"
+                ));
+            }
+        }
+
+        self.finalize_preview_items(
+            &effective_templates,
+            &existing_paths,
+            req.auto_match_metadata,
+            20,
+            &group_order,
+            &mut group_meta,
+            &group_items_indices,
+            &mut items,
+        )
+        .await;
+
+        let groups = group_order
+            .into_iter()
+            .filter_map(|k| group_meta.remove(&k))
+            .collect();
+
+        Ok(SharePreviewResponse {
+            library_id: library.id,
+            library_name: library.name,
+            library_type: library.library_type,
+            groups,
+            items,
+            warnings,
+            folder_video_counts,
+            truncated_folder_cids,
+            source_account_name,
+        })
+    }
+
+    /// Batch wash user's own 115 cloud folders into long-lived self-hosted share links, verify
+    /// each share recursively before writing `.strm` files and Void Ledger records, and ONLY THEN
+    /// delete the cloud source according to `delete_mode` safety guardrails.
+    pub async fn wash_commit_drive_folders(
+        &self,
+        req: DriveWashCommitRequest,
+    ) -> Result<DriveWashCommitResponse, String> {
+        if req.items.is_empty() {
+            return Err("提交列表为空，请至少勾选 1 个视频条目".to_owned());
+        }
+        let settings = self.store.settings().await;
+        let temp_cid = settings.temp_dir_cid.trim().to_owned();
+        let target = self
+            .resolve_drive_account_target(&settings, req.account_name.as_deref())
+            .await?;
+        let library_name = if req.library_name.trim().is_empty() {
+            self.host
+                .list_libraries()
+                .await
+                .ok()
+                .and_then(|libs| libs.into_iter().find(|l| l.id == req.library_id))
+                .map(|l| l.name)
+                .unwrap_or_else(|| req.library_id.clone())
+        } else {
+            req.library_name.trim().to_owned()
+        };
+
+        let truncated_set: HashSet<String> = req.truncated_folder_cids.into_iter().collect();
+
+        // Preserve folder ordering while grouping items by source folder CID.
+        let mut folder_order: Vec<String> = Vec::new();
+        let mut folder_groups: HashMap<String, Vec<CommitItemInput>> = HashMap::new();
+        for item in req.items {
+            let folder_cid = item
+                .share_code
+                .strip_prefix("drive:")
+                .unwrap_or(&item.share_code)
+                .trim()
+                .to_owned();
+            if !folder_groups.contains_key(&folder_cid) {
+                folder_order.push(folder_cid.clone());
+            }
+            folder_groups.entry(folder_cid).or_default().push(item);
+        }
+
+        let now = now_unix_secs();
+        let mut created_count = 0usize;
+        let mut updated_count = 0usize;
+        let mut washed_folder_count = 0usize;
+        let mut deleted_folder_count = 0usize;
+        let mut deleted_file_count = 0usize;
+        let mut any_deleted = false;
+        let mut folders_out: Vec<DriveWashFolderOutcome> = Vec::new();
+        let mut failed: Vec<CommitFailure> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut written_paths: Vec<String> = Vec::new();
+        let mut record_ids: Vec<String> = Vec::new();
+        let chunk_size = settings.self_host_batch_size.clamp(1, 200);
+
+        for folder_cid in folder_order {
+            let Some(group_items) = folder_groups.remove(&folder_cid) else {
+                continue;
+            };
+            let folder_name = group_items
+                .first()
+                .map(|i| {
+                    if !i.share_title.trim().is_empty() {
+                        i.share_title.trim().to_owned()
+                    } else {
+                        i.title.trim().to_owned()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("115目录_{folder_cid}"));
+
+            // Hard safety guardrail: never share or delete root "0" or temp_dir_cid.
+            if !is_valid_non_root_p115_cid(&folder_cid)
+                || (!temp_cid.is_empty() && folder_cid == temp_cid)
+            {
+                let err_msg = if folder_cid == "0" {
+                    "禁止洗链或删除 115 根目录 0".to_owned()
+                } else if !temp_cid.is_empty() && folder_cid == temp_cid {
+                    format!("禁止洗链或删除虚空库隔离临时目录 (CID {temp_cid})")
+                } else {
+                    format!("源文件夹 CID 无效: {folder_cid}")
+                };
+                let failed_len = group_items.len();
+                for it in group_items {
+                    failed.push(CommitFailure {
+                        file_name: it.file_name,
+                        relative_path: it.relative_path,
+                        error: err_msg.clone(),
+                    });
+                }
+                folders_out.push(DriveWashFolderOutcome {
+                    folder_cid,
+                    folder_name,
+                    share_code: None,
+                    receive_code: None,
+                    created_count: 0,
+                    updated_count: 0,
+                    failed_count: failed_len,
+                    deleted_source: false,
+                    deleted_kind: "NONE".to_owned(),
+                    error: Some(err_msg),
+                });
+                continue;
+            }
+
+            // Pre-validate STRM paths & conflict overwrite flags BEFORE touching 115 share/delete.
+            let mut valid_items: Vec<(CommitItemInput, String, Option<VoidStrmRecord>)> =
+                Vec::new();
+            let mut folder_failed_count = 0usize;
+            for item in group_items {
+                let normalized_path = match normalize_relative_strm_path(&item.relative_path) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        folder_failed_count += 1;
+                        failed.push(CommitFailure {
+                            file_name: item.file_name,
+                            relative_path: item.relative_path,
+                            error: err,
+                        });
+                        continue;
+                    }
+                };
+                let existing = self
+                    .store
+                    .find_record_by_library_path(&req.library_id, &normalized_path)
+                    .await;
+                if existing.is_some() && !item.overwrite {
+                    folder_failed_count += 1;
+                    failed.push(CommitFailure {
+                        file_name: item.file_name,
+                        relative_path: normalized_path,
+                        error: "目标路径已存在，未启用覆盖".to_owned(),
+                    });
+                    continue;
+                }
+                valid_items.push((item, normalized_path, existing));
+            }
+
+            if valid_items.is_empty() {
+                folders_out.push(DriveWashFolderOutcome {
+                    folder_cid,
+                    folder_name,
+                    share_code: None,
+                    receive_code: None,
+                    created_count: 0,
+                    updated_count: 0,
+                    failed_count: folder_failed_count,
+                    deleted_source: false,
+                    deleted_kind: "NONE".to_owned(),
+                    error: Some(
+                        "文件夹内所有条目预校验未通过，未创建分享也未删除源文件".to_owned(),
+                    ),
+                });
+                continue;
+            }
+
+            // Step 1 + 2: Create long-lived self-hosted share AND strictly verify via
+            // `list_share_recursive` before any STRM write or source deletion.
+            let origin_tag = format!("drive:{folder_cid}");
+            let mut mapped_items: HashMap<usize, RehostedMapping> = HashMap::new();
+            let mut folder_share_code: Option<String> = None;
+            let mut folder_receive_code: Option<String> = None;
+            let mut share_err_msg: Option<String> = None;
+
+            let folder_share_attempt = self
+                .executor
+                .share_send(&target, std::slice::from_ref(&folder_cid), None, Some(-1))
+                .await;
+
+            match folder_share_attempt {
+                Ok(sent) => {
+                    match self
+                        .executor
+                        .list_share_recursive(&target, &sent.share_code, &sent.receive_code, 8)
+                        .await
+                    {
+                        Ok(browse) => {
+                            let source_items: Vec<RehostSourceItem> = valid_items
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, (it, _, _))| RehostSourceItem {
+                                    key: idx.to_string(),
+                                    share_code: origin_tag.clone(),
+                                    receive_code: String::new(),
+                                    file_id: it.file_id.clone(),
+                                    file_name: it.file_name.clone(),
+                                    size: it.size,
+                                    sha1: it.sha1.clone(),
+                                })
+                                .collect();
+                            let matched = match_chunk_share_entries(&browse.files, &source_items);
+                            for (idx, entry) in matched {
+                                mapped_items.insert(
+                                    idx,
+                                    RehostedMapping {
+                                        new_share_code: sent.share_code.clone(),
+                                        new_receive_code: sent.receive_code.clone(),
+                                        new_file_id: entry.file_id,
+                                        origin_share_code: origin_tag.clone(),
+                                    },
+                                );
+                            }
+                            folder_share_code = Some(sent.share_code);
+                            folder_receive_code = Some(sent.receive_code);
+                        }
+                        Err(err) => {
+                            share_err_msg = Some(format!(
+                                "自持分享 {} 已生成，但二次校验读取失败（已中止删除保护源文件）: {err}",
+                                sent.share_code
+                            ));
+                        }
+                    }
+                }
+                Err(folder_err) => {
+                    // Fallback: share selected file IDs directly in chunks (respecting 200 cap).
+                    let all_indices: Vec<usize> = (0..valid_items.len()).collect();
+                    let mut fallback_errors: Vec<String> = Vec::new();
+                    for idx_chunk in all_indices.chunks(chunk_size) {
+                        let fids: Vec<String> = idx_chunk
+                            .iter()
+                            .map(|&idx| valid_items[idx].0.file_id.clone())
+                            .collect();
+                        match self
+                            .executor
+                            .share_send(&target, &fids, None, Some(-1))
+                            .await
+                        {
+                            Ok(sent) => {
+                                match self
+                                    .executor
+                                    .list_share_recursive(
+                                        &target,
+                                        &sent.share_code,
+                                        &sent.receive_code,
+                                        4,
+                                    )
+                                    .await
+                                {
+                                    Ok(browse) => {
+                                        let chunk_sources: Vec<RehostSourceItem> = idx_chunk
+                                            .iter()
+                                            .map(|&idx| {
+                                                let it = &valid_items[idx].0;
+                                                RehostSourceItem {
+                                                    key: idx.to_string(),
+                                                    share_code: origin_tag.clone(),
+                                                    receive_code: String::new(),
+                                                    file_id: it.file_id.clone(),
+                                                    file_name: it.file_name.clone(),
+                                                    size: it.size,
+                                                    sha1: it.sha1.clone(),
+                                                }
+                                            })
+                                            .collect();
+                                        let matched = match_chunk_share_entries(
+                                            &browse.files,
+                                            &chunk_sources,
+                                        );
+                                        for (local_idx, entry) in matched {
+                                            let orig_idx = idx_chunk[local_idx];
+                                            mapped_items.insert(
+                                                orig_idx,
+                                                RehostedMapping {
+                                                    new_share_code: sent.share_code.clone(),
+                                                    new_receive_code: sent.receive_code.clone(),
+                                                    new_file_id: entry.file_id,
+                                                    origin_share_code: origin_tag.clone(),
+                                                },
+                                            );
+                                        }
+                                        if folder_share_code.is_none() {
+                                            folder_share_code = Some(sent.share_code);
+                                            folder_receive_code = Some(sent.receive_code);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        fallback_errors.push(format!(
+                                            "分批分享 {} 二次校验失败: {err}",
+                                            sent.share_code
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                fallback_errors.push(format!("按文件创建分享失败: {err}"));
+                            }
+                        }
+                    }
+                    if mapped_items.is_empty() {
+                        share_err_msg = Some(format!(
+                            "文件夹分享失败 ({folder_err})，按文件回退分享也失败（未删除任何源文件）: {}",
+                            fallback_errors.join("; ")
+                        ));
+                    } else if !fallback_errors.is_empty() {
+                        warnings.push(format!(
+                            "文件夹「{folder_name}」回退按文件分批分享时存在部分失败: {}",
+                            fallback_errors.join("; ")
+                        ));
+                    }
+                }
+            }
+
+            if let Some(err_msg) = share_err_msg {
+                for (it, path, _) in valid_items {
+                    folder_failed_count += 1;
+                    failed.push(CommitFailure {
+                        file_name: it.file_name,
+                        relative_path: path,
+                        error: err_msg.clone(),
+                    });
+                }
+                folders_out.push(DriveWashFolderOutcome {
+                    folder_cid,
+                    folder_name,
+                    share_code: folder_share_code,
+                    receive_code: folder_receive_code,
+                    created_count: 0,
+                    updated_count: 0,
+                    failed_count: folder_failed_count,
+                    deleted_source: false,
+                    deleted_kind: "NONE".to_owned(),
+                    error: Some(err_msg),
+                });
+                continue;
+            }
+
+            // Step 3: Write `.strm` files and persist Void Ledger batches/records.
+            let mut folder_created = 0usize;
+            let mut folder_updated = 0usize;
+            let mut committed_source_file_ids: Vec<String> = Vec::new();
+            let mut share_batch_ids: HashMap<(String, String), String> = HashMap::new();
+
+            for (idx, (item, normalized_path, existing)) in valid_items.into_iter().enumerate() {
+                let Some(mapped) = mapped_items.remove(&idx) else {
+                    folder_failed_count += 1;
+                    failed.push(CommitFailure {
+                        file_name: item.file_name,
+                        relative_path: normalized_path,
+                        error:
+                            "自持分享已创建，但二次校验中未匹配到该视频文件（已保护源文件未删除）"
+                                .to_owned(),
+                    });
+                    continue;
+                };
+
+                let record_id = existing
+                    .as_ref()
+                    .map(|r| r.record_id.clone())
+                    .unwrap_or_else(|| generate_record_id("v115"));
+                let content = build_strm_target(&record_id);
+
+                let upsert_res = self
+                    .host
+                    .upsert_strm(HostStrmUpsertRequest {
+                        library_id: req.library_id.clone(),
+                        relative_path: normalized_path.clone(),
+                        content,
+                        overwrite: item.overwrite || existing.is_some(),
+                    })
+                    .await;
+                match upsert_res {
+                    Ok(res) => {
+                        let batch_key = (
+                            mapped.new_share_code.clone(),
+                            mapped.new_receive_code.clone(),
+                        );
+                        let batch_id = share_batch_ids
+                            .entry(batch_key)
+                            .or_insert_with(|| generate_record_id("batch"))
+                            .clone();
+                        let source_file_id = item.file_id.clone();
+                        let rec = VoidStrmRecord {
+                            record_id: record_id.clone(),
+                            batch_id: batch_id.clone(),
+                            share_code: mapped.new_share_code.clone(),
+                            receive_code: mapped.new_receive_code.clone(),
+                            file_id: mapped.new_file_id,
+                            file_name: item.file_name,
+                            rel_path: item.rel_path,
+                            size: item.size,
+                            sha1: item.sha1,
+                            library_id: req.library_id.clone(),
+                            library_name: library_name.clone(),
+                            relative_path: normalized_path.clone(),
+                            media_kind: item.media_kind,
+                            title: item.title,
+                            original_title: item.original_title,
+                            year: item.year,
+                            tmdb_id: item.tmdb_id,
+                            season: item.season,
+                            episode: item.episode,
+                            resolution: item.resolution,
+                            edition: item.edition,
+                            status: RecordStatus::Active,
+                            created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+                            updated_at: now,
+                            last_played_at: existing.as_ref().and_then(|r| r.last_played_at),
+                            self_hosted: true,
+                            origin_share_code: Some(origin_tag.clone()),
+                        };
+
+                        if let Err(err) = self
+                            .store
+                            .mutate_ledger(|ledger| {
+                                ledger
+                                    .batches
+                                    .entry(batch_id.clone())
+                                    .and_modify(|b| {
+                                        b.updated_at = now;
+                                        b.status = RecordStatus::Active;
+                                        b.self_hosted = true;
+                                        if b.origin_share_code.is_none() {
+                                            b.origin_share_code = Some(origin_tag.clone());
+                                        }
+                                    })
+                                    .or_insert_with(|| ShareBatchRecord {
+                                        batch_id: batch_id.clone(),
+                                        share_code: mapped.new_share_code,
+                                        receive_code: mapped.new_receive_code,
+                                        share_title: folder_name.clone(),
+                                        library_id: req.library_id.clone(),
+                                        library_name: library_name.clone(),
+                                        status: RecordStatus::Active,
+                                        created_at: now,
+                                        updated_at: now,
+                                        last_checked_at: Some(now),
+                                        self_hosted: true,
+                                        origin_share_code: Some(origin_tag.clone()),
+                                    });
+                                ledger.records.insert(record_id.clone(), rec);
+                            })
+                            .await
+                        {
+                            folder_failed_count += 1;
+                            failed.push(CommitFailure {
+                                file_name: normalized_path.clone(),
+                                relative_path: normalized_path,
+                                error: format!("写入虚空账本失败（已保护源文件未删除）: {err}"),
+                            });
+                            continue;
+                        }
+
+                        if res.created && existing.is_none() {
+                            folder_created += 1;
+                            created_count += 1;
+                        } else {
+                            folder_updated += 1;
+                            updated_count += 1;
+                        }
+                        if !source_file_id.is_empty() {
+                            committed_source_file_ids.push(source_file_id);
+                        }
+                        written_paths.push(normalized_path);
+                        record_ids.push(record_id);
+                    }
+                    Err(err) => {
+                        folder_failed_count += 1;
+                        failed.push(CommitFailure {
+                            file_name: item.file_name,
+                            relative_path: normalized_path,
+                            error: err,
+                        });
+                    }
+                }
+            }
+
+            let folder_committed = folder_created + folder_updated;
+            if folder_committed > 0 {
+                washed_folder_count += 1;
+            }
+
+            // Step 4: ONLY AFTER share + verify + STRM + ledger succeeded, execute deletion policy.
+            let expected_total = req
+                .folder_video_counts
+                .get(&folder_cid)
+                .copied()
+                .unwrap_or(0);
+            let is_truncated = truncated_set.contains(&folder_cid);
+            let mut deleted_source = false;
+            let mut deleted_kind = "NONE".to_owned();
+
+            if folder_committed > 0 {
+                match req.delete_mode {
+                    DriveDeleteMode::KeepSource => {}
+                    DriveDeleteMode::DeleteFolder => {
+                        let whole_folder_safe = folder_failed_count == 0
+                            && !is_truncated
+                            && expected_total > 0
+                            && folder_committed >= expected_total;
+                        if whole_folder_safe {
+                            match self
+                                .executor
+                                .delete_files(&target, std::slice::from_ref(&folder_cid))
+                                .await
+                            {
+                                Ok(()) => {
+                                    deleted_source = true;
+                                    deleted_kind = "FOLDER".to_owned();
+                                    deleted_folder_count += 1;
+                                    any_deleted = true;
+                                }
+                                Err(err) => {
+                                    warnings.push(format!(
+                                        "文件夹「{folder_name}」(CID {folder_cid}) 已洗链入库，但删除原文件夹失败: {err}"
+                                    ));
+                                }
+                            }
+                        } else if !committed_source_file_ids.is_empty() {
+                            let reason = if is_truncated {
+                                "原目录扫描曾触发上限截断"
+                            } else if folder_failed_count > 0 {
+                                "目录内存在未成功入库的条目"
+                            } else {
+                                "仅勾选了该目录内的部分视频"
+                            };
+                            warnings.push(format!(
+                                "文件夹「{folder_name}」因{reason}，已自动降级为仅删除已确认入库的 {} 个源视频文件并保留原文件夹",
+                                committed_source_file_ids.len()
+                            ));
+                            match self
+                                .executor
+                                .delete_files(&target, &committed_source_file_ids)
+                                .await
+                            {
+                                Ok(()) => {
+                                    deleted_source = true;
+                                    deleted_kind = "FILES".to_owned();
+                                    deleted_file_count += committed_source_file_ids.len();
+                                    any_deleted = true;
+                                }
+                                Err(err) => {
+                                    warnings.push(format!(
+                                        "文件夹「{folder_name}」已洗链入库，但删除源视频文件失败: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    DriveDeleteMode::DeleteFilesOnly => {
+                        if !committed_source_file_ids.is_empty() {
+                            match self
+                                .executor
+                                .delete_files(&target, &committed_source_file_ids)
+                                .await
+                            {
+                                Ok(()) => {
+                                    deleted_source = true;
+                                    deleted_kind = "FILES".to_owned();
+                                    deleted_file_count += committed_source_file_ids.len();
+                                    any_deleted = true;
+                                }
+                                Err(err) => {
+                                    warnings.push(format!(
+                                        "文件夹「{folder_name}」已洗链入库，但删除源视频文件失败: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            folders_out.push(DriveWashFolderOutcome {
+                folder_cid,
+                folder_name,
+                share_code: folder_share_code,
+                receive_code: folder_receive_code,
+                created_count: folder_created,
+                updated_count: folder_updated,
+                failed_count: folder_failed_count,
+                deleted_source,
+                deleted_kind,
+                error: None,
+            });
+        }
+
+        if any_deleted && settings.clean_recycle_bin {
+            if let Err(err) = self
+                .executor
+                .clean_recycle_bin(&target, &settings.recycle_password)
+                .await
+            {
+                warnings.push(format!("洗链删除后自动清理 115 回收站失败: {err}"));
+            }
+        }
+
+        let mut scan_job_ids = Vec::new();
+        if req.trigger_scan && !written_paths.is_empty() {
+            for chunk in written_paths.chunks(MAX_SCAN_PATHS_PER_CALL) {
+                if let Ok(scan) = self
+                    .host
+                    .trigger_scan(HostStrmTriggerScanRequest {
+                        library_id: req.library_id.clone(),
+                        paths: chunk.to_vec(),
+                        deleted_paths: Vec::new(),
+                    })
+                    .await
+                    && let Some(job_id) = scan.job_id
+                {
+                    scan_job_ids.push(job_id);
+                }
+            }
+        }
+
+        Ok(DriveWashCommitResponse {
+            created_count,
+            updated_count,
+            washed_folder_count,
+            deleted_folder_count,
+            deleted_file_count,
+            folders: folders_out,
+            failed,
+            warnings,
+            scan_job_ids,
+            record_ids,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_preview_items(
+        &self,
+        effective_templates: &NamingTemplates,
+        existing_paths: &HashMap<String, String>,
+        auto_match_metadata: bool,
+        max_auto_match_groups: usize,
+        group_order: &[String],
+        group_meta: &mut HashMap<String, PreviewGroupDto>,
+        group_items_indices: &HashMap<String, Vec<usize>>,
+        items: &mut [PreviewItemDto],
+    ) {
+        if auto_match_metadata {
+            for key in group_order.iter().take(max_auto_match_groups) {
+                let Some(group) = group_meta.get(key).cloned() else {
+                    continue;
+                };
+                if group.title.trim().is_empty() {
+                    continue;
+                }
+                let item_type = match group.media_kind {
+                    MediaKind::Movie => "MOVIE",
+                    MediaKind::Series | MediaKind::Special => "SERIES",
+                };
+                let search_res = self
+                    .host
+                    .search_metadata(HostMetadataSearchRequest {
+                        query: group.title.clone(),
+                        item_type: item_type.to_owned(),
+                        year: group.year,
+                        language: Some(effective_templates.language.clone()),
+                        limit: Some(5),
+                    })
+                    .await;
+                if let Ok(resp) = search_res
+                    && let Some(best) =
+                        pick_best_metadata_match(&group.title, group.year, &resp.items)
+                {
+                    let tmdb_id = (!best.provider_id.trim().is_empty())
+                        .then(|| best.provider_id.trim().to_owned());
+                    if let Some(g) = group_meta.get_mut(key) {
+                        g.title = best.title.clone();
+                        g.original_title = best.original_title.clone();
+                        g.year = best.year.or(g.year);
+                        g.tmdb_id = tmdb_id.clone();
+                        g.poster_url = best.poster_url.clone();
+                        g.matched_provider =
+                            (!resp.provider_key.is_empty()).then(|| resp.provider_key.clone());
+                    }
+                    if let Some(indices) = group_items_indices.get(key) {
+                        for &idx in indices {
+                            if let Some(item) = items.get_mut(idx) {
+                                item.title = best.title.clone();
+                                item.original_title = best.original_title.clone();
+                                item.year = best.year.or(item.year);
+                                item.tmdb_id = tmdb_id.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut batch_seen_paths: HashSet<String> = HashSet::new();
+        for item in items.iter_mut() {
+            if item.status == PreviewStatus::Skipped {
+                continue;
+            }
+            let ctx = TemplateContext {
+                media_kind: Some(item.media_kind),
+                title: item.title.clone(),
+                original_title: item.original_title.clone(),
+                year: item.year,
+                tmdb_id: item.tmdb_id.clone(),
+                season: item.season,
+                episode: item.episode,
+                resolution: item.resolution.clone(),
+                edition: item.edition.clone(),
+                raw_stem: item.raw_stem.clone(),
+                share_title: item.share_title.clone(),
+                rel_dir: item.rel_dir.clone(),
+                use_fallback: item.use_fallback,
+            };
+            match render_strm_relative_path(effective_templates, &ctx) {
+                Ok(rel_path) => {
+                    item.relative_path = rel_path.clone();
+                    if let Some(existing_id) = existing_paths.get(&rel_path) {
+                        item.status = PreviewStatus::Conflict;
+                        item.conflict_record_id = Some(existing_id.clone());
+                        item.reason =
+                            Some("与账本中已有 STRM 路径冲突（勾选覆盖可替换）".to_owned());
+                    } else if !batch_seen_paths.insert(rel_path) {
+                        item.status = PreviewStatus::Conflict;
+                        item.reason =
+                            Some("与本批次内其他条目路径重名，请调整集号或版本标签".to_owned());
+                    } else if item.tmdb_id.is_some()
+                        && (item.media_kind == MediaKind::Movie || item.episode.is_some())
+                    {
+                        item.status = PreviewStatus::Matched;
+                        item.reason = None;
+                    } else {
+                        item.status = PreviewStatus::NeedsConfirm;
+                        item.reason = Some(if item.tmdb_id.is_none() {
+                            "未自动命中 TMDB，建议点击「搜索匹配」或核对片名".to_owned()
+                        } else {
+                            "剧集未识别出集号，请手动补全季/集".to_owned()
+                        });
+                    }
+                }
+                Err(err) => {
+                    item.status = PreviewStatus::NeedsConfirm;
+                    item.reason = Some(err);
+                }
+            }
+        }
+    }
+
     /// Dispatches `lux-uds.v1` lifecycle and RPC requests.
     pub async fn handle_rpc(&self, request: PluginRequest) -> PluginResponse {
         match request.method.as_str() {
@@ -811,111 +1943,18 @@ impl P115VoidService {
             }
         }
 
-        // Auto-match metadata once per distinct non-skipped group (bounded to 12 groups).
-        if req.auto_match_metadata {
-            for key in group_order.iter().take(12) {
-                let Some(group) = group_meta.get(key).cloned() else {
-                    continue;
-                };
-                if group.title.trim().is_empty() {
-                    continue;
-                }
-                let item_type = match group.media_kind {
-                    MediaKind::Movie => "MOVIE",
-                    MediaKind::Series | MediaKind::Special => "SERIES",
-                };
-                let search_res = self
-                    .host
-                    .search_metadata(HostMetadataSearchRequest {
-                        query: group.title.clone(),
-                        item_type: item_type.to_owned(),
-                        year: group.year,
-                        language: Some(effective_templates.language.clone()),
-                        limit: Some(5),
-                    })
-                    .await;
-                if let Ok(resp) = search_res
-                    && let Some(best) =
-                        pick_best_metadata_match(&group.title, group.year, &resp.items)
-                {
-                    let tmdb_id = (!best.provider_id.trim().is_empty())
-                        .then(|| best.provider_id.trim().to_owned());
-                    if let Some(g) = group_meta.get_mut(key) {
-                        g.title = best.title.clone();
-                        g.original_title = best.original_title.clone();
-                        g.year = best.year.or(g.year);
-                        g.tmdb_id = tmdb_id.clone();
-                        g.poster_url = best.poster_url.clone();
-                        g.matched_provider =
-                            (!resp.provider_key.is_empty()).then(|| resp.provider_key.clone());
-                    }
-                    if let Some(indices) = group_items_indices.get(key) {
-                        for &idx in indices {
-                            if let Some(item) = items.get_mut(idx) {
-                                item.title = best.title.clone();
-                                item.original_title = best.original_title.clone();
-                                item.year = best.year.or(item.year);
-                                item.tmdb_id = tmdb_id.clone();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Render target paths and detect conflicts (against existing ledger + within this batch).
-        let mut batch_seen_paths: HashSet<String> = HashSet::new();
-        for item in &mut items {
-            if item.status == PreviewStatus::Skipped {
-                continue;
-            }
-            let ctx = TemplateContext {
-                media_kind: Some(item.media_kind),
-                title: item.title.clone(),
-                original_title: item.original_title.clone(),
-                year: item.year,
-                tmdb_id: item.tmdb_id.clone(),
-                season: item.season,
-                episode: item.episode,
-                resolution: item.resolution.clone(),
-                edition: item.edition.clone(),
-                raw_stem: item.raw_stem.clone(),
-                share_title: item.share_title.clone(),
-                rel_dir: item.rel_dir.clone(),
-                use_fallback: item.use_fallback,
-            };
-            match render_strm_relative_path(&effective_templates, &ctx) {
-                Ok(rel_path) => {
-                    item.relative_path = rel_path.clone();
-                    if let Some(existing_id) = existing_paths.get(&rel_path) {
-                        item.status = PreviewStatus::Conflict;
-                        item.conflict_record_id = Some(existing_id.clone());
-                        item.reason =
-                            Some("与账本中已有 STRM 路径冲突（勾选覆盖可替换）".to_owned());
-                    } else if !batch_seen_paths.insert(rel_path) {
-                        item.status = PreviewStatus::Conflict;
-                        item.reason =
-                            Some("与本批次内其他条目路径重名，请调整集号或版本标签".to_owned());
-                    } else if item.tmdb_id.is_some()
-                        && (item.media_kind == MediaKind::Movie || item.episode.is_some())
-                    {
-                        item.status = PreviewStatus::Matched;
-                        item.reason = None;
-                    } else {
-                        item.status = PreviewStatus::NeedsConfirm;
-                        item.reason = Some(if item.tmdb_id.is_none() {
-                            "未自动命中 TMDB，建议点击「搜索匹配」或核对片名".to_owned()
-                        } else {
-                            "剧集未识别出集号，请手动补全季/集".to_owned()
-                        });
-                    }
-                }
-                Err(err) => {
-                    item.status = PreviewStatus::NeedsConfirm;
-                    item.reason = Some(err);
-                }
-            }
-        }
+        // Auto-match metadata once per distinct non-skipped group (bounded to 12 groups) and render paths.
+        self.finalize_preview_items(
+            &effective_templates,
+            &existing_paths,
+            req.auto_match_metadata,
+            12,
+            &group_order,
+            &mut group_meta,
+            &group_items_indices,
+            &mut items,
+        )
+        .await;
 
         let groups = group_order
             .into_iter()
@@ -929,6 +1968,9 @@ impl P115VoidService {
             groups,
             items,
             warnings,
+            folder_video_counts: HashMap::new(),
+            truncated_folder_cids: Vec::new(),
+            source_account_name: None,
         })
     }
 
@@ -1999,6 +3041,14 @@ impl P115VoidService {
             stats,
         }
     }
+}
+
+fn is_valid_non_root_p115_cid(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && trimmed.len() <= 32
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
 }
 
 struct RehostSourceItem {

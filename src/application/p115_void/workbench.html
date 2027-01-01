@@ -43,6 +43,21 @@
     .p115-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
     .p115-panel-head > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
     .p115-spinner-sm { width: 14px; height: 14px; }
+    .p115-source-tabs { align-self: flex-start; }
+    .p115-drive-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
+    .p115-breadcrumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: .85rem; }
+    .p115-crumb-sep { color: var(--lux-muted); user-select: none; }
+    .p115-dir-box { border: 1px solid var(--lux-hairline); border-radius: 10px; max-height: 290px; overflow-y: auto; background: var(--lux-surface-2, transparent); }
+    .p115-dir-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--lux-hairline); }
+    .p115-dir-row:last-child { border-bottom: none; }
+    .p115-dir-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+    .p115-dir-name { background: none; border: none; padding: 0; color: var(--lux-accent); font: inherit; font-weight: 500; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+    .p115-dir-name:hover { text-decoration: underline; }
+    .p115-file-name { color: var(--lux-muted); font-size: .86rem; overflow-wrap: anywhere; }
+    .p115-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .p115-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: .8rem; background: var(--lux-tint-bg, rgba(120,120,128,.14)); color: var(--lux-text); }
+    .p115-chip button { background: none; border: none; padding: 0; color: var(--lux-muted); cursor: pointer; font-size: .95rem; line-height: 1; }
+    .p115-chip button:hover { color: var(--lux-danger, #ff453a); }
     @media (max-width: 720px) {
       .p115-tabs { align-self: stretch; }
       .p115-filter { grid-template-columns: minmax(0, 1fr) auto; }
@@ -89,13 +104,62 @@
     <!-- Tab 1: Import & Organize -->
     <section id="tab-import" class="lux-kit-stack is-loose" role="tabpanel" aria-labelledby="tab-btn-import">
       <div class="lux-kit-section">
-        <div class="lux-kit-section-header"><h2 class="lux-kit-section-title">① 粘贴 115 分享链接并选择目标媒体库</h2></div>
+        <div class="lux-kit-section-header">
+          <h2 class="lux-kit-section-title" id="step1-title">① 选择导入来源与目标媒体库</h2>
+        </div>
         <div class="lux-kit-card lux-kit-stack">
-          <div class="lux-kit-form-grid">
-            <div class="lux-kit-field is-full">
+          <div class="lux-kit-segmented p115-source-tabs" role="tablist" aria-label="导入来源" id="import-source-tabs">
+            <button type="button" role="tab" id="src-btn-share" data-action="switch-source" data-source="share" aria-selected="true">外部 115 分享链接</button>
+            <button type="button" role="tab" id="src-btn-drive" data-action="switch-source" data-source="drive" aria-selected="false">我的 115 网盘文件夹（批量洗链）</button>
+          </div>
+
+          <div id="source-share-panel" class="lux-kit-stack">
+            <div class="lux-kit-field">
               <label for="links-input">115 分享链接（支持批量粘贴多行，自动识别访问码/提取码）</label>
               <textarea id="links-input" spellcheck="false" placeholder="例如：&#10;https://115cdn.com/s/sw3xxxxxxx?password=abcd&#10;https://115.com/s/sw3yyyyyyy 访问码：1234"></textarea>
             </div>
+          </div>
+
+          <div id="source-drive-panel" class="lux-kit-stack" hidden>
+            <div class="lux-kit-callout is-info">
+              <strong>安全批量洗链流程</strong>
+              <span>勾选 1 个或多个自有网盘文件夹 → Dry-Run 识别预览 → 提交时先创建长期自持分享并二次校验、写入 STRM 与虚空账本，全部确认成功后再按策略删除原网盘目录/文件（严禁洗链根目录 0 或隔离临时目录）。</span>
+            </div>
+            <div class="lux-kit-form-grid" id="drive-account-row" hidden>
+              <div class="lux-kit-field is-full">
+                <label for="drive-account-select">浏览与洗链的 115 账号</label>
+                <select id="drive-account-select"><option value="">默认账号（宿主主账号）</option></select>
+              </div>
+            </div>
+            <div class="p115-drive-bar">
+              <div class="p115-breadcrumbs" id="drive-breadcrumbs">
+                <button type="button" class="lux-kit-button is-plain is-compact" data-action="drive-crumb" data-index="0">根目录</button>
+              </div>
+              <div class="lux-kit-inline">
+                <button type="button" class="lux-kit-button is-tinted is-compact" data-action="drive-refresh">刷新目录</button>
+                <button type="button" class="lux-kit-button is-tinted is-compact" data-action="drive-select-all">全选当前子目录</button>
+                <button type="button" class="lux-kit-button is-plain is-compact" data-action="drive-unselect-all">取消当前勾选</button>
+              </div>
+            </div>
+            <div class="p115-dir-box" id="drive-dir-list">
+              <div class="lux-kit-empty">切换到此处时将自动加载 115 网盘根目录…</div>
+            </div>
+            <div class="lux-kit-stack">
+              <div class="p115-drive-bar">
+                <span class="lux-kit-label">已选待洗链文件夹（<span id="drive-selected-count">0</span>）</span>
+                <button type="button" class="lux-kit-button is-plain is-compact" id="btn-drive-clear" data-action="drive-clear-selected" hidden>清空已选</button>
+              </div>
+              <div class="p115-chips" id="drive-selected-chips">
+                <span class="lux-kit-caption">尚未勾选文件夹；可点击文件夹名进入下级目录，勾选多选框加入批量洗链队列</span>
+              </div>
+            </div>
+            <div class="lux-kit-field">
+              <label for="drive-manual-cids">或手动批量粘贴文件夹 CID（可选，每行一个，支持与上方勾选合并）</label>
+              <textarea id="drive-manual-cids" rows="2" spellcheck="false" placeholder="例如：&#10;2938475610001&#10;2938475610002"></textarea>
+            </div>
+          </div>
+
+          <div class="lux-kit-form-grid">
             <div class="lux-kit-field">
               <label for="target-library">写入目标 Lux 媒体库</label>
               <select id="target-library"></select>
@@ -130,6 +194,11 @@
               <select id="opt-import-mode" aria-label="入库模式">
                 <option value="DIRECT_REFERENCE">直接引用外部链（0 转存）</option>
                 <option value="SELF_REHOST">自持洗链（转存→建长期分享→删源文件）</option>
+              </select>
+              <select id="opt-drive-delete-mode" aria-label="洗链删源策略" hidden>
+                <option value="DELETE_FOLDER">洗链入账后删除原文件夹（推荐）</option>
+                <option value="DELETE_FILES_ONLY">仅删除已洗链的视频文件（保留文件夹）</option>
+                <option value="KEEP_SOURCE">仅建自持分享并入库（保留源文件）</option>
               </select>
               <span class="lux-kit-label" id="opt-trigger-scan-label">写入后自动增量扫描</span>
               <label class="lux-kit-switch"><input type="checkbox" id="opt-trigger-scan" aria-labelledby="opt-trigger-scan-label" checked><span></span></label>
@@ -508,6 +577,18 @@
     hostAccounts: [],
     hostP115Available: false,
     hostP115Error: null,
+    tempDirCid: '',
+    importSource: 'share',
+    drive: {
+      loaded: false,
+      loading: false,
+      cid: '0',
+      stack: [{ cid: '0', name: '根目录' }],
+      entries: [],
+      total: 0,
+      selected: {},
+      accountName: '',
+    },
   };
 
   // ---------- Tabs ----------
@@ -627,8 +708,11 @@
   function populateHostAccountSelects(selectedHost, selectedOwner) {
     const hostSel = $('set-host-account');
     const ownerSel = $('set-share-owner');
+    const driveSel = $('drive-account-select');
+    const driveRow = $('drive-account-row');
     hostSel.innerHTML = '<option value="">自动使用宿主主账号</option>';
     ownerSel.innerHTML = '<option value="">与播放账号相同（单号自持）</option>';
+    if (driveSel) driveSel.innerHTML = '<option value="">默认账号（宿主主账号）</option>';
     (state.hostAccounts || []).forEach((acc) => {
       const label = acc.name + ' · ' + (acc.uidMasked || '-') +
         (acc.isPrimary ? ' [主账号]' : '') +
@@ -640,12 +724,21 @@
       opt1.disabled = !acc.enabled;
       hostSel.appendChild(opt1);
       ownerSel.appendChild(opt1.cloneNode(true));
+      if (driveSel) driveSel.appendChild(opt1.cloneNode(true));
     });
     hostSel.value = selectedHost || '';
     ownerSel.value = selectedOwner || '';
+    if (driveSel) {
+      driveSel.value = state.drive.accountName || selectedOwner || selectedHost || '';
+      state.drive.accountName = driveSel.value;
+    }
+    if (driveRow) {
+      driveRow.hidden = !(state.hostP115Available && (state.hostAccounts || []).length > 0);
+    }
   }
 
   function fillSettings(s) {
+    state.tempDirCid = (s.tempDirCid || '').trim();
     const cs = $('cookie-status');
     cs.className = 'lux-kit-badge ' + (s.cookieConfigured ? 'is-success' : 'is-warning');
     cs.textContent = s.cookieConfigured
@@ -725,10 +818,14 @@
 
   function groupRow(g) {
     const gk = esc(g.groupKey);
+    const isDrive = String(g.shareCode || '').startsWith('drive:');
+    const srcLabel = isDrive
+      ? ('网盘目录 ' + esc(String(g.shareCode).slice(6)))
+      : ('分享 ' + esc(g.shareCode));
     return '<div class="lux-kit-row p115-wrap-row">' +
       '<div class="lux-kit-row-main">' +
         '<span class="lux-kit-row-label">' + esc(g.title || g.shareTitle || g.shareCode) + (g.year ? ' (' + esc(g.year) + ')' : '') + '</span>' +
-        '<span class="lux-kit-row-detail">共 ' + esc(g.itemCount) + ' 项 · 分享 ' + esc(g.shareCode) + '</span>' +
+        '<span class="lux-kit-row-detail">共 ' + esc(g.itemCount) + ' 项 · ' + srcLabel + '</span>' +
       '</div>' +
       (g.tmdbId ? badge('TMDB:' + g.tmdbId, 'success') : badge('未匹配 TMDB', 'warning')) +
       '<div class="lux-kit-row-actions">' +
@@ -775,6 +872,10 @@
       return;
     }
     section.hidden = false;
+    const isDrivePreview = pv.sourceKind === 'DRIVE';
+    $('opt-import-mode').hidden = isDrivePreview;
+    $('opt-drive-delete-mode').hidden = !isDrivePreview;
+    $('btn-commit').textContent = isDrivePreview ? '批量洗链并写入 STRM' : '写入 STRM 并入库';
     const warnText = (pv.warnings || []).join('；');
     $('preview-warnings').hidden = !warnText;
     $('preview-warnings-text').textContent = warnText;
@@ -991,17 +1092,169 @@
     }
   }
 
+  // ---------- Cloud Drive Folder Browser ----------
+  function switchImportSource(src) {
+    if (src !== 'share' && src !== 'drive') return;
+    state.importSource = src;
+    $('src-btn-share').setAttribute('aria-selected', src === 'share' ? 'true' : 'false');
+    $('src-btn-drive').setAttribute('aria-selected', src === 'drive' ? 'true' : 'false');
+    $('source-share-panel').hidden = src !== 'share';
+    $('source-drive-panel').hidden = src !== 'drive';
+    $('btn-preview').textContent = src === 'drive'
+      ? '扫描所选目录并 Dry-Run 预览'
+      : '解析分享并 Dry-Run 预览';
+    if (src === 'drive' && !state.drive.loaded && !state.drive.loading) {
+      loadDriveDir('0', [{ cid: '0', name: '根目录' }]);
+    }
+  }
+
+  function renderDriveBreadcrumbs() {
+    const stack = state.drive.stack || [{ cid: '0', name: '根目录' }];
+    $('drive-breadcrumbs').innerHTML = stack.map((item, idx) => {
+      const btn = '<button type="button" class="lux-kit-button is-plain is-compact" data-action="drive-crumb" data-index="' +
+        esc(idx) + '">' + esc(item.name) + '</button>';
+      return idx === 0 ? btn : '<span class="p115-crumb-sep">/</span>' + btn;
+    }).join('');
+  }
+
+  function renderDriveSelectedChips() {
+    const entries = Object.values(state.drive.selected || {});
+    $('drive-selected-count').textContent = entries.length;
+    $('btn-drive-clear').hidden = entries.length === 0;
+    const wrap = $('drive-selected-chips');
+    if (entries.length === 0) {
+      wrap.innerHTML = '<span class="lux-kit-caption">尚未勾选文件夹；可点击文件夹名进入下级目录，勾选多选框加入批量洗链队列</span>';
+      return;
+    }
+    wrap.innerHTML = entries.map((f) =>
+      '<span class="p115-chip">📁 ' + esc(f.name) + ' <span class="lux-kit-mono lux-kit-caption">(' + esc(f.cid) + ')</span>' +
+      '<button type="button" data-action="drive-remove-selected" data-cid="' + esc(f.cid) + '" aria-label="移除 ' + esc(f.name) + '">×</button></span>'
+    ).join('');
+  }
+
+  function renderDriveDirList() {
+    renderDriveBreadcrumbs();
+    renderDriveSelectedChips();
+    const box = $('drive-dir-list');
+    if (state.drive.loading) {
+      box.innerHTML = '<div class="lux-kit-empty"><span class="lux-kit-spinner" aria-hidden="true"></span>正在读取 115 目录…</div>';
+      return;
+    }
+    const entries = state.drive.entries || [];
+    if (entries.length === 0) {
+      box.innerHTML = '<div class="lux-kit-empty">当前目录为空</div>';
+      return;
+    }
+    const tempCid = (state.tempDirCid || '').trim();
+    box.innerHTML = entries.map((e) => {
+      if (e.isDir) {
+        const cid = e.cid || e.fid;
+        const isTemp = tempCid && cid === tempCid;
+        const checked = !!state.drive.selected[cid];
+        return '<div class="p115-dir-row">' +
+          '<div class="p115-dir-main">' +
+            '<input type="checkbox" class="p115-check drive-dir-cb" data-cid="' + esc(cid) + '" data-name="' + esc(e.name) + '"' +
+            (checked ? ' checked' : '') + (isTemp ? ' disabled' : '') + ' aria-label="选择目录 ' + esc(e.name) + '">' +
+            '<button type="button" class="p115-dir-name" data-action="drive-open" data-cid="' + esc(cid) + '" data-name="' + esc(e.name) + '">📁 ' + esc(e.name) + '</button>' +
+            (isTemp ? badge('隔离临时目录·禁止洗链', 'warning') : '') +
+          '</div>' +
+          '<span class="lux-kit-caption lux-kit-mono">' + esc(cid) + '</span>' +
+        '</div>';
+      }
+      return '<div class="p115-dir-row">' +
+        '<div class="p115-dir-main"><span class="p115-file-name">🎬 ' + esc(e.name) + '</span></div>' +
+        '<span class="lux-kit-caption">' + esc(formatBytes(e.size)) + '</span>' +
+      '</div>';
+    }).join('');
+  }
+
+  async function loadDriveDir(cid, nextStack) {
+    state.drive.loading = true;
+    if (nextStack) state.drive.stack = nextStack;
+    state.drive.cid = cid || '0';
+    renderDriveDirList();
+    try {
+      const params = new URLSearchParams();
+      params.set('cid', state.drive.cid);
+      params.set('limit', '200');
+      if (state.drive.accountName) params.set('accountName', state.drive.accountName);
+      const data = await api('/api/drive/dirs?' + params.toString());
+      state.drive.entries = data.entries || [];
+      state.drive.total = data.total || 0;
+      state.drive.loaded = true;
+    } catch (err) {
+      state.drive.entries = [];
+      showToast('读取 115 目录失败：' + err.message, 'err');
+    } finally {
+      state.drive.loading = false;
+      renderDriveDirList();
+    }
+  }
+
+  function collectDriveFolderTargets() {
+    const out = [];
+    const seen = new Set();
+    Object.values(state.drive.selected || {}).forEach((f) => {
+      if (f && f.cid && !seen.has(f.cid)) {
+        seen.add(f.cid);
+        out.push({ cid: f.cid, name: f.name || '' });
+      }
+    });
+    const manualRaw = ($('drive-manual-cids') && $('drive-manual-cids').value || '').trim();
+    if (manualRaw) {
+      manualRaw.split(/[\s,，;；]+/).forEach((tok) => {
+        const cid = tok.trim();
+        if (cid && !seen.has(cid)) {
+          seen.add(cid);
+          out.push({ cid, name: '' });
+        }
+      });
+    }
+    return out;
+  }
+
   // ---------- Import actions ----------
   async function runPreview(btn) {
-    const linksText = $('links-input').value.trim();
     const libraryId = $('target-library').value;
-    if (!linksText) return showToast('请先粘贴至少一个 115 分享链接', 'err');
     if (!libraryId) return showToast('请先选择目标媒体库', 'err');
     const label = btn.textContent;
+
+    if (state.importSource === 'drive') {
+      const folders = collectDriveFolderTargets();
+      if (folders.length === 0) return showToast('请先勾选至少 1 个 115 文件夹，或输入文件夹 CID', 'err');
+      btn.innerHTML = '<span class="lux-kit-spinner p115-spinner-sm" aria-hidden="true"></span>扫描中…';
+      showToast('正在递归扫描 ' + folders.length + ' 个 115 网盘目录并匹配元数据...', 'info');
+      try {
+        const res = await api('/api/drive/preview', {
+          method: 'POST',
+          body: {
+            folders,
+            libraryId,
+            accountName: state.drive.accountName || null,
+            maxDepth: Number($('opt-max-depth').value || 4),
+            autoMatchMetadata: $('opt-auto-tmdb').checked,
+          },
+        });
+        res.sourceKind = 'DRIVE';
+        state.preview = res;
+        closePanel('search-panel');
+        closePanel('group-tool-panel');
+        renderPreviewUI();
+        showToast('网盘扫描预览完成：共发现 ' + state.preview.items.length + ' 个文件，请核对后执行批量洗链', 'ok');
+      } catch (err) {
+        showToast('扫描失败：' + err.message, 'err');
+      } finally {
+        btn.textContent = label;
+      }
+      return;
+    }
+
+    const linksText = $('links-input').value.trim();
+    if (!linksText) return showToast('请先粘贴至少一个 115 分享链接', 'err');
     btn.innerHTML = '<span class="lux-kit-spinner p115-spinner-sm" aria-hidden="true"></span>解析中…';
     showToast('正在读取 115 分享目录并匹配元数据...', 'info');
     try {
-      state.preview = await api('/api/shares/preview', {
+      const res = await api('/api/shares/preview', {
         method: 'POST',
         body: {
           linksText,
@@ -1010,6 +1263,8 @@
           autoMatchMetadata: $('opt-auto-tmdb').checked,
         },
       });
+      res.sourceKind = 'SHARE';
+      state.preview = res;
       closePanel('search-panel');
       closePanel('group-tool-panel');
       renderPreviewUI();
@@ -1025,6 +1280,87 @@
     if (!state.preview) return;
     const selected = state.preview.items.filter((it) => it.selected && it.relativePath);
     if (selected.length === 0) return showToast('请至少勾选 1 个有效条目', 'err');
+
+    const mapItems = () => selected.map((it) => ({
+      shareCode: it.shareCode,
+      receiveCode: it.receiveCode,
+      shareTitle: it.shareTitle,
+      fileId: it.fileId,
+      fileName: it.fileName,
+      relPath: it.relPath,
+      size: it.size,
+      sha1: it.sha1,
+      mediaKind: it.mediaKind,
+      title: it.title,
+      originalTitle: it.originalTitle,
+      year: it.year,
+      tmdbId: it.tmdbId,
+      season: it.season,
+      episode: it.episode,
+      resolution: it.resolution,
+      edition: it.edition,
+      relativePath: it.relativePath,
+      overwrite: it.overwrite,
+    }));
+
+    if (state.preview.sourceKind === 'DRIVE') {
+      const deleteMode = $('opt-drive-delete-mode').value || 'DELETE_FOLDER';
+      const folderSet = new Set(selected.map((it) => String(it.shareCode || '').replace(/^drive:/, '')));
+      if (deleteMode !== 'KEEP_SOURCE') {
+        const modeDesc = deleteMode === 'DELETE_FOLDER'
+          ? '「删除原文件夹」（若仅勾选目录内部分视频将自动降级为只删对应视频文件）'
+          : '「仅删除已洗链的视频文件（保留文件夹）」';
+        if (!confirm('确认对 ' + folderSet.size + ' 个网盘文件夹（共 ' + selected.length + ' 个视频）执行批量洗链？\n\n安全顺序：创建长期自持分享 → 二次校验分享可读 → 写入 STRM 与虚空账本 → 全部成功后执行' + modeDesc + '。\n若建链或入账失败，绝不会删除源文件。')) {
+          return;
+        }
+      }
+      showToast('正在批量洗链（建长期分享 → 二次校验 → 写入 STRM 与账本 → 清理源目录），请稍候...', 'info');
+      try {
+        const res = await api('/api/drive/wash-commit', {
+          method: 'POST',
+          body: {
+            libraryId: state.preview.libraryId,
+            libraryName: state.preview.libraryName,
+            accountName: state.preview.sourceAccountName || state.drive.accountName || null,
+            triggerScan: $('opt-trigger-scan').checked,
+            deleteMode,
+            folderVideoCounts: state.preview.folderVideoCounts || {},
+            truncatedFolderCids: state.preview.truncatedFolderCids || [],
+            items: mapItems(),
+          },
+        });
+        const failed = (res && Array.isArray(res.failed)) ? res.failed : [];
+        const warns = (res && Array.isArray(res.warnings)) ? res.warnings : [];
+        if (warns.length) {
+          state.preview.warnings = warns;
+          $('preview-warnings').hidden = false;
+          $('preview-warnings-text').textContent = warns.join('；');
+        }
+        const delParts = [];
+        if (res.deletedFolderCount) delParts.push('删目录 ' + res.deletedFolderCount + ' 个');
+        if (res.deletedFileCount) delParts.push('删视频 ' + res.deletedFileCount + ' 个');
+        const delText = delParts.length ? ('，已' + delParts.join(' / ')) : '';
+        const failText = failed.length ? ('，失败 ' + failed.length + ' 项') : '';
+        showToast(
+          '批量洗链完成：成功 ' + (res.washedFolderCount || 0) + ' 个目录（新建 ' + (res.createdCount || 0) + '，更新 ' + (res.updatedCount || 0) + ' STRM）' + delText + failText,
+          failed.length ? 'warning' : 'ok',
+        );
+        // Remove washed folders from selection queue and refresh current drive listing.
+        (res.folders || []).forEach((f) => {
+          if ((f.createdCount > 0 || f.updatedCount > 0) && f.failedCount === 0) {
+            delete state.drive.selected[f.folderCid];
+          }
+        });
+        renderDriveSelectedChips();
+        await bootstrap();
+        if (state.drive.loaded) await loadDriveDir(state.drive.cid, state.drive.stack);
+        await rerenderPreviewPaths();
+      } catch (err) {
+        showToast('批量洗链失败：' + err.message, 'err');
+      }
+      return;
+    }
+
     const importMode = $('opt-import-mode').value || 'DIRECT_REFERENCE';
     if (importMode === 'SELF_REHOST') {
       showToast('正在执行自持洗链（转存→创建长期分享→清理临时源文件），请稍候...', 'info');
@@ -1037,27 +1373,7 @@
           libraryName: state.preview.libraryName,
           triggerScan: $('opt-trigger-scan').checked,
           importMode,
-          items: selected.map((it) => ({
-            shareCode: it.shareCode,
-            receiveCode: it.receiveCode,
-            shareTitle: it.shareTitle,
-            fileId: it.fileId,
-            fileName: it.fileName,
-            relPath: it.relPath,
-            size: it.size,
-            sha1: it.sha1,
-            mediaKind: it.mediaKind,
-            title: it.title,
-            originalTitle: it.originalTitle,
-            year: it.year,
-            tmdbId: it.tmdbId,
-            season: it.season,
-            episode: it.episode,
-            resolution: it.resolution,
-            edition: it.edition,
-            relativePath: it.relativePath,
-            overwrite: it.overwrite,
-          })),
+          items: mapItems(),
         },
       });
       const failed = res && Array.isArray(res.failed) ? res.failed : [];
@@ -1074,7 +1390,11 @@
   // ---------- Tab 2: Ledger ----------
   function batchRow(b) {
     const id = esc(b.batchId);
-    const originDetail = b.originShareCode ? (' · 原链 ' + esc(b.originShareCode)) : '';
+    const originDetail = b.originShareCode
+      ? (String(b.originShareCode).startsWith('drive:')
+        ? (' · 原网盘目录 ' + esc(String(b.originShareCode).slice(6)))
+        : (' · 原链 ' + esc(b.originShareCode)))
+      : '';
     return '<div class="lux-kit-row p115-wrap-row">' +
       '<div class="lux-kit-row-main">' +
         '<span class="lux-kit-row-label">' + esc(b.shareTitle || b.shareCode) + '</span>' +
@@ -1205,6 +1525,48 @@
 
   // ---------- Action registry (data-action delegation) ----------
   const ACTIONS = {
+    'switch-source': (el) => switchImportSource(el.dataset.source),
+    'drive-refresh': () => loadDriveDir(state.drive.cid, state.drive.stack),
+    'drive-crumb': (el) => {
+      const idx = Number(el.dataset.index || 0);
+      const nextStack = (state.drive.stack || [{ cid: '0', name: '根目录' }]).slice(0, idx + 1);
+      const target = nextStack[nextStack.length - 1] || { cid: '0', name: '根目录' };
+      return loadDriveDir(target.cid, nextStack);
+    },
+    'drive-open': (el) => {
+      const cid = el.dataset.cid;
+      const name = el.dataset.name || cid;
+      if (!cid) return;
+      const nextStack = (state.drive.stack || [{ cid: '0', name: '根目录' }]).concat([{ cid, name }]);
+      return loadDriveDir(cid, nextStack);
+    },
+    'drive-select-all': () => {
+      const tempCid = (state.tempDirCid || '').trim();
+      (state.drive.entries || []).forEach((e) => {
+        if (!e.isDir) return;
+        const cid = e.cid || e.fid;
+        if (!cid || cid === '0' || (tempCid && cid === tempCid)) return;
+        state.drive.selected[cid] = { cid, name: e.name };
+      });
+      renderDriveDirList();
+    },
+    'drive-unselect-all': () => {
+      (state.drive.entries || []).forEach((e) => {
+        if (!e.isDir) return;
+        const cid = e.cid || e.fid;
+        if (cid) delete state.drive.selected[cid];
+      });
+      renderDriveDirList();
+    },
+    'drive-remove-selected': (el) => {
+      const cid = el.dataset.cid;
+      if (cid) delete state.drive.selected[cid];
+      renderDriveDirList();
+    },
+    'drive-clear-selected': () => {
+      state.drive.selected = {};
+      renderDriveDirList();
+    },
     preview: (el) => runPreview(el),
     'select-all': () => {
       if (!state.preview) return;
@@ -1408,6 +1770,22 @@
     if (el.id === 'ledger-lib-filter') { loadLedger(); return; }
     if (el.id === 'tpl-naming-mode') { syncTemplateModeUI(); return; }
     if (el.id === 'set-account-mode') { syncAccountModeUI(); return; }
+    if (el.id === 'drive-account-select') {
+      state.drive.accountName = el.value || '';
+      state.drive.selected = {};
+      loadDriveDir('0', [{ cid: '0', name: '根目录' }]);
+      return;
+    }
+    if (el.classList && el.classList.contains('drive-dir-cb')) {
+      const cid = el.dataset.cid;
+      const name = el.dataset.name || cid;
+      if (cid) {
+        if (el.checked) state.drive.selected[cid] = { cid, name };
+        else delete state.drive.selected[cid];
+        renderDriveSelectedChips();
+      }
+      return;
+    }
     if (!el.closest('#preview-table') || !el.dataset || el.dataset.idx === undefined || !state.preview) return;
     delete el.dataset.pending;
     const item = state.preview.items[Number(el.dataset.idx)];

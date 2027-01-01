@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    DeleteLedgerRequest, P115VoidService, PreviewItemDto, PreviewStatus, ReorganizeItemInput,
-    ShareCommitRequest, SharePreviewRequest, UpdateSettingsRequest, UpdateTemplatesRequest,
+    DeleteLedgerRequest, DrivePreviewRequest, DriveWashCommitRequest, P115VoidService,
+    PreviewItemDto, PreviewStatus, ReorganizeItemInput, ShareCommitRequest, SharePreviewRequest,
+    UpdateSettingsRequest, UpdateTemplatesRequest,
     parser::MediaKind,
     render_sample_previews,
     template::{TemplateContext, render_strm_relative_path},
@@ -26,6 +27,9 @@ pub fn build_ui_router(service: Arc<P115VoidService>) -> Router {
     Router::new()
         .route("/", get(serve_workbench_html))
         .route("/api/bootstrap", get(api_bootstrap))
+        .route("/api/drive/dirs", get(api_drive_dirs))
+        .route("/api/drive/preview", post(api_drive_preview))
+        .route("/api/drive/wash-commit", post(api_drive_wash_commit))
         .route("/api/shares/preview", post(api_shares_preview))
         .route("/api/preview/render", post(api_preview_render))
         .route("/api/metadata/search", post(api_metadata_search))
@@ -89,6 +93,55 @@ async fn api_bootstrap(State(service): State<Arc<P115VoidService>>) -> Response 
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveDirsQuery {
+    #[serde(default)]
+    cid: Option<String>,
+    #[serde(default)]
+    account_name: Option<String>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn api_drive_dirs(
+    State(service): State<Arc<P115VoidService>>,
+    Query(query): Query<DriveDirsQuery>,
+) -> Response {
+    let cid = query.cid.as_deref().unwrap_or("0");
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(200);
+    match service
+        .browse_drive_dirs(cid, query.account_name.as_deref(), offset, limit)
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn api_drive_preview(
+    State(service): State<Arc<P115VoidService>>,
+    Json(req): Json<DrivePreviewRequest>,
+) -> Response {
+    match service.preview_drive_folders(req).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn api_drive_wash_commit(
+    State(service): State<Arc<P115VoidService>>,
+    Json(req): Json<DriveWashCommitRequest>,
+) -> Response {
+    match service.wash_commit_drive_folders(req).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
 }
 
 async fn api_shares_preview(
