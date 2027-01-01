@@ -811,7 +811,7 @@
       "description": "基于 115 分享链接免全量转存生成整理后的 STRM 媒体库，播放时按需临时转存并解析直链，内置整理与账本工作台。",
       "type": "general",
       "category": "INTEGRATION",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "runtime": "process",
       "transport": "uds-http",
       "providerKey": null,
@@ -828,14 +828,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.1.0-linux-aarch64.zip",
-          "sha256": "f23647f90bd0081f6edaf0028877edeaf7860161ba65a336091db1cb4653d282"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.1.1-linux-aarch64.zip",
+          "sha256": "8b35f19fcc84245e1ef68a53b21b0c42a99cc2002113e7b74b8f15a5bf5993a0"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.1.0-linux-x86_64.zip",
-          "sha256": "460f9833075d30b73412f6c2ede25a2fd8a0daea606d905f0463ee250acc356d"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.p115-void/org.lux.p115-void-0.1.1-linux-x86_64.zip",
+          "sha256": "265c74bcc40b6588711265227c51a9c33a190921bb77e851b02e18fd4ff35f73"
         }
       ]
     },
@@ -845,7 +845,7 @@
       "description": "完全独立的会员套餐、XorPay / EPay 支付收银与对账、积分签到/商城/口令红包、宽限期自动封禁与求片积分计费插件（ADR-059）。",
       "type": "general",
       "category": "INTEGRATION",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "runtime": "process",
       "transport": "uds-http",
       "providerKey": null,
@@ -863,14 +863,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.payment-economy/org.lux.payment-economy-0.1.0-linux-aarch64.zip",
-          "sha256": "01a96e890d7b6dd3e32c5fe08ce991ba556e5d0cb2317d0bbe11dce2b98392fc"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.payment-economy/org.lux.payment-economy-0.2.0-linux-aarch64.zip",
+          "sha256": "1aaa48dbd93cbbfb5b734cc6a2909af92aaed1beedf4c64ffdce87856f7f3805"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.payment-economy/org.lux.payment-economy-0.1.0-linux-x86_64.zip",
-          "sha256": "9e21a6db64e95f0f273b07ae5056cbea0056077ab328d23aa6c9d6d56908643f"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.payment-economy/org.lux.payment-economy-0.2.0-linux-x86_64.zip",
+          "sha256": "aca600f4952d61f084873945ce0b078b3020a2435b062bfe276b5f9673a98f10"
         }
       ]
     },
