@@ -50,7 +50,7 @@ use self::{
 
 pub const PLUGIN_ID: &str = "org.lux.p115-void";
 pub const PLUGIN_NAME: &str = "115 虚空库工作台";
-pub const PLUGIN_VERSION: &str = "0.2.0";
+pub const PLUGIN_VERSION: &str = "0.2.1";
 pub const PLUGIN_API_VERSION: u32 = 3;
 const MAX_SCAN_PATHS_PER_CALL: usize = 500;
 

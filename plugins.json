@@ -104,7 +104,7 @@
   {
     "id": "org.lux.p115-void",
     "binary": "lux-plugin-p115-void",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "manifest": "manifests/org.lux.p115-void.json"
   },
   {

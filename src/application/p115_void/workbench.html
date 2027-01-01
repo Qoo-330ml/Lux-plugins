@@ -82,7 +82,7 @@
     <nav class="lux-kit-segmented p115-tabs" role="tablist" aria-label="工作台分区" id="tabs">
       <button type="button" role="tab" id="tab-btn-import" data-tab="import" aria-controls="tab-import" aria-selected="true">导入与整理</button>
       <button type="button" role="tab" id="tab-btn-ledger" data-tab="ledger" aria-controls="tab-ledger" aria-selected="false" tabindex="-1">虚空账本</button>
-      <button type="button" role="tab" id="tab-btn-templates" data-tab="templates" aria-controls="tab-templates" aria-selected="false" tabindex="-1">命名模板</button>
+      <button type="button" role="tab" id="tab-btn-templates" data-tab="templates" aria-controls="tab-templates" aria-selected="false" tabindex="-1" hidden>命名模板</button>
       <button type="button" role="tab" id="tab-btn-settings" data-tab="settings" aria-controls="tab-settings" aria-selected="false" tabindex="-1">账号与策略</button>
     </nav>
 
@@ -512,8 +512,16 @@
 
   // ---------- Tabs ----------
   const TABS = ['import', 'ledger', 'templates', 'settings'];
+  function visibleTabs() {
+    return TABS.filter((t) => {
+      const btn = $('tab-btn-' + t);
+      return btn && !btn.hidden;
+    });
+  }
   function switchTab(name, focus) {
     if (!TABS.includes(name)) return;
+    const targetBtn = $('tab-btn-' + name);
+    if (!targetBtn || targetBtn.hidden) return;
     document.querySelectorAll('#tabs [role="tab"]').forEach((b) => {
       const active = b.dataset.tab === name;
       b.setAttribute('aria-selected', active ? 'true' : 'false');
@@ -525,9 +533,11 @@
   }
   $('tabs').addEventListener('keydown', (e) => {
     if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    const shown = visibleTabs();
+    if (shown.length === 0) return;
     const current = document.querySelector('#tabs [aria-selected="true"]');
-    const idx = TABS.indexOf(current ? current.dataset.tab : 'import');
-    const next = TABS[(idx + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length];
+    const idx = Math.max(0, shown.indexOf(current ? current.dataset.tab : 'import'));
+    const next = shown[(idx + (e.key === 'ArrowRight' ? 1 : shown.length - 1)) % shown.length];
     e.preventDefault();
     switchTab(next, true);
   });
@@ -543,6 +553,11 @@
   function syncTemplateModeUI() {
     const mode = $('tpl-naming-mode').value;
     const hostAvail = !!(state.hostNaming && state.hostNaming.available);
+    const tabBtn = $('tab-btn-templates');
+    if (tabBtn) tabBtn.hidden = hostAvail;
+    if (hostAvail && !$('tab-templates').hidden) {
+      switchTab('import', false);
+    }
     const activeHost = mode === 'HOST' && hostAvail;
     const banner = $('tpl-host-banner');
     if (mode === 'HOST') {
