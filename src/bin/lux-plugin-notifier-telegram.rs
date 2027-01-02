@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+use base64::Engine as _;
 use luxd::application::{
     notifier_plugin_sdk::{
         BoundedBodyError, DestinationGuardError, NotifierIdentity, delivered, failed,
@@ -33,7 +34,7 @@ use luxd::application::{
         NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
     },
 };
-use reqwest::{Client, Url};
+use reqwest::{Client, Url, header::CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -70,6 +71,8 @@ const MAX_USERNAME_CHARS: usize = 64;
 const MAX_THREAD_ID: i64 = 2_147_483_647;
 const MAX_URL_CHARS: usize = 2_048;
 const MAX_PROVIDER_REQUEST_ID_CHARS: usize = 64;
+const MAX_INLINE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BASE64_BYTES: usize = 3 * 1024 * 1024;
 
 const DETAIL_BUTTON_LABEL: &str = "🔗 查看详情";
 const FALLBACK_TITLE: &str = "Lux 通知";
@@ -157,12 +160,38 @@ struct TelegramConfig {
     api_base: Url,
 }
 
+#[derive(Clone)]
+struct InlineImage {
+    mime_type: &'static str,
+    filename: &'static str,
+    bytes: Vec<u8>,
+}
+
+impl fmt::Debug for InlineImage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InlineImage")
+            .field("mime_type", &self.mime_type)
+            .field("filename", &self.filename)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct MessageContext {
     title: String,
     body: String,
     image_url: Option<String>,
+    inline_image: Option<InlineImage>,
     detail_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PhotoMode {
+    None,
+    Url,
+    Multipart,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,9 +210,18 @@ impl AttemptKind {
 }
 
 #[derive(Debug)]
+enum OutboundBody {
+    Json(Value),
+    Multipart {
+        content_type: String,
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug)]
 struct OutboundRequest {
     kind: AttemptKind,
-    payload: Value,
+    body: OutboundBody,
     has_button: bool,
     use_html: bool,
 }
@@ -239,6 +277,7 @@ async fn deliver(request: NotificationSendRpcRequest) -> NotificationSendRpcResu
         title,
         body,
         image_url: extract_image_url(&request.event),
+        inline_image: extract_inline_image(&request.target),
         detail_url: config
             .include_detail_button
             .then(|| extract_detail_url(&request.event))
@@ -286,30 +325,50 @@ async fn run_delivery(
         Err(_) => return retryable(ERROR_CLIENT_UNAVAILABLE),
     };
 
-    let mut use_photo = config.message_mode == MessageMode::Auto && context.image_url.is_some();
+    let mut photo_mode = if config.message_mode == MessageMode::Auto {
+        if context
+            .image_url
+            .as_deref()
+            .is_some_and(is_likely_public_http_url)
+        {
+            PhotoMode::Url
+        } else if context.inline_image.is_some() {
+            PhotoMode::Multipart
+        } else if context.image_url.is_some() {
+            PhotoMode::Url
+        } else {
+            PhotoMode::None
+        }
+    } else {
+        PhotoMode::None
+    };
     let mut use_compact_preview =
         config.message_mode == MessageMode::Compact && context.image_url.is_some();
     let mut include_button = context.detail_url.is_some();
     let mut use_html = true;
 
-    // At most 4 attempts: initial -> optional photo fallback -> optional button fallback ->
-    // optional plain-text fallback. Every fallback happens strictly after an explicit Telegram 400
-    // rejection, so a message is never duplicated.
-    for _ in 0..4 {
+    // At most 5 attempts: initial -> optional URL-to-multipart photo fallback -> optional
+    // photo-to-text fallback -> optional button fallback -> optional plain-text fallback. Every
+    // fallback happens strictly after an explicit Telegram 400 rejection, so a message is never
+    // duplicated.
+    for _ in 0..5 {
         let outbound = build_outbound_request(
             config,
             context,
-            use_photo,
+            photo_mode,
             use_compact_preview,
             include_button,
             use_html,
         );
         match send_once(&client, guarded.url(), token, &outbound, dispatched).await {
             SendOutcome::Done(result) => return result,
-            SendOutcome::FallbackToText if use_photo => {
+            SendOutcome::FallbackToText if photo_mode != PhotoMode::None => {
                 // Telegram confirmed rejection before sending; reset dispatched before fallback.
                 dispatched.store(false, Ordering::SeqCst);
-                use_photo = false;
+                photo_mode = match photo_mode {
+                    PhotoMode::Url if context.inline_image.is_some() => PhotoMode::Multipart,
+                    _ => PhotoMode::None,
+                };
                 use_compact_preview = false;
             }
             SendOutcome::FallbackWithoutButton if include_button => {
@@ -341,7 +400,17 @@ async fn send_once(
     };
 
     dispatched.store(true, Ordering::SeqCst);
-    let response = match client.post(endpoint).json(&outbound.payload).send().await {
+    let request_builder = match &outbound.body {
+        OutboundBody::Json(payload) => client.post(endpoint).json(payload),
+        OutboundBody::Multipart {
+            content_type,
+            bytes,
+        } => client
+            .post(endpoint)
+            .header(CONTENT_TYPE, content_type.as_str())
+            .body(bytes.clone()),
+    };
+    let response = match request_builder.send().await {
         Ok(response) => response,
         Err(error) => {
             // Never log `error` because reqwest includes the full URL containing the Bot Token.
@@ -548,11 +617,67 @@ fn is_entities_fallback_description(description: &str) -> bool {
 fn build_outbound_request(
     config: &TelegramConfig,
     context: &MessageContext,
-    use_photo: bool,
+    photo_mode: PhotoMode,
     use_compact_preview: bool,
     include_button: bool,
     use_html: bool,
 ) -> OutboundRequest {
+    let reply_markup = if include_button {
+        context.detail_url.as_deref().map(|detail_url| {
+            json!({
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": DETAIL_BUTTON_LABEL,
+                            "url": detail_url
+                        }
+                    ]
+                ]
+            })
+        })
+    } else {
+        None
+    };
+    let has_button = reply_markup.is_some();
+
+    if photo_mode == PhotoMode::Multipart
+        && let Some(inline_image) = context.inline_image.as_ref()
+    {
+        let caption = if use_html {
+            format_telegram_html(&context.title, &context.body, TELEGRAM_CAPTION_MAX_UTF16)
+        } else {
+            format_telegram_plain(&context.title, &context.body, TELEGRAM_CAPTION_MAX_UTF16)
+        };
+        let mut fields = vec![("chat_id", config.chat_id.clone()), ("caption", caption)];
+        if let Some(thread_id) = config.message_thread_id {
+            fields.push(("message_thread_id", thread_id.to_string()));
+        }
+        if use_html {
+            fields.push(("parse_mode", "HTML".to_owned()));
+        }
+        if config.disable_notification {
+            fields.push(("disable_notification", "true".to_owned()));
+        }
+        if config.caption_position.is_above() {
+            fields.push(("show_caption_above_media", "true".to_owned()));
+        }
+        if let Some(markup) = reply_markup.as_ref()
+            && let Ok(encoded_markup) = serde_json::to_string(markup)
+        {
+            fields.push(("reply_markup", encoded_markup));
+        }
+        let (content_type, bytes) = build_multipart_photo_body(&fields, inline_image);
+        return OutboundRequest {
+            kind: AttemptKind::Photo,
+            body: OutboundBody::Multipart {
+                content_type,
+                bytes,
+            },
+            has_button,
+            use_html,
+        };
+    }
+
     let mut payload = Map::new();
     payload.insert("chat_id".to_owned(), json!(config.chat_id));
     if let Some(thread_id) = config.message_thread_id {
@@ -564,26 +689,13 @@ fn build_outbound_request(
     if config.disable_notification {
         payload.insert("disable_notification".to_owned(), json!(true));
     }
-
-    let mut has_button = false;
-    if include_button && let Some(detail_url) = context.detail_url.as_deref() {
-        payload.insert(
-            "reply_markup".to_owned(),
-            json!({
-                "inline_keyboard": [
-                    [
-                        {
-                            "text": DETAIL_BUTTON_LABEL,
-                            "url": detail_url
-                        }
-                    ]
-                ]
-            }),
-        );
-        has_button = true;
+    if let Some(markup) = reply_markup {
+        payload.insert("reply_markup".to_owned(), markup);
     }
 
-    if use_photo && let Some(photo_url) = context.image_url.as_deref() {
+    if photo_mode == PhotoMode::Url
+        && let Some(photo_url) = context.image_url.as_deref()
+    {
         let caption = if use_html {
             format_telegram_html(&context.title, &context.body, TELEGRAM_CAPTION_MAX_UTF16)
         } else {
@@ -596,7 +708,7 @@ fn build_outbound_request(
         }
         return OutboundRequest {
             kind: AttemptKind::Photo,
-            payload: Value::Object(payload),
+            body: OutboundBody::Json(Value::Object(payload)),
             has_button,
             use_html,
         };
@@ -626,10 +738,36 @@ fn build_outbound_request(
 
     OutboundRequest {
         kind: AttemptKind::Message,
-        payload: Value::Object(payload),
+        body: OutboundBody::Json(Value::Object(payload)),
         has_button,
         use_html,
     }
+}
+
+fn build_multipart_photo_body(fields: &[(&str, String)], image: &InlineImage) -> (String, Vec<u8>) {
+    let boundary = format!("luxtg-{}", uuid::Uuid::new_v4().simple());
+    let mut body = Vec::with_capacity(image.bytes.len().saturating_add(1024));
+    for (name, value) in fields {
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(b"\"\r\n\r\n");
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"");
+    body.extend_from_slice(image.filename.as_bytes());
+    body.extend_from_slice(b"\"\r\nContent-Type: ");
+    body.extend_from_slice(image.mime_type.as_bytes());
+    body.extend_from_slice(b"\r\n\r\n");
+    body.extend_from_slice(&image.bytes);
+    body.extend_from_slice(b"\r\n--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -883,6 +1021,91 @@ fn extract_image_url(event: &Value) -> Option<String> {
         .or_else(|| data.get("imageUrl"))
         .and_then(Value::as_str)
         .and_then(valid_http_url)
+}
+
+fn extract_inline_image(target: &Value) -> Option<InlineImage> {
+    let inline = target.get("inlineImage")?.as_object()?;
+    let raw_mime = inline.get("mimeType")?.as_str()?.trim();
+    let (mime_type, filename) = match raw_mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => ("image/jpeg", "cover.jpg"),
+        "image/png" => ("image/png", "cover.png"),
+        "image/webp" => ("image/webp", "cover.webp"),
+        _ => return None,
+    };
+    let raw_base64 = inline.get("dataBase64")?.as_str()?.trim();
+    if raw_base64.is_empty() || raw_base64.len() > MAX_INLINE_IMAGE_BASE64_BYTES {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_base64)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    if !matches_image_magic(mime_type, &bytes) {
+        return None;
+    }
+    Some(InlineImage {
+        mime_type,
+        filename,
+        bytes,
+    })
+}
+
+fn matches_image_magic(mime_type: &str, bytes: &[u8]) -> bool {
+    match mime_type {
+        "image/jpeg" => {
+            bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+        }
+        "image/png" => {
+            bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n']
+        }
+        "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+fn is_likely_public_http_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let trimmed = host.trim_matches(|ch| ch == '[' || ch == ']');
+    if trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.eq_ignore_ascii_case("localhost.")
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".lan")
+        || trimmed.ends_with(".internal")
+        || trimmed.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+                !(v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || is_cgnat)
+            }
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                !(v6.is_loopback() || v6.is_unspecified() || is_unique_local || is_link_local)
+            }
+        };
+    }
+    trimmed.contains('.')
 }
 
 fn extract_detail_url(event: &Value) -> Option<String> {
@@ -1346,5 +1569,140 @@ mod tests {
             url.as_str(),
             "https://proxy.example.com/tg/bot123456:AA_test_token_12345/sendPhoto"
         );
+    }
+
+    #[test]
+    fn inline_image_extraction_validates_mime_magic_and_redacts_debug() {
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0x00];
+        let webp = b"RIFF\x12\x00\x00\x00WEBPVP8 ".to_vec();
+
+        let target_jpeg = json!({
+            "inlineImage": {
+                "mimeType": "image/jpeg",
+                "dataBase64": base64::engine::general_purpose::STANDARD.encode(&jpeg)
+            }
+        });
+        let extracted = extract_inline_image(&target_jpeg).expect("valid jpeg");
+        assert_eq!(extracted.mime_type, "image/jpeg");
+        assert_eq!(extracted.filename, "cover.jpg");
+        assert_eq!(extracted.bytes, jpeg);
+        assert!(format!("{extracted:?}").contains("bytes_len: 6"));
+
+        let target_png = json!({
+            "inlineImage": {
+                "mimeType": "image/png",
+                "dataBase64": base64::engine::general_purpose::STANDARD.encode(&png)
+            }
+        });
+        assert_eq!(
+            extract_inline_image(&target_png)
+                .expect("valid png")
+                .filename,
+            "cover.png"
+        );
+
+        let target_webp = json!({
+            "inlineImage": {
+                "mimeType": "image/webp",
+                "dataBase64": base64::engine::general_purpose::STANDARD.encode(&webp)
+            }
+        });
+        assert_eq!(
+            extract_inline_image(&target_webp)
+                .expect("valid webp")
+                .filename,
+            "cover.webp"
+        );
+
+        // Magic mismatch, unsupported MIME, invalid base64, and empty payload are ignored.
+        for bad_target in [
+            json!({
+                "inlineImage": {
+                    "mimeType": "image/jpeg",
+                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(&png)
+                }
+            }),
+            json!({
+                "inlineImage": {
+                    "mimeType": "image/svg+xml",
+                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(b"<svg/>")
+                }
+            }),
+            json!({
+                "inlineImage": {
+                    "mimeType": "image/jpeg",
+                    "dataBase64": "%%%not-base64%%%"
+                }
+            }),
+            json!({
+                "inlineImage": {
+                    "mimeType": "image/jpeg",
+                    "dataBase64": ""
+                }
+            }),
+        ] {
+            assert!(extract_inline_image(&bad_target).is_none());
+        }
+    }
+
+    #[test]
+    fn public_http_url_classifier_distinguishes_public_and_lan_urls() {
+        assert!(is_likely_public_http_url(
+            "https://image.tmdb.org/t/p/w780/poster.jpg"
+        ));
+        assert!(is_likely_public_http_url("https://203.0.113.10/cover.jpg"));
+
+        for non_public in [
+            "http://127.0.0.1:8096/api/v1/items/1/images/Primary",
+            "http://localhost:8096/api/v1/items/1/images/Primary",
+            "http://192.168.1.10:8096/api/v1/items/1/images/Primary",
+            "http://10.0.0.8:8096/api/v1/items/1/images/Primary",
+            "http://100.64.0.2:8096/api/v1/items/1/images/Primary",
+            "http://fnos.local:8096/api/v1/items/1/images/Primary",
+            "http://fnos:8096/api/v1/items/1/images/Primary",
+            "http://[fd00::1]:8096/api/v1/items/1/images/Primary",
+        ] {
+            assert!(
+                !is_likely_public_http_url(non_public),
+                "expected `{non_public}` to be treated as non-public"
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_photo_body_encodes_fields_and_binary_photo() {
+        let image = InlineImage {
+            mime_type: "image/jpeg",
+            filename: "cover.jpg",
+            bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0xAA, 0xBB, 0xFF, 0xD9],
+        };
+        let (content_type, bytes) = build_multipart_photo_body(
+            &[
+                ("chat_id", "-1001234567890".to_owned()),
+                ("caption", "<b>Test</b>".to_owned()),
+                ("parse_mode", "HTML".to_owned()),
+            ],
+            &image,
+        );
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("multipart boundary header");
+        assert!(!boundary.is_empty());
+
+        let header_marker = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+        );
+        let photo_pos = bytes
+            .windows(header_marker.len())
+            .position(|window| window == header_marker.as_bytes())
+            .expect("photo part header present");
+        let binary_start = photo_pos + header_marker.len();
+        assert_eq!(
+            &bytes[binary_start..binary_start + image.bytes.len()],
+            image.bytes.as_slice()
+        );
+        let closing = format!("\r\n--{boundary}--\r\n");
+        assert!(bytes.ends_with(closing.as_bytes()));
     }
 }

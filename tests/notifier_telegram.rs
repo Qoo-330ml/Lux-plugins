@@ -12,12 +12,13 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, State},
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::post,
 };
+use base64::Engine as _;
 use luxd::application::plugin_protocol::{
     NotificationSendRpcResult, NotificationSendStatus, PluginManifest, PluginRequest,
     PluginResponse,
@@ -111,7 +112,9 @@ impl MockReply {
 struct RecordedRequest {
     bot_segment: String,
     method: String,
+    content_type: Option<String>,
     body: Value,
+    raw_body: Vec<u8>,
 }
 
 struct MockState {
@@ -191,8 +194,14 @@ impl Drop for MockServer {
 async fn handle_telegram(
     State(state): State<Arc<MockState>>,
     Path((bot_segment, method)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    headers: HeaderMap,
+    raw_body: Bytes,
 ) -> Response {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = serde_json::from_slice::<Value>(&raw_body).unwrap_or(Value::Null);
     state
         .requests
         .lock()
@@ -200,7 +209,9 @@ async fn handle_telegram(
         .push(RecordedRequest {
             bot_segment,
             method,
+            content_type,
             body,
+            raw_body: raw_body.to_vec(),
         });
     let reply = state.next_reply();
     if let Some(delay) = reply.delay {
@@ -229,7 +240,24 @@ fn send_request(
     event_data: Value,
     approval: PrivateNetwork,
 ) -> PluginRequest {
+    send_request_with_inline_image(secret, config, event_data, None, approval)
+}
+
+fn send_request_with_inline_image(
+    secret: Option<&str>,
+    config: Value,
+    event_data: Value,
+    inline_image: Option<Value>,
+    approval: PrivateNetwork,
+) -> PluginRequest {
     let allow_private_network = matches!(approval, PrivateNetwork::Approved);
+    let mut target = json!({
+        "url": "",
+        "allowPrivateNetwork": allow_private_network
+    });
+    if let Some(inline_image) = inline_image {
+        target["inlineImage"] = inline_image;
+    }
     let mut params = json!({
         "event": {
             "schemaVersion": 1,
@@ -239,10 +267,7 @@ fn send_request(
             "serverId": "server-1",
             "data": event_data
         },
-        "target": {
-            "url": "",
-            "allowPrivateNetwork": allow_private_network
-        },
+        "target": target,
         "config": config
     });
     if let Some(secret) = secret {
@@ -914,12 +939,207 @@ async fn keeps_bot_token_and_api_base_out_of_results_and_logs()
     Ok(())
 }
 
+#[tokio::test]
+async fn uploads_inline_cover_via_multipart_and_falls_back_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let jpeg_bytes = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0xFF,
+        0xD9,
+    ];
+    let encoded_jpeg = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+    let inline_image = json!({
+        "mimeType": "image/jpeg",
+        "filename": "cover.jpg",
+        "dataBase64": encoded_jpeg,
+    });
+
+    // 1. No public image URL -> direct multipart upload with all form fields and raw bytes.
+    let direct_multipart = MockServer::start(MockReply::ok(501)).await?;
+    // 2. LAN image URL + inline image -> prefers multipart upload directly.
+    let lan_prefers_multipart = MockServer::start(MockReply::ok(502)).await?;
+    // 3. Public image URL fails 400 -> falls back to multipart upload -> succeeds.
+    let url_to_multipart = MockServer::start_sequence(
+        vec![
+            MockReply::telegram_error(400, 400, "Bad Request: failed to get HTTP URL content"),
+            MockReply::ok(503),
+        ],
+        MockReply::ok(503),
+    )
+    .await?;
+    // 4. Multipart upload rejected 400 -> falls back to sendMessage -> succeeds.
+    let multipart_to_text = MockServer::start_sequence(
+        vec![
+            MockReply::telegram_error(400, 400, "Bad Request: IMAGE_PROCESS_FAILED"),
+            MockReply::ok(504),
+        ],
+        MockReply::ok(504),
+    )
+    .await?;
+    // 5. Invalid inline image (magic mismatch) -> safely ignored and delivered as sendMessage.
+    let invalid_inline = MockServer::start(MockReply::ok(505)).await?;
+
+    let mut lan_event = plain_event_data();
+    lan_event["image"] = json!("http://192.168.1.20:8096/api/v1/items/ep-1/images/Primary");
+    lan_event["link"] = json!("https://lux.example.com/items/ep-1");
+
+    let run = run_plugin(vec![
+        send_request_with_inline_image(
+            Some(TEST_BOT_TOKEN),
+            json!({
+                "chatId": TEST_CHAT_ID,
+                "messageThreadId": 7,
+                "captionPosition": "above",
+                "disableNotification": true,
+                "apiBase": direct_multipart.api_base()
+            }),
+            json!({
+                "title": "📺 剧集更新 · 三体",
+                "content": "第 1 季 第 1 集\n媒体库：剧集",
+                "link": "https://lux.example.com/items/series-1"
+            }),
+            Some(inline_image.clone()),
+            PrivateNetwork::Approved,
+        ),
+        send_request_with_inline_image(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": lan_prefers_multipart.api_base()}),
+            lan_event,
+            Some(inline_image.clone()),
+            PrivateNetwork::Approved,
+        ),
+        send_request_with_inline_image(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": url_to_multipart.api_base()}),
+            rich_media_event_data(),
+            Some(inline_image.clone()),
+            PrivateNetwork::Approved,
+        ),
+        send_request_with_inline_image(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": multipart_to_text.api_base()}),
+            plain_event_data(),
+            Some(inline_image),
+            PrivateNetwork::Approved,
+        ),
+        send_request_with_inline_image(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": invalid_inline.api_base()}),
+            plain_event_data(),
+            Some(json!({
+                "mimeType": "image/jpeg",
+                "dataBase64": base64::engine::general_purpose::STANDARD.encode(b"not-a-jpeg")
+            })),
+            PrivateNetwork::Approved,
+        ),
+    ])
+    .await?;
+
+    // 1. Direct multipart assertions
+    let r0 = result_of(&run.responses[0]);
+    assert_eq!(r0.status, NotificationSendStatus::Delivered);
+    assert_eq!(r0.provider_request_id.as_deref(), Some("501"));
+    let reqs0 = direct_multipart.state.requests();
+    assert_eq!(reqs0.len(), 1);
+    assert_eq!(reqs0[0].method, "sendPhoto");
+    let ct0 = reqs0[0]
+        .content_type
+        .as_deref()
+        .expect("multipart content-type");
+    assert!(ct0.starts_with("multipart/form-data; boundary="));
+    let raw0 = String::from_utf8_lossy(&reqs0[0].raw_body);
+    assert!(raw0.contains("name=\"chat_id\"\r\n\r\n-1001234567890"));
+    assert!(raw0.contains("name=\"message_thread_id\"\r\n\r\n7"));
+    assert!(raw0.contains("name=\"parse_mode\"\r\n\r\nHTML"));
+    assert!(raw0.contains("name=\"show_caption_above_media\"\r\n\r\ntrue"));
+    assert!(raw0.contains("name=\"disable_notification\"\r\n\r\ntrue"));
+    assert!(raw0.contains("name=\"reply_markup\""));
+    assert!(raw0.contains("https://lux.example.com/items/series-1"));
+    assert!(raw0.contains("name=\"photo\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg"));
+    assert!(
+        reqs0[0]
+            .raw_body
+            .windows(jpeg_bytes.len())
+            .any(|window| window == jpeg_bytes.as_slice()),
+        "uploaded multipart body must contain exact JPEG bytes"
+    );
+
+    // 2. LAN image URL skipped in favor of multipart upload
+    let r1 = result_of(&run.responses[1]);
+    assert_eq!(r1.status, NotificationSendStatus::Delivered);
+    assert_eq!(r1.provider_request_id.as_deref(), Some("502"));
+    let reqs1 = lan_prefers_multipart.state.requests();
+    assert_eq!(reqs1.len(), 1);
+    assert_eq!(reqs1[0].method, "sendPhoto");
+    assert!(
+        reqs1[0]
+            .content_type
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("multipart/form-data; boundary=")
+    );
+
+    // 3. Public URL 400 -> multipart upload retry
+    let r2 = result_of(&run.responses[2]);
+    assert_eq!(r2.status, NotificationSendStatus::Delivered);
+    assert_eq!(r2.provider_request_id.as_deref(), Some("503"));
+    let reqs2 = url_to_multipart.state.requests();
+    assert_eq!(reqs2.len(), 2);
+    assert_eq!(reqs2[0].method, "sendPhoto");
+    assert_eq!(
+        reqs2[0].body["photo"],
+        "https://image.tmdb.org/t/p/w780/poster.jpg"
+    );
+    assert_eq!(reqs2[1].method, "sendPhoto");
+    assert!(
+        reqs2[1]
+            .content_type
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("multipart/form-data; boundary=")
+    );
+
+    // 4. Multipart 400 -> sendMessage fallback
+    let r3 = result_of(&run.responses[3]);
+    assert_eq!(r3.status, NotificationSendStatus::Delivered);
+    assert_eq!(r3.provider_request_id.as_deref(), Some("504"));
+    let reqs3 = multipart_to_text.state.requests();
+    assert_eq!(reqs3.len(), 2);
+    assert_eq!(reqs3[0].method, "sendPhoto");
+    assert!(
+        reqs3[0]
+            .content_type
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("multipart/form-data; boundary=")
+    );
+    assert_eq!(reqs3[1].method, "sendMessage");
+
+    // 5. Invalid inline image ignored cleanly
+    let r4 = result_of(&run.responses[4]);
+    assert_eq!(r4.status, NotificationSendStatus::Delivered);
+    assert_eq!(r4.provider_request_id.as_deref(), Some("505"));
+    let reqs4 = invalid_inline.state.requests();
+    assert_eq!(reqs4.len(), 1);
+    assert_eq!(reqs4[0].method, "sendMessage");
+
+    // Ensure inline image base64 payload never leaks into RPC results or stderr logs.
+    let all_responses = run
+        .responses
+        .iter()
+        .map(encoded_response)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!all_responses.contains(&encoded_jpeg));
+    assert!(!run.logs.contains(&encoded_jpeg));
+    Ok(())
+}
+
 #[test]
 fn manifest_declares_single_secret_and_passes_host_validation() {
     let manifest = PluginManifest::from_value(
         serde_json::from_str(
             &include_str!("../manifests/org.lux.notifier.telegram.json")
-                .replace("__VERSION__", "0.1.1")
+                .replace("__VERSION__", "0.2.0")
                 .replace(
                     "__ENTRYPOINT__",
                     "binaries/${platform}-${arch}/lux-plugin-notifier-telegram",
@@ -933,7 +1153,7 @@ fn manifest_declares_single_secret_and_passes_host_validation() {
     assert_eq!(manifest.plugin_type, "notification");
     assert_eq!(manifest.category, "NOTIFICATION");
     assert_eq!(manifest.capabilities, vec!["notification.send"]);
-    assert_eq!(manifest.version, "0.1.1");
+    assert_eq!(manifest.version, "0.2.0");
     assert_eq!(
         manifest.compatible_editions,
         vec!["lux".to_owned(), "lux-hexgate".to_owned()]
