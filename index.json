@@ -534,6 +534,39 @@
       ]
     },
     {
+      "id": "org.lux.ff-cache-probe",
+      "name": "FF 云端媒体信息缓存",
+      "description": "按内容 SHA1 查询兼容 MediaTidy（ff-cache-v2 / v1 / HTTP Bearer）的 FF 云端媒体信息缓存，秒级补全 STRM 媒体信息；未命中时返回 MEDIA_PROBE_CACHE_MISS 自动回退至 Lux 内置 Range 探测。",
+      "type": "media_probe",
+      "category": "MEDIA",
+      "version": "0.1.0",
+      "runtime": "process",
+      "transport": "uds-http",
+      "providerKey": null,
+      "aliases": [],
+      "compatibleEditions": [
+        "lux",
+        "lux-hexgate"
+      ],
+      "capabilities": [
+        "media.probe"
+      ],
+      "packages": [
+        {
+          "platform": "linux",
+          "arch": "aarch64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.ff-cache-probe/org.lux.ff-cache-probe-0.1.0-linux-aarch64.zip",
+          "sha256": "476977835623fd1b90bdeba15bbdb18b5cdb05baf0181d0e0dbfb5c8a4c2c16d"
+        },
+        {
+          "platform": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.ff-cache-probe/org.lux.ff-cache-probe-0.1.0-linux-x86_64.zip",
+          "sha256": "9b8745be6238b3ca8d30f4b55c8dab0797b885613f0cc4e5f7bfe5d47e7f85c1"
+        }
+      ]
+    },
+    {
       "id": "org.lux.intro-outro-detector",
       "name": "片头片尾检测",
       "description": "使用带位误差容忍、对齐和跨分集共识的有界 Chromaprint 指纹识别共同片头和片尾。",
