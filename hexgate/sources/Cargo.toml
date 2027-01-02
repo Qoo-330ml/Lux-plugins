@@ -37,7 +37,3 @@ path = "src/bin/hexgate-source-anime.rs"
 [[bin]]
 name = "hexgate-source-pt"
 path = "src/bin/hexgate-source-pt.rs"
-
-[[bin]]
-name = "hexgate-source-hdhaven"
-path = "src/bin/hexgate-source-hdhaven.rs"

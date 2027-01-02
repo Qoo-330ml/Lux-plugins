@@ -29,7 +29,7 @@ hexgate_publish = load_script_module("publish_hexgate_releases", "publish-hexgat
 
 
 class HexgateReleasePipelineTest(unittest.TestCase):
-    def test_catalog_contains_all_12_non_core_plugins_and_excludes_private_hdhive(self):
+    def test_catalog_contains_all_11_non_core_plugins_and_excludes_private_relay_plugins(self):
         catalog = json.loads((ROOT / "hexgate" / "plugins.json").read_text(encoding="utf-8"))
         ids = [entry["id"] for entry in catalog]
         expected = {
@@ -43,11 +43,11 @@ class HexgateReleasePipelineTest(unittest.TestCase):
             "dian115",
             "anime",
             "pt",
-            "hdhaven",
             "transmission",
         }
         self.assertEqual(set(ids), expected)
         self.assertNotIn("hdhive", ids)
+        self.assertNotIn("hdhaven", ids)
         self.assertNotIn("115", ids)
         self.assertNotIn("tg", ids)
         self.assertNotIn("qbittorrent", ids)

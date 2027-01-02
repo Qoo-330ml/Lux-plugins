@@ -1805,15 +1805,14 @@ mod tests {
 
     #[test]
     fn catalog_plugin_version_reads_real_versions_from_plugins_json() {
-        let hdhaven_ver = catalog_plugin_version("hdhaven");
-        assert_ne!(hdhaven_ver, "0.1.0");
-        assert!(!hdhaven_ver.is_empty());
+        let dian115_ver = catalog_plugin_version("dian115");
+        assert_ne!(dian115_ver, "0.1.0");
+        assert!(!dian115_ver.is_empty());
         assert_eq!(
-            catalog_plugin_version("HDHAVEN"),
-            hdhaven_ver,
+            catalog_plugin_version("DIAN115"),
+            dian115_ver,
             "lookup should be case-insensitive"
         );
-        assert_ne!(catalog_plugin_version("dian115"), "0.1.0");
         assert_ne!(catalog_plugin_version("webdav"), "0.1.0");
         assert_ne!(catalog_plugin_version("transmission"), "0.1.0");
         assert_eq!(
