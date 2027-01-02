@@ -17,6 +17,7 @@
 
 use std::{
     fmt,
+    net::IpAddr,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -84,6 +85,18 @@ const ERROR_INVALID_RESPONSE: &str = "provider_invalid_response";
 const ERROR_RATE_LIMITED: &str = "provider_rate_limited";
 const ERROR_DELIVERY_TIMEOUT: &str = "delivery_timeout";
 const ERROR_TIMEOUT_AFTER_SEND: &str = "timeout_after_send";
+const ERROR_TELEGRAM_CHAT_NOT_FOUND: &str = "telegram_chat_not_found";
+const ERROR_TELEGRAM_CHAT_IS_BOT: &str = "telegram_chat_is_bot";
+const ERROR_TELEGRAM_THREAD_NOT_FOUND: &str = "telegram_thread_not_found";
+const ERROR_TELEGRAM_GROUP_UPGRADED: &str = "telegram_group_upgraded";
+const ERROR_TELEGRAM_BOT_BLOCKED: &str = "telegram_bot_blocked";
+const ERROR_TELEGRAM_NO_PERMISSION: &str = "telegram_no_permission";
+const ERROR_TELEGRAM_EMPTY_CHAT_ID: &str = "telegram_empty_chat_id";
+const ERROR_TELEGRAM_EMPTY_MESSAGE: &str = "telegram_empty_message";
+const ERROR_TELEGRAM_INVALID_ENTITIES: &str = "telegram_invalid_entities";
+const ERROR_TELEGRAM_INVALID_BUTTON_URL: &str = "telegram_invalid_button_url";
+const ERROR_TELEGRAM_MESSAGE_TOO_LONG: &str = "telegram_message_too_long";
+const ERROR_TELEGRAM_PHOTO_REJECTED: &str = "telegram_photo_rejected";
 
 const PLUGIN_IDENTITY: NotifierIdentity = NotifierIdentity {
     id: PLUGIN_ID,
@@ -172,6 +185,7 @@ struct OutboundRequest {
     kind: AttemptKind,
     payload: Value,
     has_button: bool,
+    use_html: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,6 +217,7 @@ enum SendOutcome {
     Done(NotificationSendRpcResult),
     FallbackToText,
     FallbackWithoutButton,
+    FallbackPlainText,
 }
 
 /// Delivers one `notification.send` RPC request.
@@ -275,17 +290,19 @@ async fn run_delivery(
     let mut use_compact_preview =
         config.message_mode == MessageMode::Compact && context.image_url.is_some();
     let mut include_button = context.detail_url.is_some();
+    let mut use_html = true;
 
-    // At most 3 attempts: initial -> optional photo fallback -> optional button fallback.
-    // Every fallback happens strictly after an explicit Telegram 400 rejection, so a message is
-    // never duplicated.
-    for _ in 0..3 {
+    // At most 4 attempts: initial -> optional photo fallback -> optional button fallback ->
+    // optional plain-text fallback. Every fallback happens strictly after an explicit Telegram 400
+    // rejection, so a message is never duplicated.
+    for _ in 0..4 {
         let outbound = build_outbound_request(
             config,
             context,
             use_photo,
             use_compact_preview,
             include_button,
+            use_html,
         );
         match send_once(&client, guarded.url(), token, &outbound, dispatched).await {
             SendOutcome::Done(result) => return result,
@@ -299,9 +316,13 @@ async fn run_delivery(
                 dispatched.store(false, Ordering::SeqCst);
                 include_button = false;
             }
-            SendOutcome::FallbackToText | SendOutcome::FallbackWithoutButton => {
-                return failed("telegram_code_400");
+            SendOutcome::FallbackPlainText if use_html => {
+                dispatched.store(false, Ordering::SeqCst);
+                use_html = false;
             }
+            SendOutcome::FallbackToText => return failed(ERROR_TELEGRAM_PHOTO_REJECTED),
+            SendOutcome::FallbackWithoutButton => return failed(ERROR_TELEGRAM_INVALID_BUTTON_URL),
+            SendOutcome::FallbackPlainText => return failed(ERROR_TELEGRAM_INVALID_ENTITIES),
         }
     }
 
@@ -407,13 +428,17 @@ fn classify_telegram_error(
         return SendOutcome::Done(result);
     }
 
+    let description = api_response.description.as_deref().unwrap_or_default();
+
     if effective_code == 400 || http_status == 400 {
-        let description = api_response.description.as_deref().unwrap_or_default();
         if outbound.kind == AttemptKind::Photo && is_photo_fallback_description(description) {
             return SendOutcome::FallbackToText;
         }
         if outbound.has_button && is_button_url_fallback_description(description) {
             return SendOutcome::FallbackWithoutButton;
+        }
+        if outbound.use_html && is_entities_fallback_description(description) {
+            return SendOutcome::FallbackPlainText;
         }
     }
 
@@ -426,21 +451,80 @@ fn classify_telegram_error(
         return SendOutcome::Done(result);
     }
 
-    SendOutcome::Done(failed(&format!("telegram_code_{effective_code}")))
+    let error_code = classify_telegram_error_code(effective_code, description);
+    SendOutcome::Done(failed(&error_code))
+}
+
+fn classify_telegram_error_code(effective_code: i64, description: &str) -> String {
+    if matches!(effective_code, 400 | 403) {
+        let lower = description.to_ascii_lowercase();
+        if lower.contains("chat not found") {
+            return ERROR_TELEGRAM_CHAT_NOT_FOUND.to_owned();
+        }
+        if lower.contains("bots can't send messages to bots") {
+            return ERROR_TELEGRAM_CHAT_IS_BOT.to_owned();
+        }
+        if lower.contains("message thread not found")
+            || lower.contains("topic_closed")
+            || lower.contains("topic_deleted")
+        {
+            return ERROR_TELEGRAM_THREAD_NOT_FOUND.to_owned();
+        }
+        if lower.contains("group chat was upgraded to a supergroup chat") {
+            return ERROR_TELEGRAM_GROUP_UPGRADED.to_owned();
+        }
+        if lower.contains("bot was blocked by the user")
+            || lower.contains("user is deactivated")
+            || lower.contains("bot was kicked")
+            || lower.contains("bot can't initiate conversation with a user")
+            || lower.contains("bot is not a member")
+        {
+            return ERROR_TELEGRAM_BOT_BLOCKED.to_owned();
+        }
+        if lower.contains("not enough rights")
+            || lower.contains("need administrator rights")
+            || lower.contains("have no rights to send a message")
+            || lower.contains("chat_write_forbidden")
+            || lower.contains("channel_private")
+        {
+            return ERROR_TELEGRAM_NO_PERMISSION.to_owned();
+        }
+        if lower.contains("chat_id is empty") {
+            return ERROR_TELEGRAM_EMPTY_CHAT_ID.to_owned();
+        }
+        if lower.contains("message text is empty") {
+            return ERROR_TELEGRAM_EMPTY_MESSAGE.to_owned();
+        }
+        if is_entities_fallback_description(description) {
+            return ERROR_TELEGRAM_INVALID_ENTITIES.to_owned();
+        }
+        if is_button_url_fallback_description(description) {
+            return ERROR_TELEGRAM_INVALID_BUTTON_URL.to_owned();
+        }
+        if lower.contains("message is too long") || lower.contains("caption is too long") {
+            return ERROR_TELEGRAM_MESSAGE_TOO_LONG.to_owned();
+        }
+    }
+    format!("telegram_code_{effective_code}")
 }
 
 fn is_photo_fallback_description(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     [
         "failed to get http url content",
+        "failed to get http url",
         "wrong file identifier/http url specified",
         "wrong remote file identifier",
         "wrong type of the web page content",
         "photo_invalid_dimensions",
         "photo_save_file_invalid",
+        "photo_ext_invalid",
+        "image_process_failed",
+        "file_parts_invalid",
+        "file of size 0",
         "webpage_curl_failed",
         "webpage_media_empty",
-        "wrong http url specified",
+        "wrong http url",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -451,6 +535,14 @@ fn is_button_url_fallback_description(description: &str) -> bool {
     lower.contains("inline keyboard button url")
         || lower.contains("button_url_invalid")
         || lower.contains("can't parse inline keyboard button")
+        || lower.contains("wrong http url")
+        || lower.contains("url host is empty")
+}
+
+fn is_entities_fallback_description(description: &str) -> bool {
+    description
+        .to_ascii_lowercase()
+        .contains("can't parse entities")
 }
 
 fn build_outbound_request(
@@ -459,13 +551,16 @@ fn build_outbound_request(
     use_photo: bool,
     use_compact_preview: bool,
     include_button: bool,
+    use_html: bool,
 ) -> OutboundRequest {
     let mut payload = Map::new();
     payload.insert("chat_id".to_owned(), json!(config.chat_id));
     if let Some(thread_id) = config.message_thread_id {
         payload.insert("message_thread_id".to_owned(), json!(thread_id));
     }
-    payload.insert("parse_mode".to_owned(), json!("HTML"));
+    if use_html {
+        payload.insert("parse_mode".to_owned(), json!("HTML"));
+    }
     if config.disable_notification {
         payload.insert("disable_notification".to_owned(), json!(true));
     }
@@ -489,8 +584,11 @@ fn build_outbound_request(
     }
 
     if use_photo && let Some(photo_url) = context.image_url.as_deref() {
-        let caption =
-            format_telegram_html(&context.title, &context.body, TELEGRAM_CAPTION_MAX_UTF16);
+        let caption = if use_html {
+            format_telegram_html(&context.title, &context.body, TELEGRAM_CAPTION_MAX_UTF16)
+        } else {
+            format_telegram_plain(&context.title, &context.body, TELEGRAM_CAPTION_MAX_UTF16)
+        };
         payload.insert("photo".to_owned(), json!(photo_url));
         payload.insert("caption".to_owned(), json!(caption));
         if config.caption_position.is_above() {
@@ -500,10 +598,15 @@ fn build_outbound_request(
             kind: AttemptKind::Photo,
             payload: Value::Object(payload),
             has_button,
+            use_html,
         };
     }
 
-    let text = format_telegram_html(&context.title, &context.body, TELEGRAM_TEXT_MAX_UTF16);
+    let text = if use_html {
+        format_telegram_html(&context.title, &context.body, TELEGRAM_TEXT_MAX_UTF16)
+    } else {
+        format_telegram_plain(&context.title, &context.body, TELEGRAM_TEXT_MAX_UTF16)
+    };
     payload.insert("text".to_owned(), json!(text));
     if use_compact_preview && let Some(preview_url) = context.image_url.as_deref() {
         let mut preview = Map::new();
@@ -525,6 +628,7 @@ fn build_outbound_request(
         kind: AttemptKind::Message,
         payload: Value::Object(payload),
         has_button,
+        use_html,
     }
 }
 
@@ -614,6 +718,29 @@ fn format_telegram_html(title: &str, body: &str, max_utf16_units: usize) -> Stri
         rendered_parts.push(body_rendered.join("\n"));
     }
     rendered_parts.join("")
+}
+
+/// Formats Lux's rendered `(title, body)` into plain text without `parse_mode`, used as a safe
+/// fallback if an upstream Bot API server rejects Telegram HTML entities (e.g. legacy self-hosted
+/// servers that do not yet recognize `<blockquote expandable>`).
+fn format_telegram_plain(title: &str, body: &str, max_utf16_units: usize) -> String {
+    if max_utf16_units == 0 {
+        return String::new();
+    }
+    let clean_title = match title.trim() {
+        "" => FALLBACK_TITLE,
+        trimmed => trimmed,
+    };
+    let clean_body = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if clean_body.is_empty() {
+        return truncate_utf16(clean_title, max_utf16_units);
+    }
+    truncate_utf16(&format!("{clean_title}\n\n{clean_body}"), max_utf16_units)
 }
 
 /// Splits body text into ordinary lines and collapsible `<blockquote expandable>` blocks for
@@ -767,11 +894,23 @@ fn extract_detail_url(event: &Value) -> Option<String> {
     let validated = valid_http_url(raw)?;
     let parsed = Url::parse(&validated).ok()?;
     let host = parsed.host_str()?;
-    // Telegram rejects `localhost` inline keyboard button URLs; skip attaching a broken button.
-    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+    // Telegram rejects `localhost`, loopback/unspecified IPs, and single-label LAN hostnames in
+    // inline keyboard button URLs; skip attaching a button that is guaranteed to be rejected.
+    if is_unroutable_button_host(host) {
         return None;
     }
     Some(validated)
+}
+
+fn is_unroutable_button_host(host: &str) -> bool {
+    let trimmed = host.trim_matches(|ch| ch == '[' || ch == ']');
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    !trimmed.contains('.')
 }
 
 fn valid_http_url(raw: &str) -> Option<String> {
@@ -1111,6 +1250,9 @@ mod tests {
         assert!(is_photo_fallback_description(
             "Bad Request: wrong type of the web page content"
         ));
+        assert!(is_photo_fallback_description(
+            "Bad Request: IMAGE_PROCESS_FAILED"
+        ));
         assert!(!is_photo_fallback_description(
             "Bad Request: chat not found"
         ));
@@ -1118,9 +1260,81 @@ mod tests {
         assert!(is_button_url_fallback_description(
             "Bad Request: inline keyboard button URL 'http://192.168.1.2' is invalid"
         ));
+        assert!(is_button_url_fallback_description(
+            "Bad Request: Wrong HTTP URL"
+        ));
         assert!(!is_button_url_fallback_description(
             "Bad Request: chat not found"
         ));
+
+        assert!(is_entities_fallback_description(
+            "Bad Request: can't parse entities: Unsupported start tag \"blockquote\""
+        ));
+    }
+
+    #[test]
+    fn classifies_common_telegram_400_and_403_descriptions_into_actionable_codes() {
+        assert_eq!(
+            classify_telegram_error_code(400, "Bad Request: chat not found"),
+            ERROR_TELEGRAM_CHAT_NOT_FOUND
+        );
+        assert_eq!(
+            classify_telegram_error_code(400, "Forbidden: bots can't send messages to bots"),
+            ERROR_TELEGRAM_CHAT_IS_BOT
+        );
+        assert_eq!(
+            classify_telegram_error_code(400, "Bad Request: message thread not found"),
+            ERROR_TELEGRAM_THREAD_NOT_FOUND
+        );
+        assert_eq!(
+            classify_telegram_error_code(
+                400,
+                "Bad Request: group chat was upgraded to a supergroup chat"
+            ),
+            ERROR_TELEGRAM_GROUP_UPGRADED
+        );
+        assert_eq!(
+            classify_telegram_error_code(403, "Forbidden: bot was blocked by the user"),
+            ERROR_TELEGRAM_BOT_BLOCKED
+        );
+        assert_eq!(
+            classify_telegram_error_code(
+                400,
+                "Bad Request: not enough rights to send text messages to the chat"
+            ),
+            ERROR_TELEGRAM_NO_PERMISSION
+        );
+        assert_eq!(
+            classify_telegram_error_code(400, "Bad Request: something completely new"),
+            "telegram_code_400"
+        );
+    }
+
+    #[test]
+    fn detail_url_skips_loopback_and_single_label_hosts() {
+        for skipped in [
+            "http://localhost:8096/item/1",
+            "http://127.0.0.1:8096/item/1",
+            "http://[::1]:8096/item/1",
+            "http://fnos:8096/item/1",
+        ] {
+            let event = json!({ "data": { "detailUrl": skipped } });
+            assert!(
+                extract_detail_url(&event).is_none(),
+                "expected `{skipped}` to be skipped"
+            );
+        }
+        let public = json!({ "data": { "detailUrl": "https://lux.example.com/item/1" } });
+        assert_eq!(
+            extract_detail_url(&public).as_deref(),
+            Some("https://lux.example.com/item/1")
+        );
+    }
+
+    #[test]
+    fn plain_fallback_formatter_strips_no_text_and_respects_utf16_limit() {
+        let plain = format_telegram_plain("🎬 <标题>", "第一行\n\n第二行 & 更多", 1_024);
+        assert_eq!(plain, "🎬 <标题>\n\n第一行\n第二行 & 更多");
     }
 
     #[test]

@@ -630,7 +630,7 @@ async fn classifies_rate_limit_server_errors_and_permanent_failures()
 
     let r2 = result_of(&run.responses[2]);
     assert_eq!(r2.status, NotificationSendStatus::Failed);
-    assert_eq!(r2.error_code.as_deref(), Some("telegram_code_400"));
+    assert_eq!(r2.error_code.as_deref(), Some("telegram_chat_not_found"));
 
     let r3 = result_of(&run.responses[3]);
     assert_eq!(r3.status, NotificationSendStatus::Retryable);
@@ -645,6 +645,138 @@ async fn classifies_rate_limit_server_errors_and_permanent_failures()
     let r5 = result_of(&run.responses[5]);
     assert_eq!(r5.status, NotificationSendStatus::Failed);
     assert_eq!(r5.error_code.as_deref(), Some("provider_invalid_response"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn classifies_specific_telegram_400_403_reasons_and_falls_back_from_html_entities_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let chat_is_bot = MockServer::start(MockReply::telegram_error(
+        400,
+        400,
+        "Forbidden: bots can't send messages to bots",
+    ))
+    .await?;
+    let missing_thread = MockServer::start(MockReply::telegram_error(
+        400,
+        400,
+        "Bad Request: message thread not found",
+    ))
+    .await?;
+    let blocked = MockServer::start(MockReply::telegram_error(
+        403,
+        403,
+        "Forbidden: bot was blocked by the user",
+    ))
+    .await?;
+    let no_rights = MockServer::start(MockReply::telegram_error(
+        400,
+        400,
+        "Bad Request: not enough rights to send text messages to the chat",
+    ))
+    .await?;
+    let entities_fallback = MockServer::start_sequence(
+        vec![
+            MockReply::telegram_error(
+                400,
+                400,
+                "Bad Request: can't parse entities: Unsupported start tag \"blockquote\"",
+            ),
+            MockReply::ok(404),
+        ],
+        MockReply::ok(404),
+    )
+    .await?;
+    let image_process_fallback = MockServer::start_sequence(
+        vec![
+            MockReply::telegram_error(400, 400, "Bad Request: IMAGE_PROCESS_FAILED"),
+            MockReply::ok(405),
+        ],
+        MockReply::ok(405),
+    )
+    .await?;
+
+    let run = run_plugin(vec![
+        send_request(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": chat_is_bot.api_base()}),
+            plain_event_data(),
+            PrivateNetwork::Approved,
+        ),
+        send_request(
+            Some(TEST_BOT_TOKEN),
+            json!({
+                "chatId": TEST_CHAT_ID,
+                "messageThreadId": 99,
+                "apiBase": missing_thread.api_base()
+            }),
+            plain_event_data(),
+            PrivateNetwork::Approved,
+        ),
+        send_request(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": blocked.api_base()}),
+            plain_event_data(),
+            PrivateNetwork::Approved,
+        ),
+        send_request(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": no_rights.api_base()}),
+            plain_event_data(),
+            PrivateNetwork::Approved,
+        ),
+        send_request(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": entities_fallback.api_base()}),
+            plain_event_data(),
+            PrivateNetwork::Approved,
+        ),
+        send_request(
+            Some(TEST_BOT_TOKEN),
+            json!({"chatId": TEST_CHAT_ID, "apiBase": image_process_fallback.api_base()}),
+            rich_media_event_data(),
+            PrivateNetwork::Approved,
+        ),
+    ])
+    .await?;
+
+    let r0 = result_of(&run.responses[0]);
+    assert_eq!(r0.status, NotificationSendStatus::Failed);
+    assert_eq!(r0.error_code.as_deref(), Some("telegram_chat_is_bot"));
+
+    let r1 = result_of(&run.responses[1]);
+    assert_eq!(r1.status, NotificationSendStatus::Failed);
+    assert_eq!(r1.error_code.as_deref(), Some("telegram_thread_not_found"));
+
+    let r2 = result_of(&run.responses[2]);
+    assert_eq!(r2.status, NotificationSendStatus::Failed);
+    assert_eq!(r2.error_code.as_deref(), Some("telegram_bot_blocked"));
+
+    let r3 = result_of(&run.responses[3]);
+    assert_eq!(r3.status, NotificationSendStatus::Failed);
+    assert_eq!(r3.error_code.as_deref(), Some("telegram_no_permission"));
+
+    let r4 = result_of(&run.responses[4]);
+    assert_eq!(r4.status, NotificationSendStatus::Delivered);
+    assert_eq!(r4.provider_request_id.as_deref(), Some("404"));
+    let entity_requests = entities_fallback.state.requests();
+    assert_eq!(entity_requests.len(), 2);
+    assert_eq!(entity_requests[0].body["parse_mode"], "HTML");
+    assert!(entity_requests[1].body.get("parse_mode").is_none());
+    assert!(
+        !entity_requests[1].body["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("<b>")
+    );
+
+    let r5 = result_of(&run.responses[5]);
+    assert_eq!(r5.status, NotificationSendStatus::Delivered);
+    assert_eq!(r5.provider_request_id.as_deref(), Some("405"));
+    let photo_requests = image_process_fallback.state.requests();
+    assert_eq!(photo_requests.len(), 2);
+    assert_eq!(photo_requests[0].method, "sendPhoto");
+    assert_eq!(photo_requests[1].method, "sendMessage");
     Ok(())
 }
 
@@ -787,7 +919,7 @@ fn manifest_declares_single_secret_and_passes_host_validation() {
     let manifest = PluginManifest::from_value(
         serde_json::from_str(
             &include_str!("../manifests/org.lux.notifier.telegram.json")
-                .replace("__VERSION__", "0.1.0")
+                .replace("__VERSION__", "0.1.1")
                 .replace(
                     "__ENTRYPOINT__",
                     "binaries/${platform}-${arch}/lux-plugin-notifier-telegram",
@@ -801,7 +933,7 @@ fn manifest_declares_single_secret_and_passes_host_validation() {
     assert_eq!(manifest.plugin_type, "notification");
     assert_eq!(manifest.category, "NOTIFICATION");
     assert_eq!(manifest.capabilities, vec!["notification.send"]);
-    assert_eq!(manifest.version, "0.1.0");
+    assert_eq!(manifest.version, "0.1.1");
     assert_eq!(
         manifest.compatible_editions,
         vec!["lux".to_owned(), "lux-hexgate".to_owned()]
