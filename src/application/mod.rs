@@ -1,6 +1,7 @@
 pub mod danmaku;
 pub mod douban;
 pub mod emby_migration;
+pub mod ff_cache;
 pub mod ip_policy;
 pub mod jav;
 pub mod media_matching;

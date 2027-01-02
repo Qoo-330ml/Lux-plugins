@@ -17,7 +17,7 @@ Release 并刷新 `index.json`。
 | 类别 | 作用 |
 | --- | --- |
 | 元数据（SCRAPER） | 提供搜索、详情、图片、演职员、外部 ID 与预告片，例如 TMDb、豆瓣。 |
-| 媒体处理（MEDIA） | 媒体探测、弹幕匹配、片头片尾检测与在线章节查询。 |
+| 媒体处理（MEDIA） | 媒体探测（本地 ffprobe 与 FF 云端缓存 `org.lux.ff-cache-probe`）、弹幕匹配、片头片尾检测与在线章节查询。 |
 | 网络（NETWORK） | IP 归属地查询。 |
 | 通知（NOTIFICATION） | 把 Lux 生成的统一通知内容投递到外部 HTTP(S) 端点。 |
 | 迁移（MIGRATION） | 只读地从其他媒体服务器拉取数据，供 Lux 单向迁移。 |

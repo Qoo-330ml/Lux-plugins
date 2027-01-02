@@ -118,5 +118,11 @@
     "binary": "lux-plugin-payment-economy",
     "version": "0.2.0",
     "manifest": "manifests/org.lux.payment-economy.json"
+  },
+  {
+    "id": "org.lux.ff-cache-probe",
+    "binary": "lux-plugin-ff-cache-probe",
+    "version": "0.1.0",
+    "manifest": "manifests/org.lux.ff-cache-probe.json"
   }
 ]

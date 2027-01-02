@@ -1,0 +1,206 @@
+{
+  "formatVersion": 1,
+  "id": "org.lux.ff-cache-probe",
+  "name": "FF 云端媒体信息缓存",
+  "description": "按内容 SHA1 查询兼容 MediaTidy（ff-cache-v2 / v1 / HTTP Bearer）的 FF 云端媒体信息缓存，秒级补全 STRM 媒体信息；未命中时返回 MEDIA_PROBE_CACHE_MISS 自动回退至 Lux 内置 Range 探测。",
+  "version": "__VERSION__",
+  "apiVersion": 1,
+  "runtime": {
+    "kind": "process",
+    "entrypoint": "__ENTRYPOINT__",
+    "transport": "uds-http"
+  },
+  "type": "media_probe",
+  "category": "MEDIA",
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
+  "supportedItemTypes": [],
+  "capabilities": [
+    "media.probe"
+  ],
+  "configFields": [
+    {
+      "key": "endpoint",
+      "label": "FF 云端服务地址",
+      "type": "text",
+      "required": true,
+      "description": "FF 缓存服务端基地址，例如 https://ff.example.com（不含路径后缀）。"
+    },
+    {
+      "key": "protocol",
+      "label": "协议模式",
+      "type": "select",
+      "required": true,
+      "defaultValue": "v2",
+      "options": [
+        {
+          "value": "v2",
+          "label": "MediaTidy ff-cache-v2（X25519 + XChaCha20-Poly1305 + CBOR）"
+        },
+        {
+          "value": "v1",
+          "label": "MediaTidy v1（GET + HMAC-SHA256）"
+        },
+        {
+          "value": "http_bearer",
+          "label": "自建 HTTP Bearer JSON 接口"
+        }
+      ],
+      "description": "根据你的 FF 服务端实现的协议选择对应模式。"
+    },
+    {
+      "key": "serverPublicKey",
+      "label": "服务端 X25519 公钥（v2）",
+      "type": "password",
+      "required": false,
+      "sensitive": true,
+      "description": "v2 模式必填：32 字节服务端 X25519 公钥（支持 Hex 或 Base64）。"
+    },
+    {
+      "key": "sharedSecret",
+      "label": "共享密钥 / Bearer Token（v1 / http_bearer）",
+      "type": "password",
+      "required": false,
+      "sensitive": true,
+      "description": "v1 模式填 HMAC-SHA256 共享密钥；http_bearer 模式填 Authorization Bearer Token。"
+    },
+    {
+      "key": "clientId",
+      "label": "Client ID（v2）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "mediatidy-default",
+      "description": "v2 请求头 X-Mt-Client-Id。"
+    },
+    {
+      "key": "keyId",
+      "label": "Key ID（v2）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "ffv2-current",
+      "description": "v2 请求头 X-Mt-Key-Id 与 CBOR 信封中的 eKeyId。"
+    },
+    {
+      "key": "hkdfSalt",
+      "label": "HKDF Salt（v2，可选）",
+      "type": "text",
+      "required": false,
+      "defaultValue": "ff-cache-v2",
+      "description": "v2 密钥派生 Salt，需与服务端保持一致。"
+    },
+    {
+      "key": "hkdfInfo",
+      "label": "HKDF Info（v2，可选）",
+      "type": "text",
+      "required": false,
+      "description": "留空默认使用 ff-cache-v2\\n<keyId>\\ndirectional-keys。"
+    },
+    {
+      "key": "serviceType",
+      "label": "业务类型",
+      "type": "select",
+      "required": true,
+      "defaultValue": "organize_ff",
+      "options": [
+        {
+          "value": "organize_ff",
+          "label": "organize_ff（整理链路）"
+        },
+        {
+          "value": "ffprobe",
+          "label": "ffprobe（通用缓存）"
+        }
+      ]
+    },
+    {
+      "key": "queryPath",
+      "label": "自定义查询路径（可选）",
+      "type": "text",
+      "required": false,
+      "description": "留空使用默认路径：v2 为 /api/v2/exchange，v1 与 http_bearer 为 /api/v1/ff-probe-cache/query。"
+    },
+    {
+      "key": "licenseDescription",
+      "label": "授权描述 / 附加凭证（可选）",
+      "type": "password",
+      "required": false,
+      "sensitive": true,
+      "description": "若服务端要求额外校验 licenseDescription，可在此填写。"
+    },
+    {
+      "key": "allowPrivateNetwork",
+      "label": "允许局域网 / 本机地址",
+      "type": "toggle",
+      "defaultValue": false,
+      "description": "默认拒绝回环与私网地址；如 FF 缓存服务部署在局域网或同机 Docker 内，请开启。"
+    },
+    {
+      "key": "timeoutSeconds",
+      "label": "请求超时（秒）",
+      "type": "number",
+      "required": true,
+      "defaultValue": 15,
+      "minimum": 2,
+      "maximum": 120
+    },
+    {
+      "key": "libraryIds",
+      "label": "媒体库",
+      "type": "select",
+      "required": false,
+      "multiple": true,
+      "optionsSource": "media-libraries",
+      "defaultValue": [],
+      "description": "选择需要定时探测媒体信息的 STRM 媒体库。"
+    },
+    {
+      "key": "concurrency",
+      "label": "并发数",
+      "type": "number",
+      "required": true,
+      "defaultValue": 8,
+      "minimum": 1,
+      "maximum": 64,
+      "description": "云端缓存查询的最大并发数。"
+    },
+    {
+      "key": "existingInfoPolicy",
+      "label": "已有媒体信息处理方式",
+      "type": "select",
+      "required": true,
+      "defaultValue": "SKIP",
+      "options": [
+        {
+          "value": "SKIP",
+          "label": "跳过已有媒体信息"
+        },
+        {
+          "value": "OVERWRITE",
+          "label": "覆盖已有媒体信息"
+        }
+      ]
+    },
+    {
+      "key": "writeSidecars",
+      "label": "写入 mediainfo.json",
+      "type": "toggle",
+      "defaultValue": true
+    },
+    {
+      "key": "schedule",
+      "label": "执行计划",
+      "type": "text",
+      "required": true,
+      "defaultValue": "0 3 * * *"
+    }
+  ],
+  "permissions": {
+    "network": [
+      "*"
+    ],
+    "filesystem": []
+  },
+  "files": []
+}
