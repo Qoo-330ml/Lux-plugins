@@ -2,7 +2,7 @@
   "schema": "hexgate.registry.v1",
   "name": "Lux Official Hexgate Plugins",
   "description": "Official pure-Rust vfs.v1 plugins for Hexgate-merged Lux (lux-hexgate edition).",
-  "updated_at": "2027-01-02T11:57:49Z",
+  "updated_at": "2027-01-02T12:01:08Z",
   "plugins": [
     {
       "id": "webdav",
