@@ -1,8 +1,12 @@
 //! 栖影 HDHaven 官方 OPENAPI 资源源实现。
 //!
-//! 鉴权方式（双头）：
-//! - `Authorization: Bearer hdt_…`（用户 OAuth 授权 Token；支持单实例多账号池）
-//! - `X-HDHaven-App-Key: hda_…`（应用凭证；留空时默认回落内置第三方借用应用身份）
+//! 鉴权方式：
+//! - **默认借用中转模式**（未填自有 `app_key` 且 `use_borrowed_app = true`）：
+//!   API 与 OAuth 换令牌走内置中转（默认 `https://relay.xclogc.top`，不带 `X-HDHaven-App-Key`，
+//!   由中转服务端代为注入已过审应用密钥），请求仅携带 `Authorization: Bearer hdt_…`；
+//!   OAuth 授权页仍走栖影原站 `https://hdhaven.com/oauth/authorize`。
+//! - **自有应用直连模式**（填写了自有 `app_key`）：
+//!   直连 `base_url` 并携带双头 `Authorization: Bearer hdt_…` + `X-HDHaven-App-Key: hda_…`。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -33,12 +37,12 @@ pub const HDHAVEN_DEFAULT_REDIRECT_URI: &str = "http://localhost/hdhaven/callbac
 pub const HDHAVEN_DEFAULT_SCOPE: &str =
     "account:read checkin:write resources:read resources:unlock";
 
-/// 内置借用的已过审应用身份（TTD 栖影插件公开 release 中的应用凭证）。
-/// 用户填写了自己的 `client_id` / `app_key` 时优先使用用户自己的凭证；
-/// 也可通过 `use_borrowed_app = false` 关闭回落。
+/// 内置借用的已过审应用 `client_id`（公开标识，仅用于原站 OAuth 授权页）。
+/// 对应 `ttd-hdhaven v0.7.48+` 中转架构：插件不再内置明文 `app_key`，
+/// 真实应用密钥只存放在中转服务端；用户填写了自有 `client_id` / `app_key` 时优先直连原站。
 pub const HDHAVEN_BORROWED_CLIENT_ID: &str = "aeb13342-38f4-447d-aa45-6fad0fc45a21";
-pub const HDHAVEN_BORROWED_APP_KEY: &str =
-    "hda_c1c8ea3ac047f764321213709e827b75ec74feb12a1af12ed63652557b7f4e21";
+/// 内置借用中转基地址（API 与 OAuth 换令牌走此地址，且不发送 `X-HDHaven-App-Key` 头）。
+pub const HDHAVEN_DEFAULT_RELAY_URL: &str = "https://relay.xclogc.top";
 
 const API_PATH_PREFIX: &str = "/api/openapi/v1";
 const OAUTH_AUTHORIZE_PATH: &str = "/oauth/authorize";
@@ -55,6 +59,7 @@ const MAX_OAUTH_SESSIONS: usize = 128;
 pub struct HdhavenConfig {
     pub id: String,
     pub base_url: String,
+    pub relay_url: String,
     pub client_id: String,
     pub app_key: String,
     pub use_borrowed_app: bool,
@@ -94,6 +99,7 @@ impl HdhavenConfig {
             }
         };
 
+        let relay_url = extra_str(cfg, "relay_url");
         let client_id = extra_str(cfg, "client_id");
 
         let app_key = {
@@ -132,6 +138,7 @@ impl HdhavenConfig {
         Self {
             id: id.to_owned(),
             base_url,
+            relay_url,
             client_id,
             app_key,
             use_borrowed_app,
@@ -149,8 +156,13 @@ impl HdhavenConfig {
         resolve_effective_client_id(&self.client_id, self.use_borrowed_app)
     }
 
-    pub fn effective_app_key(&self) -> String {
-        resolve_effective_app_key(&self.app_key, self.use_borrowed_app)
+    pub fn effective_api_endpoint(&self) -> Result<(String, Option<String>, bool)> {
+        resolve_api_endpoint(
+            &self.base_url,
+            &self.app_key,
+            &self.relay_url,
+            self.use_borrowed_app,
+        )
     }
 }
 
@@ -335,15 +347,36 @@ pub fn resolve_effective_client_id(own: &str, use_borrowed: bool) -> String {
     }
 }
 
-pub fn resolve_effective_app_key(own: &str, use_borrowed: bool) -> String {
-    let trimmed = own.trim();
-    if !trimmed.is_empty() {
-        trimmed.to_owned()
-    } else if use_borrowed {
-        HDHAVEN_BORROWED_APP_KEY.to_owned()
-    } else {
-        String::new()
+/// 解析 API 与 OAuth 换令牌的有效目标。
+/// 返回 `(api_base_url, optional_app_key, using_relay)`：
+/// - 填了自有 `own_app_key`：直连 `base_url` 并带 `X-HDHaven-App-Key` 头；
+/// - 留空且 `use_borrowed == true`：走内置中转（或自定义 `relay_url`），不带 `X-HDHaven-App-Key` 头；
+/// - 留空且 `use_borrowed == false`：报错提示配置自有应用凭证。
+pub fn resolve_api_endpoint(
+    base_url: &str,
+    own_app_key: &str,
+    relay_url: &str,
+    use_borrowed: bool,
+) -> Result<(String, Option<String>, bool)> {
+    let trimmed_key = own_app_key.trim();
+    if !trimmed_key.is_empty() {
+        return Ok((
+            normalize_base_url(base_url)?,
+            Some(trimmed_key.to_owned()),
+            false,
+        ));
     }
+    if use_borrowed {
+        let effective_relay = if relay_url.trim().is_empty() {
+            HDHAVEN_DEFAULT_RELAY_URL
+        } else {
+            relay_url
+        };
+        return Ok((normalize_base_url(effective_relay)?, None, true));
+    }
+    Err(HexError::InvalidInput(
+        "缺少栖影应用凭证（app_key / hda_），且已关闭内置借用中转回落".into(),
+    ))
 }
 
 #[derive(Debug, Default)]
@@ -353,8 +386,8 @@ struct ThrottleState {
 }
 
 pub struct HdhavenClient {
-    base_url: String,
-    app_key: String,
+    api_base_url: String,
+    app_key: Option<String>,
     access_token: String,
     http: reqwest::Client,
     min_gap: Duration,
@@ -363,18 +396,22 @@ pub struct HdhavenClient {
 
 impl HdhavenClient {
     pub fn new(
-        base_url: &str,
-        app_key: &str,
+        api_base_url: &str,
+        app_key: Option<&str>,
         access_token: &str,
         proxy_url: Option<&str>,
         insecure_tls: bool,
         timeout_sec: u64,
     ) -> Result<Self> {
-        let base_url = normalize_base_url(base_url)?;
+        let api_base_url = normalize_base_url(api_base_url)?;
         let http = build_http_client(timeout_sec, proxy_url, insecure_tls)?;
+        let normalized_key = app_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Ok(Self {
-            base_url,
-            app_key: app_key.trim().to_owned(),
+            api_base_url,
+            app_key: normalized_key,
             access_token: access_token.trim().to_owned(),
             http,
             min_gap: DEFAULT_MIN_GAP,
@@ -462,11 +499,6 @@ impl HdhavenClient {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<(T, Option<ApiMeta>)> {
-        if self.app_key.is_empty() {
-            return Err(HexError::InvalidInput(
-                "未配置栖影应用凭证 X-HDHaven-App-Key（hda_）".into(),
-            ));
-        }
         if self.access_token.is_empty() {
             return Err(HexError::Auth(
                 "尚未完成栖影 OAuth 授权（缺少 hdt_ Token）".into(),
@@ -475,7 +507,7 @@ impl HdhavenClient {
 
         self.throttle().await?;
 
-        let mut url = Url::parse(&format!("{}{}{}", self.base_url, API_PATH_PREFIX, path))
+        let mut url = Url::parse(&format!("{}{}{}", self.api_base_url, API_PATH_PREFIX, path))
             .map_err(|e| HexError::InvalidInput(format!("栖影请求地址无效: {e}")))?;
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
@@ -488,8 +520,10 @@ impl HdhavenClient {
             .http
             .request(method, url)
             .header("Authorization", format!("Bearer {}", self.access_token))
-            .header("X-HDHaven-App-Key", &self.app_key)
             .header("Accept", "application/json");
+        if let Some(ref key) = self.app_key {
+            req = req.header("X-HDHaven-App-Key", key);
+        }
         if let Some(payload) = body {
             req = req.json(payload);
         }
@@ -502,7 +536,7 @@ impl HdhavenClient {
         let raw = read_limited_body(resp, MAX_API_BODY_BYTES).await?;
 
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let api_err = serde_json::from_slice::<HdhavenApiError>(&raw).unwrap_or_default();
+            let api_err = parse_hdhaven_api_error(&raw);
             self.set_cooldown(api_err.retry_after.unwrap_or(0)).await;
             let code = if api_err.code.is_empty() {
                 "RATE_LIMITED"
@@ -520,8 +554,13 @@ impl HdhavenClient {
         }
 
         if !status.is_success() {
-            let api_err = serde_json::from_slice::<HdhavenApiError>(&raw).unwrap_or_default();
-            let detail = if !api_err.code.is_empty() {
+            let api_err = parse_hdhaven_api_error(&raw);
+            let detail = if api_err.code == "INVALID_APP_CREDENTIAL" {
+                format!(
+                    "栖影接口错误(INVALID_APP_CREDENTIAL): {}（请检查自有应用凭证 app_key，或清空 app_key 并启用内置借用中转）",
+                    api_err.message
+                )
+            } else if !api_err.code.is_empty() {
                 format!("栖影接口错误({}): {}", api_err.code, api_err.message)
             } else {
                 let fallback = String::from_utf8_lossy(&raw).trim().to_owned();
@@ -568,6 +607,19 @@ struct HdhavenApiError {
     message: String,
     #[serde(default)]
     retry_after: Option<u64>,
+    #[serde(default)]
+    error: Option<Box<HdhavenApiError>>,
+}
+
+fn parse_hdhaven_api_error(raw: &[u8]) -> HdhavenApiError {
+    let mut parsed = serde_json::from_slice::<HdhavenApiError>(raw).unwrap_or_default();
+    if parsed.code.is_empty()
+        && parsed.message.is_empty()
+        && let Some(nested) = parsed.error.take()
+    {
+        return *nested;
+    }
+    parsed
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -772,8 +824,12 @@ impl HdhavenAccountSlot {
 pub struct HdhavenSource {
     id: String,
     base_url: String,
+    relay_url: String,
+    api_base_url: String,
     client_id: String,
-    app_key: String,
+    app_key: Option<String>,
+    use_borrowed_app: bool,
+    using_relay: bool,
     max_unlock_points: i32,
     proxy_url: Option<String>,
     insecure_tls: bool,
@@ -785,12 +841,7 @@ pub struct HdhavenSource {
 
 impl HdhavenSource {
     pub fn from_config(cfg: HdhavenConfig) -> Result<Self> {
-        let app_key = cfg.effective_app_key();
-        if app_key.is_empty() {
-            return Err(HexError::InvalidInput(
-                "缺少栖影应用凭证（app_key / hda_），且已关闭内置借用应用回落".into(),
-            ));
-        }
+        let (api_base_url, app_key, using_relay) = cfg.effective_api_endpoint()?;
 
         let (entries, extra_accounts_count) = parse_hdhaven_accounts(
             &cfg.access_token,
@@ -804,8 +855,8 @@ impl HdhavenSource {
         let mut accounts = Vec::with_capacity(entries.len());
         for (idx, entry) in entries.into_iter().enumerate() {
             let client = HdhavenClient::new(
-                &base_url,
-                &app_key,
+                &api_base_url,
+                app_key.as_deref(),
                 &entry.access_token,
                 cfg.proxy_url.as_deref(),
                 cfg.insecure_tls,
@@ -828,8 +879,12 @@ impl HdhavenSource {
         Ok(Self {
             id: cfg.id,
             base_url,
+            relay_url: cfg.relay_url.trim().to_owned(),
+            api_base_url,
             client_id,
             app_key,
+            use_borrowed_app: cfg.use_borrowed_app,
+            using_relay,
             max_unlock_points: cfg.max_unlock_points.max(0),
             proxy_url: cfg.proxy_url,
             insecure_tls: cfg.insecure_tls,
@@ -848,8 +903,16 @@ impl HdhavenSource {
         Self::from_config(HdhavenConfig::from_plugin_instance(id, cfg, proxy_url))
     }
 
-    pub fn app_key(&self) -> &str {
-        &self.app_key
+    pub fn app_key(&self) -> Option<&str> {
+        self.app_key.as_deref()
+    }
+
+    pub fn api_base_url(&self) -> &str {
+        &self.api_base_url
+    }
+
+    pub fn using_relay(&self) -> bool {
+        self.using_relay
     }
 
     pub fn client_id(&self) -> &str {
@@ -1605,7 +1668,7 @@ impl HdhavenSource {
         match action.trim().to_ascii_lowercase().as_str() {
             "account_info" | "account_status" => {
                 let snapshots = self.fetch_all_accounts_status().await;
-                let using_borrowed_app = self.app_key == HDHAVEN_BORROWED_APP_KEY;
+                let using_borrowed_app = self.using_relay;
                 let account_count = snapshots.len();
                 let available_count = snapshots.iter().filter(|s| s.me.is_ok()).count();
 
@@ -1731,7 +1794,9 @@ impl HdhavenSource {
                         "member_expires_at": primary_me.map(|m| m.member_expires_at.as_str()).unwrap_or(""),
                         "max_unlock_points": self.max_unlock_points,
                         "using_borrowed_app": using_borrowed_app,
+                        "using_relay": self.using_relay,
                         "base_url": self.base_url,
+                        "api_base_url": self.api_base_url,
                         "account_count": account_count,
                         "available_account_count": available_count,
                         "healthy_account_count": healthy_count,
@@ -1955,8 +2020,8 @@ impl HdhavenSource {
                         .unwrap_or_else(|| HDHAVEN_DEFAULT_REDIRECT_URI.to_owned());
                     let code_verifier = param_str(params, &["code_verifier"]);
                     let tok = exchange_oauth_token(
-                        &self.base_url,
-                        &self.app_key,
+                        &self.api_base_url,
+                        self.app_key.as_deref(),
                         &code,
                         &redirect_uri,
                         code_verifier.as_deref(),
@@ -1973,8 +2038,8 @@ impl HdhavenSource {
                 };
 
                 let probe_client = HdhavenClient::new(
-                    &self.base_url,
-                    &self.app_key,
+                    &self.api_base_url,
+                    self.app_key.as_deref(),
                     &access_token,
                     self.proxy_url.as_deref(),
                     self.insecure_tls,
@@ -2097,8 +2162,16 @@ impl HdhavenSource {
                 if let Some(obj) = merged.as_object_mut() {
                     obj.entry("base_url".to_owned())
                         .or_insert_with(|| json!(self.base_url));
-                    obj.entry("app_key".to_owned())
-                        .or_insert_with(|| json!(self.app_key));
+                    if !self.relay_url.is_empty() {
+                        obj.entry("relay_url".to_owned())
+                            .or_insert_with(|| json!(self.relay_url));
+                    }
+                    if let Some(ref key) = self.app_key {
+                        obj.entry("app_key".to_owned())
+                            .or_insert_with(|| json!(key));
+                    }
+                    obj.entry("use_borrowed_app".to_owned())
+                        .or_insert_with(|| json!(self.use_borrowed_app));
                     if let Some(ref proxy) = self.proxy_url {
                         obj.entry("proxy_url".to_owned())
                             .or_insert_with(|| json!(proxy));
@@ -2502,25 +2575,24 @@ pub fn build_oauth_authorize_action(params: &Value) -> Result<SourceActionRespon
 
 /// 用授权码（或完整回调 URL）向栖影换取长期 `hdt_` Token（插件级与实例级共用）。
 pub async fn exchange_oauth_code_action(params: &Value) -> Result<SourceActionResponse> {
-    let base_url = normalize_base_url(
-        params
-            .get("base_url")
-            .and_then(Value::as_str)
-            .unwrap_or(HDHAVEN_DEFAULT_BASE_URL),
-    )?;
+    let base_url = params
+        .get("base_url")
+        .and_then(Value::as_str)
+        .unwrap_or(HDHAVEN_DEFAULT_BASE_URL);
+    let relay_url = params
+        .get("relay_url")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let use_borrowed = params
         .get("use_borrowed_app")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let app_key = resolve_effective_app_key(
+    let (api_base_url, app_key, _using_relay) = resolve_api_endpoint(
+        base_url,
         params.get("app_key").and_then(Value::as_str).unwrap_or(""),
+        relay_url,
         use_borrowed,
-    );
-    if app_key.is_empty() {
-        return Err(HexError::InvalidInput(
-            "缺少应用凭证 app_key（hda_），无法换取 Token".into(),
-        ));
-    }
+    )?;
 
     let raw_input = params
         .get("callback_url")
@@ -2559,8 +2631,8 @@ pub async fn exchange_oauth_code_action(params: &Value) -> Result<SourceActionRe
         .max(5);
 
     let tok = exchange_oauth_token(
-        &base_url,
-        &app_key,
+        &api_base_url,
+        app_key.as_deref(),
         &code,
         &redirect_uri,
         code_verifier,
@@ -2573,8 +2645,8 @@ pub async fn exchange_oauth_code_action(params: &Value) -> Result<SourceActionRe
     let mut nickname = String::new();
     let mut user_number = tok.user_number;
     if let Ok(mut client) = HdhavenClient::new(
-        &base_url,
-        &app_key,
+        &api_base_url,
+        app_key.as_deref(),
         &tok.access_token,
         proxy_url,
         insecure_tls,
@@ -2656,8 +2728,8 @@ enum HdhavenOAuthStatus {
 struct HdhavenOAuthSession {
     state: String,
     instance_id: String,
-    base_url: String,
-    app_key: String,
+    api_base_url: String,
+    app_key: Option<String>,
     redirect_uri: String,
     proxy_url: Option<String>,
     insecure_tls: bool,
@@ -2713,7 +2785,7 @@ impl HdhavenOAuthStore {
         let use_borrowed = params
             .get("use_borrowed_app")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or_else(|| fallback.map(|s| s.use_borrowed_app).unwrap_or(true));
 
         let own_client_id = params
             .get("client_id")
@@ -2738,18 +2810,21 @@ impl HdhavenOAuthStore {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| fallback.and_then(|s| s.app_key.as_deref()))
+            .unwrap_or("");
+        let relay_url = params
+            .get("relay_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .or_else(|| {
                 fallback
-                    .map(|s| s.app_key.as_str())
+                    .map(|s| s.relay_url.as_str())
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or("");
-        let app_key = resolve_effective_app_key(own_app_key, use_borrowed);
-        if app_key.is_empty() {
-            return Err(HexError::InvalidInput(
-                "缺少应用凭证 app_key（hda_），无法发起 OAuth 授权".into(),
-            ));
-        }
+        let (api_base_url, app_key, _using_relay) =
+            resolve_api_endpoint(&base_url, own_app_key, relay_url, use_borrowed)?;
 
         let session_id = format!("hdh_{}", Uuid::new_v4().simple());
         let state = session_id.clone();
@@ -2824,7 +2899,7 @@ impl HdhavenOAuthStore {
             HdhavenOAuthSession {
                 state: state.clone(),
                 instance_id,
-                base_url,
+                api_base_url,
                 app_key,
                 redirect_uri: redirect_uri.clone(),
                 proxy_url,
@@ -3040,34 +3115,29 @@ impl HdhavenOAuthStore {
             HexError::InvalidInput("回调链接中缺少授权码 code，请确认粘贴了完整的跳转地址".into())
         })?;
 
-        let base_url = if let Some(ref sess) = existing_session {
-            sess.base_url.clone()
+        let (api_base_url, app_key) = if let Some(ref sess) = existing_session {
+            (sess.api_base_url.clone(), sess.app_key.clone())
         } else {
-            normalize_base_url(
-                params
-                    .get("base_url")
-                    .and_then(Value::as_str)
-                    .unwrap_or(HDHAVEN_DEFAULT_BASE_URL),
-            )?
-        };
-
-        let use_borrowed = params
-            .get("use_borrowed_app")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let app_key = if let Some(ref sess) = existing_session {
-            sess.app_key.clone()
-        } else {
-            resolve_effective_app_key(
+            let raw_base = params
+                .get("base_url")
+                .and_then(Value::as_str)
+                .unwrap_or(HDHAVEN_DEFAULT_BASE_URL);
+            let relay_url = params
+                .get("relay_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let use_borrowed = params
+                .get("use_borrowed_app")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let (ep, key, _) = resolve_api_endpoint(
+                raw_base,
                 params.get("app_key").and_then(Value::as_str).unwrap_or(""),
+                relay_url,
                 use_borrowed,
-            )
+            )?;
+            (ep, key)
         };
-        if app_key.is_empty() {
-            return Err(HexError::InvalidInput(
-                "缺少应用凭证 app_key（hda_），无法换取 Token".into(),
-            ));
-        }
 
         let redirect_uri = if let Some(ref sess) = existing_session {
             sess.redirect_uri.clone()
@@ -3133,8 +3203,8 @@ impl HdhavenOAuthStore {
             .filter(|s| !s.is_empty());
 
         let tok = match exchange_oauth_token(
-            &base_url,
-            &app_key,
+            &api_base_url,
+            app_key.as_deref(),
             &code,
             &redirect_uri,
             code_verifier,
@@ -3159,8 +3229,8 @@ impl HdhavenOAuthStore {
         let mut nickname = String::new();
         let mut user_number = tok.user_number;
         if let Ok(mut client) = HdhavenClient::new(
-            &base_url,
-            &app_key,
+            &api_base_url,
+            app_key.as_deref(),
             &tok.access_token,
             proxy_url.as_deref(),
             insecure_tls,
@@ -3399,8 +3469,8 @@ fn parse_oauth_callback_input(raw: &str) -> ParsedCallbackInput {
 
 #[allow(clippy::too_many_arguments)]
 async fn exchange_oauth_token(
-    base_url: &str,
-    app_key: &str,
+    api_base_url: &str,
+    app_key: Option<&str>,
     code: &str,
     redirect_uri: &str,
     code_verifier: Option<&str>,
@@ -3420,12 +3490,15 @@ async fn exchange_oauth_token(
         obj.insert("code_verifier".to_owned(), json!(verifier));
     }
 
-    let url = format!("{base_url}{OAUTH_TOKEN_EXCHANGE_PATH}");
-    let resp = http
+    let url = format!("{api_base_url}{OAUTH_TOKEN_EXCHANGE_PATH}");
+    let mut req = http
         .post(&url)
         .header("Accept", "application/json")
-        .header("X-HDHaven-App-Key", app_key)
-        .json(&payload)
+        .json(&payload);
+    if let Some(key) = app_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("X-HDHaven-App-Key", key);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| HexError::Network(format!("换取栖影 Token 失败: {e}")))?;
@@ -3499,6 +3572,18 @@ fn build_http_client(
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_sec.max(5)))
+        // 阻止跨主机重定向，避免在走中转服务时把 Authorization 令牌转发到第三方域
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 {
+                return attempt.stop();
+            }
+            if let Some(prev) = attempt.previous().last()
+                && prev.host_str() != attempt.url().host_str()
+            {
+                return attempt.stop();
+            }
+            attempt.follow()
+        }))
         .user_agent(format!(
             "Hexgate-hdhaven-source/{}",
             hexgate_vfs_sdk::catalog_plugin_version(HDHAVEN_PLUGIN_ID)
@@ -3904,6 +3989,7 @@ mod tests {
         HdhavenSource::from_config(HdhavenConfig {
             id: "hdhaven-test".into(),
             base_url: base_url.into(),
+            relay_url: String::new(),
             client_id: "cid_test".into(),
             app_key: "hda_test".into(),
             use_borrowed_app: true,
@@ -4073,21 +4159,36 @@ mod tests {
 
     #[test]
     fn config_falls_back_to_borrowed_credentials_unless_disabled() {
-        let mut cfg = PluginInstanceConfig::default();
-        cfg.password = "hdt_user".into();
+        let mut cfg = PluginInstanceConfig {
+            password: "hdt_user".into(),
+            ..Default::default()
+        };
         let src = HdhavenSource::from_plugin_instance("h1", &cfg, None).unwrap();
-        assert_eq!(src.app_key(), HDHAVEN_BORROWED_APP_KEY);
+        assert!(src.using_relay());
+        assert_eq!(src.app_key(), None);
+        assert_eq!(src.api_base_url(), HDHAVEN_DEFAULT_RELAY_URL);
         assert_eq!(src.client_id(), HDHAVEN_BORROWED_CLIENT_ID);
 
-        // 填写自有 app_key 时优先用自己的
+        // 支持自定义中转地址（仍走中转模式，不携带 app_key）
+        cfg.extra
+            .insert("relay_url".into(), "https://relay.example.com/".into());
+        let custom_relay = HdhavenSource::from_plugin_instance("h1b", &cfg, None).unwrap();
+        assert!(custom_relay.using_relay());
+        assert_eq!(custom_relay.app_key(), None);
+        assert_eq!(custom_relay.api_base_url(), "https://relay.example.com");
+
+        // 填写自有 app_key 时优先直连官方站点并携带自有 app_key
         cfg.token = "hda_own".into();
         let own = HdhavenSource::from_plugin_instance("h2", &cfg, None).unwrap();
-        assert_eq!(own.app_key(), "hda_own");
+        assert!(!own.using_relay());
+        assert_eq!(own.app_key(), Some("hda_own"));
+        assert_eq!(own.api_base_url(), HDHAVEN_DEFAULT_BASE_URL);
 
         // 显式禁用借用且未填 app_key 时报错
         let err = HdhavenSource::from_config(HdhavenConfig {
             id: "h3".into(),
             base_url: HDHAVEN_DEFAULT_BASE_URL.into(),
+            relay_url: String::new(),
             client_id: String::new(),
             app_key: String::new(),
             use_borrowed_app: false,
@@ -4107,30 +4208,43 @@ mod tests {
         let auth = build_oauth_authorize_action(&json!({})).unwrap();
         assert!(auth.ok);
         let auth_url = auth.data["authorize_url"].as_str().unwrap();
+        assert!(auth_url.starts_with("https://hdhaven.com/oauth/authorize?"));
         assert!(auth_url.contains(HDHAVEN_BORROWED_CLIENT_ID));
         assert!(auth_url.contains("resources%3Aunlock"));
 
-        let app = Router::new().route(
-            "/api/openapi/oauth/token",
-            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-                assert_eq!(
-                    headers.get("x-hdhaven-app-key").unwrap(),
-                    HDHAVEN_BORROWED_APP_KEY
-                );
-                assert_eq!(body["grant_type"], "authorization_code");
-                assert_eq!(body["code"], "hdc_abc");
-                assert_eq!(body["redirect_uri"], "http://localhost/hdhaven/callback");
-                Json(json!({
-                    "access_token": "hdt_new_token",
-                    "token_type": "Bearer",
-                    "scope": "account:read checkin:write resources:read resources:unlock",
-                    "user_number": 11135
-                }))
-            }),
-        );
-        let base_url = spawn_mock_server(app).await;
+        let seen_app_keys = Arc::new(AsyncMutex::new(Vec::<Option<String>>::new()));
+        let app = Router::new()
+            .route(
+                "/api/openapi/oauth/token",
+                post(
+                    |State(keys): State<Arc<AsyncMutex<Vec<Option<String>>>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        keys.lock().await.push(
+                            headers
+                                .get("x-hdhaven-app-key")
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.to_owned()),
+                        );
+                        assert_eq!(body["grant_type"], "authorization_code");
+                        assert_eq!(body["code"], "hdc_abc");
+                        assert_eq!(body["redirect_uri"], "http://localhost/hdhaven/callback");
+                        Json(json!({
+                            "access_token": "hdt_new_token",
+                            "token_type": "Bearer",
+                            "scope": "account:read checkin:write resources:read resources:unlock",
+                            "user_number": 11135
+                        }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&seen_app_keys));
+        let mock_url = spawn_mock_server(app).await;
+
+        // 1. 借用中转模式：换令牌发往 relay_url，不携带 X-HDHaven-App-Key
         let res = exchange_oauth_code_action(&json!({
-            "base_url": base_url,
+            "base_url": "https://hdhaven.com",
+            "relay_url": mock_url,
             "callback_url": "http://localhost/hdhaven/callback?code=hdc_abc&state=xyz",
             "proxy_url": "direct"
         }))
@@ -4140,6 +4254,20 @@ mod tests {
         assert_eq!(res.data["access_token"], "hdt_new_token");
         assert_eq!(res.data["user_number"], 11135);
         assert_eq!(res.data["has_unlock_scope"], true);
+
+        // 2. 自有 app_key 模式：直连 base_url 并携带 X-HDHaven-App-Key
+        let direct_res = exchange_oauth_code_action(&json!({
+            "base_url": mock_url,
+            "app_key": "hda_custom_key",
+            "callback_url": "http://localhost/hdhaven/callback?code=hdc_abc&state=xyz",
+            "proxy_url": "direct"
+        }))
+        .await
+        .unwrap();
+        assert!(direct_res.ok);
+
+        let keys = seen_app_keys.lock().await;
+        assert_eq!(keys.as_slice(), &[None, Some("hda_custom_key".to_owned())]);
     }
 
     #[tokio::test]
@@ -4255,10 +4383,7 @@ mod tests {
             .route(
                 "/api/openapi/oauth/token",
                 post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-                    assert_eq!(
-                        headers.get("x-hdhaven-app-key").unwrap(),
-                        HDHAVEN_BORROWED_APP_KEY
-                    );
+                    assert!(headers.get("x-hdhaven-app-key").is_none());
                     assert_eq!(body["grant_type"], "authorization_code");
                     let code = body["code"].as_str().unwrap();
                     let redir = body["redirect_uri"].as_str().unwrap();
@@ -4279,6 +4404,7 @@ mod tests {
             .route(
                 "/api/openapi/v1/me",
                 get(|headers: HeaderMap| async move {
+                    assert!(headers.get("x-hdhaven-app-key").is_none());
                     assert!(
                         headers
                             .get("authorization")
@@ -4299,16 +4425,17 @@ mod tests {
                     }))
                 }),
             );
-        let base_url = spawn_mock_server(app).await;
+        let relay_url = spawn_mock_server(app).await;
         let store = HdhavenOAuthStore::new();
 
-        // 1. Automatic callback flow (relative callback_url from Lux server)
+        // 1. Automatic callback flow (authorize stays on hdhaven.com; token + /me go to relay_url)
         let started = store
             .start_flow(
                 &json!({
                     "instance_id": "hdhaven-1",
                     "callback_origin": "https://lux.example.com",
-                    "base_url": base_url,
+                    "base_url": "https://hdhaven.com",
+                    "relay_url": relay_url,
                     "proxy_url": "direct"
                 }),
                 None,
@@ -4318,6 +4445,7 @@ mod tests {
         assert!(sid.starts_with("hdh_"));
         assert_eq!(started["status"], "pending");
         let auth_url = started["auth_url"].as_str().unwrap();
+        assert!(auth_url.starts_with("https://hdhaven.com/oauth/authorize?"));
         assert!(auth_url.contains(HDHAVEN_BORROWED_CLIENT_ID));
         assert!(auth_url.contains("api%2Fplugins%2Fhdhaven%2Foauth%2Fcallback%2F"));
         assert_eq!(store.poll_flow(&sid)["status"], "pending");
@@ -4363,7 +4491,8 @@ mod tests {
             .start_flow(
                 &json!({
                     "callback_origin": "https://lux.example.com",
-                    "base_url": base_url,
+                    "base_url": "https://hdhaven.com",
+                    "relay_url": relay_url,
                     "proxy_url": "direct"
                 }),
                 None,
@@ -4389,7 +4518,8 @@ mod tests {
             .start_flow(
                 &json!({
                     "callback_origin": "https://lux.example.com",
-                    "base_url": base_url,
+                    "base_url": "https://hdhaven.com",
+                    "relay_url": relay_url,
                     "proxy_url": "direct"
                 }),
                 None,
@@ -4446,6 +4576,7 @@ mod tests {
         let src = HdhavenSource::from_config(HdhavenConfig {
             id: "pool-only".into(),
             base_url: HDHAVEN_DEFAULT_BASE_URL.into(),
+            relay_url: String::new(),
             client_id: String::new(),
             app_key: String::new(),
             use_borrowed_app: true,
@@ -4463,6 +4594,9 @@ mod tests {
 
     #[tokio::test]
     async fn multi_account_pool_aggregates_info_batch_checkin_and_failovers_search_and_unlock() {
+        type TokenLog = Arc<AsyncMutex<Vec<String>>>;
+        type PoolLogs = (TokenLog, TokenLog, TokenLog);
+
         let search_tokens = Arc::new(AsyncMutex::new(Vec::<String>::new()));
         let unlock_tokens = Arc::new(AsyncMutex::new(Vec::<String>::new()));
         let checkin_tokens = Arc::new(AsyncMutex::new(Vec::<String>::new()));
@@ -4517,12 +4651,7 @@ mod tests {
             .route(
                 "/api/openapi/v1/checkin",
                 post(
-                    |State(( _, _, ck_log )): State<(
-                        Arc<AsyncMutex<Vec<String>>>,
-                        Arc<AsyncMutex<Vec<String>>>,
-                        Arc<AsyncMutex<Vec<String>>>,
-                    )>,
-                     headers: HeaderMap| async move {
+                    |State((_, _, ck_log)): State<PoolLogs>, headers: HeaderMap| async move {
                         let auth = headers
                             .get("authorization")
                             .and_then(|v| v.to_str().ok())
@@ -4555,12 +4684,7 @@ mod tests {
             .route(
                 "/api/openapi/v1/resources",
                 get(
-                    |State((s_log, _, _)): State<(
-                        Arc<AsyncMutex<Vec<String>>>,
-                        Arc<AsyncMutex<Vec<String>>>,
-                        Arc<AsyncMutex<Vec<String>>>,
-                    )>,
-                     headers: HeaderMap| async move {
+                    |State((s_log, _, _)): State<PoolLogs>, headers: HeaderMap| async move {
                         let auth = headers
                             .get("authorization")
                             .and_then(|v| v.to_str().ok())
@@ -4604,12 +4728,7 @@ mod tests {
             .route(
                 "/api/openapi/v1/resources/pool-movie/unlock",
                 post(
-                    |State((_, u_log, _)): State<(
-                        Arc<AsyncMutex<Vec<String>>>,
-                        Arc<AsyncMutex<Vec<String>>>,
-                        Arc<AsyncMutex<Vec<String>>>,
-                    )>,
-                     headers: HeaderMap| async move {
+                    |State((_, u_log, _)): State<PoolLogs>, headers: HeaderMap| async move {
                         let auth = headers
                             .get("authorization")
                             .and_then(|v| v.to_str().ok())
@@ -4655,6 +4774,7 @@ mod tests {
         let src = HdhavenSource::from_config(HdhavenConfig {
             id: "hdhaven-pool".into(),
             base_url,
+            relay_url: String::new(),
             client_id: "cid".into(),
             app_key: "hda_pool".into(),
             use_borrowed_app: false,
@@ -4832,6 +4952,7 @@ mod tests {
         let src1 = HdhavenSource::from_config(HdhavenConfig {
             id: "inst-1".into(),
             base_url: base_url.clone(),
+            relay_url: String::new(),
             client_id: "cid".into(),
             app_key: "hda_test".into(),
             use_borrowed_app: false,
@@ -4888,6 +5009,7 @@ mod tests {
         let src2 = HdhavenSource::from_config(HdhavenConfig {
             id: "inst-1".into(),
             base_url: base_url.clone(),
+            relay_url: String::new(),
             client_id: "cid".into(),
             app_key: "hda_test".into(),
             use_borrowed_app: false,
@@ -4942,6 +5064,7 @@ mod tests {
         let src3 = HdhavenSource::from_config(HdhavenConfig {
             id: "inst-1".into(),
             base_url: base_url.clone(),
+            relay_url: String::new(),
             client_id: "cid".into(),
             app_key: "hda_test".into(),
             use_borrowed_app: false,
@@ -5008,7 +5131,8 @@ mod tests {
         let app = Router::new()
             .route(
                 "/api/openapi/oauth/token",
-                post(|Json(body): Json<Value>| async move {
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert!(headers.get("x-hdhaven-app-key").is_none());
                     let code = body["code"].as_str().unwrap_or("");
                     let (tok, num) = match code {
                         "hdc_one" => ("hdt_one", 101),
@@ -5026,6 +5150,7 @@ mod tests {
             .route(
                 "/api/openapi/v1/me",
                 get(|headers: HeaderMap| async move {
+                    assert!(headers.get("x-hdhaven-app-key").is_none());
                     let auth = headers
                         .get("authorization")
                         .and_then(|v| v.to_str().ok())
@@ -5055,6 +5180,10 @@ mod tests {
                                 }
                             })),
                         ),
+                        "Bearer hdt_bad_app" => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": { "code": "INVALID_APP_CREDENTIAL", "message": "应用凭证无效" } })),
+                        ),
                         _ => (
                             StatusCode::UNAUTHORIZED,
                             Json(json!({ "error": { "code": "UNAUTHORIZED", "message": "Token 已失效" } })),
@@ -5062,12 +5191,13 @@ mod tests {
                     }
                 }),
             );
-        let base_url = spawn_mock_server(app).await;
+        let relay_url = spawn_mock_server(app).await;
 
-        // 1) 零账号可正常构造，且 account_info 返回 ok=true + 空数组
+        // 1) 零账号可正常构造，且 account_info 返回 ok=true + 空数组（走借用中转）
         let empty_src = HdhavenSource::from_config(HdhavenConfig {
             id: "hd-empty".into(),
-            base_url: base_url.clone(),
+            base_url: HDHAVEN_DEFAULT_BASE_URL.into(),
+            relay_url: relay_url.clone(),
             client_id: String::new(),
             app_key: String::new(),
             use_borrowed_app: true,
@@ -5087,6 +5217,9 @@ mod tests {
             .await
             .unwrap();
         assert!(info0.ok);
+        assert_eq!(info0.data["using_relay"], true);
+        assert_eq!(info0.data["using_borrowed_app"], true);
+        assert_eq!(info0.data["api_base_url"], relay_url);
         assert_eq!(info0.data["account_count"], 0);
         assert_eq!(info0.data["accounts"].as_array().unwrap().len(), 0);
 
@@ -5108,7 +5241,8 @@ mod tests {
         // 3) 已有 1 号时再添加第 2 个号（直填 Token）
         let src1 = HdhavenSource::from_config(HdhavenConfig {
             id: "hd-1".into(),
-            base_url: base_url.clone(),
+            base_url: HDHAVEN_DEFAULT_BASE_URL.into(),
+            relay_url: relay_url.clone(),
             client_id: String::new(),
             app_key: String::new(),
             use_borrowed_app: true,
@@ -5137,7 +5271,8 @@ mod tests {
         // 4) 2 账号实例移除主号（index=0）：剩余 2 号自动升为主号且清空 accounts
         let src2 = HdhavenSource::from_config(HdhavenConfig {
             id: "hd-2".into(),
-            base_url: base_url.clone(),
+            base_url: HDHAVEN_DEFAULT_BASE_URL.into(),
+            relay_url: relay_url.clone(),
             client_id: String::new(),
             app_key: String::new(),
             use_borrowed_app: true,
@@ -5160,16 +5295,17 @@ mod tests {
         assert_eq!(rm1.data["config_patch"]["extra"]["access_token"], "hdt_two");
         assert_eq!(rm1.data["config_patch"]["extra"]["accounts"], "__CLEAR__");
 
-        // 5) 全号失效时 account_info 依然返回 ok=true 并携带失败卡片
+        // 5) 全号失效时 account_info 依然返回 ok=true 并携带失败卡片，且 INVALID_APP_CREDENTIAL 给出指引
         let dead_src = HdhavenSource::from_config(HdhavenConfig {
             id: "hd-dead".into(),
-            base_url,
+            base_url: HDHAVEN_DEFAULT_BASE_URL.into(),
+            relay_url,
             client_id: String::new(),
             app_key: String::new(),
             use_borrowed_app: true,
             access_token: "hdt_expired".into(),
             oauth_account_label: "失效号".into(),
-            accounts_raw: String::new(),
+            accounts_raw: "凭证失效号:hdt_bad_app".into(),
             max_unlock_points: 0,
             proxy_url: Some("direct".into()),
             insecure_tls: false,
@@ -5182,8 +5318,16 @@ mod tests {
             .await
             .unwrap();
         assert!(dead_info.ok);
-        assert_eq!(dead_info.data["account_count"], 1);
+        assert_eq!(dead_info.data["account_count"], 2);
         assert_eq!(dead_info.data["available_account_count"], 0);
         assert_eq!(dead_info.data["accounts"][0]["ok"], false);
+        assert_eq!(dead_info.data["accounts"][1]["ok"], false);
+        let cred_err = dead_info.data["accounts"][1]["error"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            cred_err.contains("INVALID_APP_CREDENTIAL") && cred_err.contains("app_key"),
+            "unexpected INVALID_APP_CREDENTIAL error: {cred_err}"
+        );
     }
 }

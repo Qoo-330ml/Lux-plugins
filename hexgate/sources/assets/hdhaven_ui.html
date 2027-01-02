@@ -1129,8 +1129,8 @@
       html += '<span class="badge">日总额度 <strong>' + esc(totalQuotaText) + '</strong></span>';
     }
     html += '<span class="muted">自动解锁上限 ' + esc(a.max_unlock_points || 0) + ' 积分</span>';
-    if (a.using_borrowed_app) {
-      html += '<span class="badge">内置借用应用</span>';
+    if (a.using_relay || a.using_borrowed_app) {
+      html += '<span class="badge" title="' + esc(a.api_base_url || "内置中转服务") + '">内置中转</span>';
     }
     if (state.accRefreshing) {
       html += '<span class="badge badge-blue">' + (state.accFromCache ? "缓存已显示 · 后台刷新中..." : "刷新中...") + '</span>';
@@ -1163,7 +1163,8 @@
       if (acc.ok && acc.is_member) html += '<span class="badge badge-success">会员</span>';
       if (acc.in_cooldown) html += '<span class="badge badge-warning">冷却 ' + esc(acc.cooldown_remaining_sec || 0) + 's</span>';
       html += '</div>';
-      html += '<span class="badge ' + (acc.ok ? "badge-success" : "badge-danger") + '">' + (acc.ok ? "正常" : "失效") + '</span>';
+      const isAppCredErr = !acc.ok && String(acc.error || "").includes("INVALID_APP_CREDENTIAL");
+      html += '<span class="badge ' + (acc.ok ? "badge-success" : "badge-danger") + '">' + (acc.ok ? "正常" : (isAppCredErr ? "凭证失效" : "失效")) + '</span>';
       html += '</div>';
 
       if (!acc.ok) {
@@ -1181,6 +1182,8 @@
       if (acc.ok) {
         html += '<span style="font-size:10.5px;color:' + (acc.checkin_today ? "var(--success)" : "var(--warning)") + '">'
           + (acc.checkin_today ? "✓ 今日已签" : "○ 今日未签") + '</span>';
+      } else if (isAppCredErr) {
+        html += '<span class="muted" style="font-size:10.5px">请检查应用凭证/中转</span>';
       } else {
         html += '<span class="muted" style="font-size:10.5px">需重新授权</span>';
       }

@@ -29,9 +29,9 @@ use serde_json::{Value, json};
 
 use crate::dian115_manage::ManagedDian115Source;
 use crate::hdhaven::{
-    HDHAVEN_DEFAULT_BASE_URL, HDHAVEN_DEFAULT_REDIRECT_URI, HDHAVEN_DEFAULT_SCOPE,
-    HDHAVEN_PLUGIN_ID, HdhavenOAuthStore, HdhavenSource, build_oauth_authorize_action,
-    exchange_oauth_code_action,
+    HDHAVEN_DEFAULT_BASE_URL, HDHAVEN_DEFAULT_REDIRECT_URI, HDHAVEN_DEFAULT_RELAY_URL,
+    HDHAVEN_DEFAULT_SCOPE, HDHAVEN_PLUGIN_ID, HdhavenOAuthStore, HdhavenSource,
+    build_oauth_authorize_action, exchange_oauth_code_action,
 };
 
 const DIAN115_UI_HTML: &[u8] = include_bytes!("../assets/dian115_ui.html");
@@ -344,9 +344,10 @@ impl SourceKind {
                         { "key": "access_token", "label": "主账号授权 Token（由 OAuth 自动写入）", "type": "password", "secret": true, "advanced": true, "help": "无需手动填写；使用 OAuth 授权或在面板「+ 添加账号」时会自动维护" },
                         { "key": "accounts", "label": "附加账号池凭据（自动维护）", "type": "hidden", "secret": true, "hidden": true, "advanced": true, "help": "由多账号小卡片与 OAuth 授权自动维护，无需手动填写" },
                         { "key": "oauth_account_label", "label": "已授权主账号（自动记录）", "type": "text", "advanced": true, "help": "完成 OAuth 一键授权后自动写入，用于显示当前主账号名称" },
-                        { "key": "app_key", "label": "应用凭证 X-HDHaven-App-Key（可选）", "type": "password", "secret": true, "placeholder": "hda_...", "advanced": true, "help": "留空默认使用内置第三方应用凭证（借用 TTD 的栖影应用身份）；填了自己的应用凭证则优先用自己的" },
+                        { "key": "app_key", "label": "自有应用凭证 X-HDHaven-App-Key（可选）", "type": "password", "secret": true, "placeholder": "hda_...", "advanced": true, "help": "留空默认走内置借用中转（不内置明文密钥，API 与换令牌由中转转发）；填写自有应用凭证后自动改为直连栖影原站" },
                         { "key": "client_id", "label": "自有应用 client_id（可选）", "type": "text", "advanced": true, "help": "仅使用自有栖影应用发起 OAuth 时填写" },
-                        { "key": "use_borrowed_app", "label": "允许回落内置借用应用凭证", "type": "boolean", "default": true, "advanced": true },
+                        { "key": "relay_url", "label": "借用中转服务地址（可选）", "type": "url", "placeholder": HDHAVEN_DEFAULT_RELAY_URL, "advanced": true, "help": "未填自有 app_key 时 API 与换令牌走此中转地址（留空默认内置中转）" },
+                        { "key": "use_borrowed_app", "label": "允许回落内置借用中转", "type": "boolean", "default": true, "advanced": true },
                         { "key": "proxy_url", "label": "独立代理地址（可选，留空遵循「使用系统代理」开关）", "type": "text", "advanced": true },
                         { "key": "insecure_tls", "label": "跳过 TLS 证书校验（不推荐）", "type": "boolean", "default": false, "advanced": true },
                         { "key": "timeout_sec", "label": "请求超时（秒）", "type": "number", "default": 30, "advanced": true }
