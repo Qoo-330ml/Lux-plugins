@@ -90,6 +90,12 @@
     "manifest": "manifests/org.lux.notifier.wecom-app.json"
   },
   {
+    "id": "org.lux.notifier.telegram",
+    "binary": "lux-plugin-notifier-telegram",
+    "version": "0.1.0",
+    "manifest": "manifests/org.lux.notifier.telegram.json"
+  },
+  {
     "id": "org.lux.trakt-ratings",
     "binary": "lux-plugin-trakt-ratings",
     "version": "0.1.4",

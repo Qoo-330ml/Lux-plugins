@@ -1,0 +1,119 @@
+{
+  "formatVersion": 1,
+  "id": "org.lux.notifier.telegram",
+  "name": "Telegram Bot 通知",
+  "description": "通过 Telegram Bot API 发送海报图文卡片、紧凑预览或富文本通知，支持话题分流、静音推送与详情跳转按钮",
+  "version": "__VERSION__",
+  "apiVersion": 1,
+  "runtime": {
+    "kind": "process",
+    "entrypoint": "__ENTRYPOINT__",
+    "transport": "uds-http"
+  },
+  "type": "notification",
+  "category": "NOTIFICATION",
+  "compatibleEditions": [
+    "lux",
+    "lux-hexgate"
+  ],
+  "capabilities": [
+    "notification.send"
+  ],
+  "configFields": [
+    {
+      "key": "secret",
+      "label": "Bot Token",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "description": "从 @BotFather 获取的 Telegram Bot Token，格式为 <数字ID>:<令牌>。仅用于投递，不会出现在日志、返回值、数据库普通字段或通知列表里。"
+    },
+    {
+      "key": "chatId",
+      "label": "目标会话 ID",
+      "type": "text",
+      "required": true,
+      "description": "接收通知的 Telegram Chat ID，支持用户数字 ID、群组/超级群 ID（如 -1001234567890）或公开频道用户名（如 @my_channel）。"
+    },
+    {
+      "key": "messageThreadId",
+      "label": "话题 ID（Forum Topic）",
+      "type": "number",
+      "required": false,
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "可选。超级群启用话题模式时填写目标话题的 message_thread_id，用于按类型分流通知。"
+    },
+    {
+      "key": "messageMode",
+      "label": "消息形式",
+      "type": "select",
+      "required": false,
+      "defaultValue": "auto",
+      "options": [
+        {
+          "value": "auto",
+          "label": "海报图文卡（推荐，无图或发图失败自动降级纯文本）"
+        },
+        {
+          "value": "compact",
+          "label": "紧凑链接预览（纯文本 + 封面小图预览）"
+        },
+        {
+          "value": "text",
+          "label": "纯文本富格式（不发图且关闭网页预览）"
+        }
+      ],
+      "description": "选择 Telegram 通知的展示形态；正文使用 HTML 排版并自动将长简介折叠为可展开引用块。"
+    },
+    {
+      "key": "captionPosition",
+      "label": "说明文字位置",
+      "type": "select",
+      "required": false,
+      "defaultValue": "below",
+      "options": [
+        {
+          "value": "below",
+          "label": "图片在上，文字在下（默认）"
+        },
+        {
+          "value": "above",
+          "label": "文字在上，图片在下"
+        }
+      ],
+      "description": "图文卡片或紧凑预览模式下控制文字与封面的上下排布（对应 Telegram show_caption_above_media / show_above_text）。"
+    },
+    {
+      "key": "includeDetailButton",
+      "label": "附带详情跳转按钮",
+      "type": "toggle",
+      "required": false,
+      "defaultValue": true,
+      "description": "开启后，当事件带有公网详情链接时在消息底部显示「查看详情」按钮。"
+    },
+    {
+      "key": "disableNotification",
+      "label": "静默通知",
+      "type": "toggle",
+      "required": false,
+      "defaultValue": false,
+      "description": "开启后以静音方式发送（disable_notification），不触发提示音和震动。"
+    },
+    {
+      "key": "apiBase",
+      "label": "API 基地址",
+      "type": "text",
+      "required": false,
+      "defaultValue": "https://api.telegram.org",
+      "description": "可选。留空使用官方 https://api.telegram.org；可填写反代或自建 Telegram Bot API 基址（仅允许不含凭据、查询参数和片段的 http/https 地址，非回环地址强制 HTTPS）。"
+    }
+  ],
+  "permissions": {
+    "network": [
+      "*"
+    ],
+    "filesystem": []
+  },
+  "files": []
+}

@@ -372,3 +372,14 @@ HTTP 代理，`LUX_PROXY_URL` 对它不生效；守卫校验过的地址始终�
 使用任何真实凭据或真实邮件服务。
 
 打包：`scripts/package-notifier-plugin.sh org.lux.notifier.email`。
+
+### Telegram Bot 通知器（`org.lux.notifier.telegram`）
+
+`org.lux.notifier.telegram` 通过 Telegram Bot API 发送海报图文卡片、紧凑链接预览或纯文本富格式通知，二进制为
+`lux-plugin-notifier-telegram`，源码在 `src/bin/lux-plugin-notifier-telegram.rs`，契约测试在
+`tests/notifier_telegram.rs`。
+
+- 凭据：唯一 `secret` 字段承载 Bot Token（`<bot_id>:<token>`），通过 URL 路径调用 Bot API，因此除显式批准私网且全部解析 IP 均为回环地址的本地测试外，拒绝明文 `http://` 的 `apiBase`；Bot Token 与完整请求 URL 绝不进入日志、返回值或错误信息。
+- 目标配置：`chatId`（数字 ID、群组 `-100...` 或 `@channel`）、可选 `messageThreadId`（超级群 Forum Topic ID）、`messageMode`（`auto`/`compact`/`text`，默认 `auto`）、`captionPosition`（`below`/`above`）、`includeDetailButton`（默认 `true`）、`disableNotification`（默认 `false`）、`apiBase`（默认 `https://api.telegram.org`，支持带路径前缀的反代）。
+- 展示与降级：正文使用 Telegram `HTML` 排版，长简介与多行失败明细自动包裹为 `<blockquote expandable>`，严格按 UTF-16 code units（caption ≤ 1024、text ≤ 4096）在转义前截断；`auto` 模式下优先发 `sendPhoto`，遇到 Telegram 400 拉图失败时自动降级 `sendMessage`；详情按钮 URL 被 400 拒绝时自动去掉 `reply_markup` 重发一次。
+- 限流与重试：429 响应优先读取 JSON `parameters.retry_after`（回退 HTTP `Retry-After`）返回 `RETRYABLE`（`provider_rate_limited`）；5xx、408、425、连接超时返回 `RETRYABLE`；响应超 64 KiB、非法 JSON 或永久 4xx 返回 `FAILED`。
