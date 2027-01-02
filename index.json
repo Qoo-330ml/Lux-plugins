@@ -778,7 +778,7 @@
       "description": "通过 Telegram Bot API 发送海报图文卡片、紧凑预览或富文本通知，支持话题分流、静音推送与详情跳转按钮",
       "type": "notification",
       "category": "NOTIFICATION",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "runtime": "process",
       "transport": "uds-http",
       "providerKey": null,
@@ -794,14 +794,14 @@
         {
           "platform": "linux",
           "arch": "aarch64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.telegram/org.lux.notifier.telegram-0.1.0-linux-aarch64.zip",
-          "sha256": "42f16fad2508c9c11e9daf1e9a21e6a1e63f4d3cb2fd74fdfadb0736aab85897"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.telegram/org.lux.notifier.telegram-0.1.1-linux-aarch64.zip",
+          "sha256": "edf3c62499c97f6093af35b1bffaf0564ac2490cf81ff42fe442710ec4c36c40"
         },
         {
           "platform": "linux",
           "arch": "x86_64",
-          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.telegram/org.lux.notifier.telegram-0.1.0-linux-x86_64.zip",
-          "sha256": "c0939f268ac4d519eb43518e30b600c5a75f8fb618fbda6de465280c8ca05073"
+          "url": "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.notifier.telegram/org.lux.notifier.telegram-0.1.1-linux-x86_64.zip",
+          "sha256": "4845120a77164164c0ab62c5f9ab40832b2bc95b7f2e0516118f89b0a0ca736e"
         }
       ]
     },
